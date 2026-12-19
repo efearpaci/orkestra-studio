@@ -553,3 +553,87 @@ test('execute escalates after correction when invalid files are removed or nothi
     assert.match(runRevert.validation?.summary ?? '', /No checked files/i);
   });
 });
+
+test('execute treats exact missing read_file footer as warning only on exit 0 for initial and repair', async () => {
+  await withWorkspace(async ({ briefs, logs, cwd }) => {
+    const recoveredRun = makeRun(cwd, { verify: false });
+    const initSpawn = createFakeSpawn(async (call, c) => {
+      await writeFile(join(cwd, 'ok.js'), 'export const ok = 1;\n');
+      await writeHeliumLog(logs, call.tag, 220, 'Completed with missing probe');
+      c.emitStdout('tool error: read_file: file does not exist\n');
+      c.close(0);
+    });
+    await execute(recoveredRun, briefs, () => {}, { spawn: initSpawn.spawnFn, logDir: logs, pollIntervalMs: 25 });
+    assert.equal(initSpawn.calls.length, 1);
+    assert.equal(recoveredRun.status, 'success');
+    assert.equal(recoveredRun.validation, undefined);
+    assert.match(recoveredRun.warn ?? '', /tool error: read_file: file does not exist/);
+
+    await writeFile(join(cwd, 'package.json'), JSON.stringify({ name: 'demo', type: 'module' }));
+    await writeFile(join(cwd, 'fixme.js'), 'export const v = 1;\n');
+    const repairRun = makeRun(cwd, { verify: true });
+    let attempt = 0;
+    const repairSpawn = createFakeSpawn(async (call, c) => {
+      attempt++;
+      if (attempt === 1) {
+        await writeFile(join(cwd, 'fixme.js'), 'export const v = ;\n');
+        await writeHeliumLog(logs, call.tag, 200, 'Initial syntax error');
+        c.emitStdout('tool error: read_file: file does not exist\n');
+      } else {
+        await writeFile(join(cwd, 'fixme.js'), 'export const v = 2;\n');
+        await writeHeliumLog(logs, call.tag, 180, 'Repaired syntax error');
+        c.emitStdout('tool error: read_file: file does not exist\n');
+      }
+      c.close(0);
+    });
+    await execute(repairRun, briefs, () => {}, { spawn: repairSpawn.spawnFn, logDir: logs, pollIntervalMs: 25 });
+    assert.equal(repairSpawn.calls.length, 2);
+    assert.equal(repairRun.status, 'success');
+    assert.equal(repairRun.validation?.state, 'passed');
+    assert.equal(repairRun.validation?.attempts, 2);
+    assert.match(repairRun.warn ?? '', /tool error: read_file: file does not exist/);
+  });
+});
+
+test('execute keeps DENIED, nonzero exits, and near-miss read_file errors as hard failures', async () => {
+  await withWorkspace(async ({ briefs, logs, cwd }) => {
+    const deniedRun = makeRun(cwd, { verify: true });
+    const deniedSpawn = createFakeSpawn(async (call, c) => {
+      await writeHeliumLog(logs, call.tag, 100, 'Blocked');
+      c.emitStdout('DENIED: tool blocked\n');
+      c.close(0);
+    });
+    await execute(deniedRun, briefs, () => {}, { spawn: deniedSpawn.spawnFn, logDir: logs, pollIntervalMs: 25 });
+    assert.equal(deniedRun.status, 'failed');
+    assert.equal(deniedRun.validation, undefined);
+    assert.match(deniedRun.warn ?? '', /DENIED: tool blocked/);
+
+    const nonzeroRun = makeRun(cwd, { verify: true });
+    const nonzeroSpawn = createFakeSpawn(async (call, c) => {
+      await writeHeliumLog(logs, call.tag, 100, 'Exited nonzero');
+      c.emitStdout('tool error: read_file: file does not exist\n');
+      c.close(1);
+    });
+    await execute(nonzeroRun, briefs, () => {}, { spawn: nonzeroSpawn.spawnFn, logDir: logs, pollIntervalMs: 25 });
+    assert.equal(nonzeroRun.status, 'failed');
+    assert.equal(nonzeroRun.validation, undefined);
+    assert.match(nonzeroRun.warn ?? '', /tool error: read_file: file does not exist/);
+
+    for (const line of [
+      'tool error: read_file: file does not exist: extra',
+      'tool error: read_file: file does not exist ',
+      'tool error: edit_file: file does not exist',
+    ]) {
+      const nearMissRun = makeRun(cwd, { verify: true });
+      const nearMissSpawn = createFakeSpawn(async (call, c) => {
+        await writeHeliumLog(logs, call.tag, 100, 'Near miss');
+        c.emitStdout(line + '\n');
+        c.close(0);
+      });
+      await execute(nearMissRun, briefs, () => {}, { spawn: nearMissSpawn.spawnFn, logDir: logs, pollIntervalMs: 25 });
+      assert.equal(nearMissRun.status, 'failed');
+      assert.equal(nearMissRun.validation, undefined);
+      assert.ok((nearMissRun.warn ?? '').includes(line));
+    }
+  });
+});

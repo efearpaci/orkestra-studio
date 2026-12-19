@@ -25,7 +25,8 @@ type RunnerError=Error&{code?:number|string|null;signal?:string|null;killed?:boo
 export function pickerCommand(platform:NodeJS.Platform=process.platform,env:Partial<NodeJS.ProcessEnv>=process.env):CommandSpec|null{
  if(platform==='darwin')return {file:'/usr/bin/osascript',args:['-e',MAC_SCRIPT]}
  if(platform==='win32'){
-  const systemRoot=env.SystemRoot||'C:\\Windows'
+  const candidate=env.SystemRoot||''
+  const systemRoot=/^[a-zA-Z]:[\\/]/.test(candidate)&&!/[\x00-\x1f\x7f]/.test(candidate)?candidate:'C:\\Windows'
   return {
    file:win32.join(systemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe'),
    args:['-NoProfile','-NonInteractive','-Sta','-Command',WIN_SCRIPT]

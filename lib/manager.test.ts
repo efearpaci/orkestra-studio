@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {parseEvent,newSession,info,validChoice,buildPrompt} from './manager'
+import {spawnSync} from 'node:child_process'
+import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join,resolve} from 'node:path'
+import {fileURLToPath} from 'node:url'
+import {parseEvent,newSession,info,validChoice,buildPrompt,engineCmd,enginePath,heliumCmd} from './manager'
 import type {Message,Usage,Provider} from './types'
 
 function run(provider:Provider,events:any[]){
@@ -60,7 +65,13 @@ test('session info hides messages and validates choices',()=>{
  assert.equal(validChoice('claude','claude-opus-5-5','ultra'),false)
 })
 
-test('prompts enforce management-only default on initial and follow-up turns',()=>{
+test('engine command points strictly to engine.mjs without broad wildcards',()=>{
+ assert.ok(enginePath.endsWith(join('.agents','skills','orkestra','engine.mjs')))
+ assert.equal(engineCmd,`node "${enginePath}"`)
+ assert.ok(heliumCmd.length>0)
+})
+
+test('prompts enforce management-only default with engine on initial and follow-up turns',()=>{
  const edit=newSession({project:'p',provider:'codex',model:'gpt-6.3-astra',effort:'medium',access:'edit'},'fix bug')
  const first=buildPrompt(edit,'/proj','/briefs','fix bug',true)
  assert.match(first,/management-only/i)
@@ -68,19 +79,36 @@ test('prompts enforce management-only default on initial and follow-up turns',()
  assert.match(first,/do not take over even small fixes unless the user explicitly asks/i)
  assert.match(first,/minimum medium/i)
  assert.match(first,/Opus workers if the user explicitly allows/i)
+ assert.match(first,/never route Opus through the engine/i)
  assert.match(first,/stop unproductive retries/i)
+ assert.match(first,/engine\.mjs/)
+ assert.match(first,/one blocking call \(no polling unless asked\)/i)
+ assert.match(first,/submit PLAN\.json then wait JOBID/i)
+ assert.match(first,/"version":1/)
+ assert.match(first,/"workspaceRoot":"\/proj"/)
+ assert.match(first,/not hard enforcement/i)
+ assert.match(first,/no shell commands in plans/i)
+ assert.match(first,/stops on failure/i)
+ assert.ok(first.includes(engineCmd))
+ const winFirst=buildPrompt(edit,'C:\\proj\\demo','C:\\briefs','fix bug',true)
+ assert.ok(winFirst.includes('"workspaceRoot":"C:\\\\proj\\\\demo"'))
  const follow=buildPrompt(edit,'/proj','/briefs','also update docs',false)
  assert.match(follow,/management-only/i)
+ assert.match(follow,/engine plan/i)
+ assert.match(follow,/no polling unless asked/i)
  assert.match(follow,/specific feedback to Helium/i)
  assert.match(follow,/explicitly asked/i)
+ assert.match(follow,/never via engine/i)
  assert.match(follow,/also update docs/)
- assert.doesNotMatch(follow,/Write worker briefs as files/)
+ assert.doesNotMatch(follow,/Write private plan JSON files/)
  const ro=newSession({project:'p',provider:'claude',model:'claude-sonnet-5-5',effort:'medium',access:'read'},'explain')
  const roFirst=buildPrompt(ro,'/proj','/briefs','explain',true)
  assert.match(roFirst,/READ ONLY/)
- assert.doesNotMatch(roFirst,/Write worker briefs as files/)
+ assert.doesNotMatch(roFirst,/Write private plan JSON files/)
+ assert.doesNotMatch(roFirst,/engine\.mjs/)
  const roFollow=buildPrompt(ro,'/proj','/briefs','more detail',false)
  assert.match(roFollow,/READ ONLY/)
+ assert.doesNotMatch(roFollow,/engine plan/)
  assert.doesNotMatch(roFollow,/Helium brief/)
 })
 
@@ -93,9 +121,10 @@ test('/dispatch overrides initial and follow-up prompts for edit/auto only',()=>
    assert.match(prompt,/standalone raw JSON object/i)
    assert.match(prompt,/"kind":"helium"/)
    assert.match(prompt,/ship it/)
-   assert.doesNotMatch(prompt,/Write worker briefs as files/)
+   assert.doesNotMatch(prompt,/Write private plan JSON files/)
+   assert.doesNotMatch(prompt,/engine\.mjs/)
   }
-  assert.match(buildPrompt(s,'/proj','/briefs','/dispatchship',true),/Write worker briefs as files/)
+  assert.match(buildPrompt(s,'/proj','/briefs','/dispatchship',true),/Write private plan JSON files/)
   assert.match(buildPrompt(s,'/proj','/briefs','/dispatch   ',false),/management-only/i)
  }
  const ro=newSession({project:'p',provider:'claude',model:'claude-sonnet-5-5',effort:'medium',access:'read'},'/dispatch read')
@@ -103,4 +132,74 @@ test('/dispatch overrides initial and follow-up prompts for edit/auto only',()=>
  assert.doesNotMatch(buildPrompt(ro,'/proj','/briefs','/dispatch read',true),/"kind":"helium"/)
  assert.match(buildPrompt(ro,'/proj','/briefs','/dispatch read',false),/READ ONLY/)
  assert.doesNotMatch(buildPrompt(ro,'/proj','/briefs','/dispatch read',false),/"kind":"helium"/)
+})
+
+test('installer installs engine without clobbering custom files and upgrades SKILL.md idempotently',()=>{
+ const repoRoot=resolve(fileURLToPath(new URL('..',import.meta.url)))
+ const tmp=mkdtempSync(join(tmpdir(),'orkestra-install-test-'))
+ try{
+  const fakeStudio=join(tmp,'studio')
+  const fakeHome=join(tmp,'home')
+  const setupDir=join(fakeStudio,'setup')
+  const orkDir=join(setupDir,'orkestra')
+  mkdirSync(join(orkDir,'agents'),{recursive:true})
+  mkdirSync(fakeHome,{recursive:true})
+  copyFileSync(join(repoRoot,'setup','install.mjs'),join(setupDir,'install.mjs'))
+  copyFileSync(join(repoRoot,'setup','orkestra','SKILL.md'),join(orkDir,'SKILL.md'))
+  writeFileSync(join(setupDir,'engine.mjs'),'// engine v1\n')
+  writeFileSync(join(setupDir,process.platform==='win32'?'helium.mjs':'helium'),'// helium stub\n')
+  for(const f of ['learn.py','opus-worker','astra-review','agents/openai.yaml'])writeFileSync(join(orkDir,f),'stub\n')
+
+  const skillDir=join(fakeHome,'.agents','skills','orkestra')
+  const skillFile=join(skillDir,'SKILL.md')
+  const customFile=join(skillDir,'custom.txt')
+  const expFile=join(skillDir,'experience.json')
+  mkdirSync(skillDir,{recursive:true})
+  const customSkill='---\nname: orkestra\ndescription: custom desc\n---\n\n# Orkestra Custom\n\nKeep my account preference and learn.py notes.\n\nOld command: "$HOME/.local/bin/helium" -C /p\n'
+  writeFileSync(skillFile,customSkill)
+  writeFileSync(customFile,'do not touch')
+  writeFileSync(expFile,'{"entries":[1]}')
+
+  const env={...process.env,HOME:fakeHome,USERPROFILE:fakeHome,HOMEDRIVE:'',HOMEPATH:''}
+  const run=(...args:string[])=>spawnSync(process.execPath,[join(setupDir,'install.mjs'),...args],{env,encoding:'utf8'})
+
+  const canonicalStudio=realpathSync(fakeStudio)
+  const r1=run()
+  assert.equal(r1.status,0,r1.stderr)
+  assert.equal(readFileSync(join(skillDir,'engine.mjs'),'utf8'),'// engine v1\n')
+  assert.equal(readFileSync(join(skillDir,'engine-root.txt'),'utf8'),canonicalStudio+'\n')
+  assert.equal(readFileSync(skillFile,'utf8'),customSkill)
+  assert.equal(readFileSync(customFile,'utf8'),'do not touch')
+  assert.equal(readFileSync(expFile,'utf8'),'{"entries":[1]}')
+
+  writeFileSync(join(setupDir,'engine.mjs'),'// engine v2\n')
+  const r2=run('--upgrade-engine')
+  assert.equal(r2.status,0,r2.stderr)
+  assert.equal(readFileSync(join(skillDir,'engine.mjs'),'utf8'),'// engine v2\n')
+  assert.equal(readFileSync(join(skillDir,'engine-root.txt'),'utf8'),canonicalStudio+'\n')
+  const upgraded=readFileSync(skillFile,'utf8')
+  assert.ok(upgraded.startsWith('---\nname: orkestra\ndescription: custom desc\n---\n\n<!-- orkestra-engine:start -->'))
+  assert.ok(upgraded.includes('Keep my account preference and learn.py notes.'))
+  assert.ok(upgraded.includes('Old command: "$HOME/.local/bin/helium" -C /p'))
+  assert.ok(upgraded.indexOf('<!-- orkestra-engine:end -->')<upgraded.indexOf('Old command:'))
+  assert.equal(readFileSync(customFile,'utf8'),'do not touch')
+  assert.equal(readFileSync(expFile,'utf8'),'{"entries":[1]}')
+  const backups=readdirSync(join(skillDir,'.backups'))
+  assert.equal(backups.length,1)
+  assert.equal(readFileSync(join(skillDir,'.backups',backups[0]),'utf8'),customSkill)
+
+  const r3=run('--upgrade-engine')
+  assert.equal(r3.status,0,r3.stderr)
+  assert.equal(readFileSync(skillFile,'utf8'),upgraded)
+  assert.equal(readdirSync(join(skillDir,'.backups')).length,1)
+
+  const broken='---\nname: orkestra\n---\n<!-- orkestra-engine:start -->\nunclosed\n'
+  writeFileSync(skillFile,broken)
+  const r4=run('--upgrade-engine')
+  assert.notEqual(r4.status,0)
+  assert.equal(readFileSync(skillFile,'utf8'),broken)
+  assert.ok(existsSync(join(skillDir,'engine.mjs')))
+ }finally{
+  rmSync(tmp,{recursive:true,force:true})
+ }
 })

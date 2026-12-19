@@ -70,6 +70,7 @@ small,.quiet,.headline p{color:var(--muted);font-size:12px;font-weight:450}
 
 .loading,.noData{display:grid;place-items:center;align-content:center;min-height:170px;gap:12px;color:var(--muted)}
 .loading{height:100vh;font-weight:500}
+.loading img,.brand img{display:block;flex-shrink:0;border-radius:21.6%}
 
 /* App Shell */
 .shell{--side:224px;min-height:100dvh}
@@ -750,6 +751,7 @@ pre{white-space:pre-wrap;font:13.5px/1.6 var(--sans);margin-top:12px}
 [data-theme=dark] .pill.queued{background:var(--warn-bg);color:var(--warn)}
 [data-theme=dark] .pill.failed,[data-theme=dark] .pill.interrupted{background:var(--err-bg);color:var(--err)}
 [data-theme=dark] .searchbox input{background:transparent}
+[data-theme=dark] :is(.loading,.brand) img{box-shadow:0 0 0 1px rgba(175,163,255,.28)}
 [data-theme=dark] dialog:not(.modal){background:var(--panel);color:var(--ink)}
 
 /* Responsive */

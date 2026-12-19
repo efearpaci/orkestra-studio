@@ -1,6 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {randomUUID} from 'node:crypto'
+import {mkdir,mkdtemp,readFile,realpath,rm,symlink,writeFile} from 'node:fs/promises'
+import {homedir,tmpdir} from 'node:os'
+import {dirname,join} from 'node:path'
 import {createFolderPicker,FolderPickerError,MAC_SCRIPT,WIN_SCRIPT,pickerCommand,DEFAULT_TIMEOUT_MS} from './folder-picker'
+import {listDeviceFolders,listRoots,validateProjectDirectory} from './DeviceFolders'
+import {buildEnginePlan,createEngineStudio} from './engineStudio'
+import type {Run} from './types'
 
 test('pickerCommand returns fixed platform scripts with no interpolation',()=>{
  const mac=pickerCommand('darwin')
@@ -115,4 +122,156 @@ test('picker treats empty output or malformed newline output as cancelled',async
 
  const newline=createFolderPicker({platform:'darwin',runner:async()=>({stdout:'/a\n/b\n',stderr:''})})
  assert.deepEqual(await newline.pick(),{cancelled:true})
+})
+
+test('device folder navigator browses real temp dirs outside home, filters entries, caps, and blocks traversal',async()=>{
+ const base=await mkdtemp(join(tmpdir(),'orkestra-fp-'))
+ const realBase=await realpath(base)
+ const fakeHome=join(realBase,'fake-home')
+ const otherUser=join(realBase,'other-user')
+ const externalRoot=join(realBase,'external-projects')
+ const externalApp=join(externalRoot,'alpha-app')
+ const externalChild=join(externalApp,'nested')
+ const volumesDir=join(realBase,'Volumes')
+ const mountedVol=join(volumesDir,'WorkDrive')
+
+ await Promise.all([
+  mkdir(join(fakeHome,'MyProj'),{recursive:true}),
+  mkdir(join(fakeHome,'.ssh'),{recursive:true}),
+  mkdir(join(fakeHome,'Library'),{recursive:true}),
+  mkdir(otherUser,{recursive:true}),
+  mkdir(externalChild,{recursive:true}),
+  mkdir(join(externalRoot,'beta-app'),{recursive:true}),
+  mkdir(join(externalRoot,'.hidden'),{recursive:true}),
+  mkdir(join(externalRoot,'Library'),{recursive:true}),
+  mkdir(mountedVol,{recursive:true}),
+ ])
+ await writeFile(join(externalRoot,'notes.txt'),'file should be hidden')
+
+ let symlinksOk=false
+ const linkOut=join(externalRoot,'symlink-out')
+ const linkVol=join(volumesDir,'BootLink')
+ try{
+  await symlink(otherUser,linkOut)
+  await symlink(realBase,linkVol)
+  symlinksOk=true
+ }catch{}
+
+ try{
+  // Real temp directory is outside the OS user's home directory
+  assert.equal(externalApp.startsWith(await realpath(homedir())),false)
+
+  // Default opens fakeHome and excludes hidden/settings dirs; home itself is not selectable
+  const homeView=await listDeviceFolders(undefined,{home:fakeHome,volumesDir,nativePickerAvailable:false})
+  assert.equal(homeView.path,fakeHome)
+  assert.equal(homeView.canSelect,false)
+  assert.deepEqual(homeView.entries.map(e=>e.name),['MyProj'])
+  assert.ok(homeView.roots.some(r=>r.kind==='home'&&r.path===fakeHome))
+  if(process.platform!=='win32'){
+   assert.ok(homeView.roots.some(r=>r.path===mountedVol),`Expected mounted volume ${mountedVol} in roots`)
+   assert.equal(homeView.roots.some(r=>r.path===linkVol),false)
+  }
+
+  // Parent of home exposes only the current user's home folder
+  if(homeView.parent){
+   const parentView=await listDeviceFolders(homeView.parent,{home:fakeHome,volumesDir})
+   assert.deepEqual(parentView.entries.map(e=>e.name),['fake-home'])
+  }
+
+  // External folder lists directories only (no files, no hidden, no Library, no symlinks)
+  const extView=await listDeviceFolders(externalRoot,{home:fakeHome,volumesDir})
+  assert.equal(extView.path,externalRoot)
+  assert.equal(extView.canSelect,true)
+  assert.deepEqual(extView.entries.map(e=>e.name),['alpha-app','beta-app'])
+
+  // Entry cap sets truncated flag
+  const capRoot=join(realBase,'cap-dir')
+  await mkdir(capRoot,{recursive:true})
+  for(let i=1;i<=8;i++)await mkdir(join(capRoot,`folder-${i}`))
+  const capped=await listDeviceFolders(capRoot,{home:fakeHome,volumesDir,maxEntries:5})
+  assert.equal(capped.entries.length,5)
+  assert.equal(capped.truncated,true)
+
+  // Exact match reuse & non-exact overlap detection
+  const existingProjects=[{id:'proj-ext-1',name:'Alpha App',path:externalApp}]
+  const exactView=await listDeviceFolders(externalApp,{home:fakeHome,volumesDir,projects:existingProjects})
+  assert.equal(exactView.canSelect,true)
+  assert.deepEqual(exactView.existingProject,{id:'proj-ext-1',name:'Alpha App'})
+
+  const childView=await listDeviceFolders(externalChild,{home:fakeHome,volumesDir,projects:existingProjects})
+  assert.equal(childView.canSelect,false)
+  assert.deepEqual(childView.overlapsProject,{id:'proj-ext-1',name:'Alpha App'})
+
+  // Validation accepts real external folder outside OS homedir (including raw /var/folders form on darwin)
+  const validated=await validateProjectDirectory(join(base,'external-projects','alpha-app'),{
+   home:homedir(),
+   projects:existingProjects,
+   allowExisting:true,
+  })
+  assert.equal(validated.path,externalApp)
+  assert.deepEqual(validated.existingProject,{id:'proj-ext-1',name:'Alpha App'})
+
+  await assert.rejects(()=>validateProjectDirectory(externalChild,{home:homedir(),projects:existingProjects}))
+  await assert.rejects(()=>validateProjectDirectory('\\\\server\\share\\proj',{home:fakeHome}))
+  await assert.rejects(()=>validateProjectDirectory('//server/share/proj',{home:fakeHome}))
+  await assert.rejects(()=>validateProjectDirectory(fakeHome,{home:fakeHome}))
+  await assert.rejects(()=>validateProjectDirectory(dirname(fakeHome),{home:fakeHome}))
+  await assert.rejects(()=>validateProjectDirectory(join(fakeHome,'.ssh'),{home:fakeHome}))
+  if(process.platform!=='win32'){
+   await assert.rejects(()=>validateProjectDirectory('/',{home:fakeHome}))
+   await assert.rejects(()=>validateProjectDirectory('/etc',{home:fakeHome}))
+  }
+  if(symlinksOk){
+   await assert.rejects(()=>validateProjectDirectory(linkOut,{home:fakeHome}))
+   await assert.rejects(()=>listDeviceFolders(linkOut,{home:fakeHome}))
+  }
+
+  // listRoots returns home cleanly
+  const roots=await listRoots({home:fakeHome,volumesDir})
+  assert.equal(roots[0]?.kind,'home')
+  assert.equal(roots[0]?.path,fakeHome)
+
+  // Verify job plan cwd routing targets the external project folder (never Playground)
+  const runId=randomUUID()
+  const run:Run={
+   id:runId,
+   name:'External task',
+   project:'proj-ext-1',
+   model:'helium',
+   effort:'medium',
+   mode:'plan',
+   status:'running',
+   start:Date.now(),
+   end:null,
+   usage:{input:0,output:0,thinking:0,cached:0,total:0},
+   events:[],
+   files:[],
+   report:'',
+   diff:'',
+   source:'studio',
+   brief:'Check external folder',
+   cwd:validated.path,
+  }
+  const directPlan=buildEnginePlan(run,validated.path)
+  assert.equal(directPlan.workspaceRoot,externalApp)
+
+  const planDir=join(realBase,'plans')
+  const regPath=join(realBase,'registry.json')
+  let capturedWorkspace=''
+  const engine=createEngineStudio({
+   registryPath:regPath,
+   planDir,
+   cliPath:join(realBase,'engine.mjs'),
+   execSubmit:async(_execPath,args)=>{
+    assert.equal(args[1],'submit')
+    const raw=await readFile(args[2],'utf8')
+    capturedWorkspace=JSON.parse(raw).workspaceRoot
+    return {stdout:JSON.stringify({jobId:runId}),stderr:''}
+   },
+  })
+  await engine.submit(run,run.cwd!)
+  assert.equal(capturedWorkspace,externalApp)
+ }finally{
+  await rm(base,{recursive:true,force:true})
+ }
 })

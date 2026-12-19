@@ -1,8 +1,9 @@
-import {windows,agy,claude,python,allowed,overlaps} from './lib/platform'
+import {windows,agy,claude,python} from './lib/platform'
 import next from 'next'
 import {createServer} from 'node:http'
 import {WebSocketServer} from 'ws'
-import {join,resolve,basename,sep,isAbsolute} from 'node:path'
+import {join,resolve,basename,dirname,sep,isAbsolute} from 'node:path'
+import {fileURLToPath} from 'node:url'
 import {homedir} from 'node:os'
 import {access,realpath,mkdir,stat} from 'node:fs/promises'
 import {execFile} from 'node:child_process'
@@ -13,10 +14,13 @@ import {scanHelium,externalDirectory} from './lib/history'
 import {managers,validChoice,newSession,turn,info,running} from './lib/manager'
 import {proposal,handoff} from './lib/handoff'
 import {readLessons,readAstra,parseGoogle} from './lib/telemetry'
-import {createFolderPicker} from './lib/folder-picker'
+import {createFolderPicker,pickerCommand} from './lib/folder-picker'
+import {listDeviceFolders,validateProjectDirectory} from './lib/DeviceFolders'
+import {createEngineStudio} from './lib/engineStudio'
 import type {Snapshot,Run,Task,Session} from './lib/types'
 
 const port=Number(process.env.PORT||4317),host='127.0.0.1',base=process.cwd(),home=homedir()
+const realHome=await realpath(home).catch(()=>home)
 const testing=process.env.STUDIO_TEST==='1'
 const root=resolve(process.env.STUDIO_DATA||'.studio')
 const temp=join(root,'briefs')
@@ -26,6 +30,14 @@ const app=next({dev:process.env.STUDIO_DEV==='1',hostname:host,port})
 await app.prepare()
 const handler=app.getRequestHandler()
 const {state,db,save,remove}=await connect(join(root,'postgres'))
+const serverDir=dirname(fileURLToPath(import.meta.url))
+let closing=false
+const engine=createEngineStudio({
+ registryPath:join(root,'engine-jobs.json'),
+ planDir:temp,
+ cliPath:resolve(serverDir,'setup','engine.mjs'),
+})
+await engine.load()
 const exec=promisify(execFile)
 const picker=createFolderPicker({disabled:testing})
 const ws=new WebSocketServer({noServer:true,maxPayload:512})
@@ -35,6 +47,13 @@ if(!state.projects.length){
  const p={id:uid(),name:'Playground',path:sandbox};await save('projects',p);state.projects.push(p)
 }
 for(const r of state.runs)if(r.source==='studio'&&wait(r)){
+ if(r.model==='helium'){
+  const jobId=await engine.resolveExistingJob(r)
+  if(jobId){
+   if(r.status==='queued'){r.status='running';await save('runs',r)}
+   continue
+  }
+ }
  r.status='interrupted';r.warn='Studio restarted. Inspect the work folder before retrying.';r.end=Date.now();await save('runs',r)
 }
 for(const s of state.sessions)if(s.status==='running'){
@@ -118,10 +137,16 @@ function mapExternalRun(r:Run):Run{
 }
 let reading=false
 async function sync(){
- if(reading||testing)return
+ if(reading||testing||closing)return
  reading=true
  try{
-  const [runs,astra,lessons]=await Promise.all([scanHelium(logDir),readAstra(join(home,'.codex/sessions')),readLessons(join(home,'.agents/skills/orkestra/experience.json'))])
+  const studioRunIds=new Set(state.runs.filter(r=>r.source==='studio').map(r=>r.id))
+  const [runs,engineRuns,astra,lessons]=await Promise.all([
+   scanHelium(logDir),
+   engine.scanExternal(state.projects,studioRunIds),
+   readAstra(join(home,'.codex/sessions')),
+   readLessons(join(home,'.agents/skills/orkestra/experience.json')),
+  ])
   let changed=JSON.stringify([astra,lessons])!==JSON.stringify([snap.astra,snap.lessons])
   snap.astra=astra;snap.lessons=lessons
   for(const r of runs){
@@ -132,6 +157,16 @@ async function sync(){
     await save('runs',mapped)
     const idx=state.runs.findIndex(x=>x.id===mapped.id)
     if(idx>=0)state.runs[idx]=mapped;else state.runs.push(mapped)
+    changed=true
+   }
+  }
+  for(const r of engineRuns){
+   const old=state.runs.find(x=>x.id===r.id)
+   if(old&&old.source!=='external')continue
+   if(!old||JSON.stringify(old)!==JSON.stringify(r)){
+    await save('runs',r)
+    const idx=state.runs.findIndex(x=>x.id===r.id)
+    if(idx>=0)state.runs[idx]=r;else state.runs.push(r)
     changed=true
    }
   }
@@ -157,15 +192,75 @@ async function quota(){
   ])
  }finally{checking=false;notify()}
 }
+let pollingEngine=false
+async function pollEngine(){
+ if(pollingEngine||closing)return
+ pollingEngine=true
+ try{
+  const updates=await engine.pollActive(state.runs)
+  let changed=false
+  let terminal=false
+  for(const upd of updates){
+   const r=state.runs.find(x=>x.id===upd.runId&&x.source==='studio')
+   if(!r)continue
+   if(upd.changed){
+    await save('runs',r)
+    changed=true
+   }
+   const task=state.tasks.find(t=>t.runId===r.id)
+   if(task&&(task.stage==='doing'||(upd.receiptSeen&&upd.statusChanged&&(task.stage==='done'||task.stage==='ready')))){
+    if(!wait(r)){
+     const nextStage=r.status==='success'?'done':'ready'
+     if(task.stage!==nextStage){
+      task.stage=nextStage
+      await save('tasks',task)
+      changed=true
+     }
+    }
+   }
+   if(upd.becameTerminal)terminal=true
+  }
+  if(terminal)void quota()
+  if(changed){notify();pump()}
+ }catch(e){console.error('Engine polling failed',String(e))}finally{pollingEngine=false}
+}
+function runningCount(){
+ return active.size+state.runs.filter(r=>r.source==='studio'&&r.model==='helium'&&r.status==='running').length
+}
 function pump(){
- if(state.config.paused){notify();return}
+ if(state.config.paused||closing){notify();return}
  const taken=new Set(state.runs.filter(r=>r.status==='running'&&r.source==='studio').map(r=>r.project))
  for(const r of state.runs.filter(r=>r.status==='queued').sort((a,b)=>a.start-b.start)){
-  if(active.size>=state.config.limit)break
+  if(runningCount()>=state.config.limit)break
   if(taken.has(r.project))continue
   taken.add(r.project)
-  r.status='running';r.start=Date.now();r.events=['Worker starting']
+  r.status='running';r.start=Date.now();r.lastActivity=r.start;r.events=['Worker starting']
   void save('runs',r)
+  if(r.model==='helium'){
+   const cwd=r.cwd||state.projects.find(p=>p.id===r.project)?.path
+   if(!cwd){
+    r.status='failed';r.end=Date.now();r.lastActivity=r.end;r.report='Project folder unavailable.'
+    void save('runs',r).then(async()=>{
+     const task=state.tasks.find(t=>t.runId===r.id)
+     if(task&&task.stage==='doing'){task.stage='ready';await save('tasks',task)}
+     notify();pump()
+    }).catch(e=>console.error('Worker persistence failed',String(e)))
+    continue
+   }
+   void engine.submit(r,cwd).then(async()=>{
+    notify()
+    await pollEngine()
+   }).catch(async e=>{
+    r.status=engine.wasCancelledBeforeTrack(r.id)?'cancelled':'failed'
+    r.end=Date.now();r.lastActivity=r.end
+    r.report=clean(e instanceof Error?e.message:String(e)).slice(-4500)
+    await save('runs',r)
+    const task=state.tasks.find(t=>t.runId===r.id)
+    if(task&&task.stage==='doing'){task.stage='ready';await save('tasks',task)}
+    notify();pump();void quota()
+   }).catch(e=>console.error('Worker persistence failed',String(e)))
+   continue
+  }
   void execute(r,temp,notify).then(async()=>{
    await save('runs',r)
    const task=state.tasks.find(t=>t.runId===r.id)
@@ -184,35 +279,63 @@ function startTurn(s:Session,dir:string,text:string){
 }
 function check(v:unknown,msg:string):asserts v{if(!v)throw Error(msg)}
 function field(s:unknown,max=100){check(typeof s==='string'&&s.trim()&&s.trim().length<=max&&!s.includes('\0'),'Enter a valid value up to '+max+' characters.');return s.trim()}
-async function validateProjectPath(rawPath:unknown){
- const pathInput=field(rawPath,1500).replace(/^~(?=[\\/]|$)/,home)
- check(!/[\r\n]/.test(pathInput),'Use a valid folder path.')
- check(isAbsolute(pathInput)&&(!windows||/^[a-z]:[\\/]/i.test(pathInput)),'Use an absolute path.')
- const path=await realpath(pathInput).catch(()=>{throw Error('Folder not found.')})
- check(allowed(home,path)&&(await stat(path)).isDirectory(),'Choose a project folder inside your home directory, away from settings and system folders.')
- check(!state.projects.some(p=>overlaps(p.path,path)||overlaps(path,p.path)),'This folder overlaps an existing project.')
- return path
+async function projectRefsForValidation(){
+ return Promise.all(state.projects.map(async p=>({
+  id:p.id,
+  name:p.name,
+  path:await realpath(p.path).catch(()=>p.path),
+ })))
+}
+async function handleListDirs(b:any){
+ return listDeviceFolders(b?.path,{
+  home:realHome,
+  projects:await projectRefsForValidation(),
+  nativePickerAvailable:!testing&&!!pickerCommand(),
+ })
 }
 async function handlePickFolder(){
  check(!testing,'Native folder picker is disabled in test mode. Enter an absolute folder path manually.')
  const picked=await picker.pick()
  if(picked.cancelled)return {cancelled:true}
- const path=await validateProjectPath(picked.path)
- return {cancelled:false,path,name:basename(path).slice(0,60)}
+ const validated=await validateProjectDirectory(picked.path,{
+  home:realHome,
+  projects:await projectRefsForValidation(),
+  allowExisting:true,
+ })
+ check(!validated.overlapsProject,`This folder overlaps existing project "${validated.overlapsProject?.name||'another project'}".`)
+ return {
+  cancelled:false,
+  path:validated.path,
+  name:validated.name,
+  ...(validated.existingProject?{existingProject:validated.existingProject}:{}),
+ }
 }
 const choices=['medium','high','xhigh']
 async function change(b:any):Promise<any>{
  check(b&&typeof b==='object','Invalid request')
  const project=state.projects.find(p=>p.id===b.project)
  switch(b.action){
+ case 'listDirs':return handleListDirs(b)
  case 'pickFolder':return handlePickFolder()
  case 'project':{
+  if(b.path){
+   const refs=await projectRefsForValidation()
+   const validated=await validateProjectDirectory(b.path,{home:realHome,projects:refs,allowExisting:true})
+   if(validated.existingProject){
+    const existing=state.projects.find(p=>p.id===validated.existingProject!.id)
+    if(existing){notify();return {...existing,reused:true}}
+   }
+   check(!validated.overlapsProject,`This folder overlaps existing project "${validated.overlapsProject?.name||'another project'}".`)
+   const name=field(b.name,60)
+   check(!state.projects.some(p=>p.name.toLowerCase()===name.toLowerCase()),'Choose a unique project name.')
+   const id=uid()
+   const p={id,name,path:validated.path};await save('projects',p);state.projects.push(p);notify();return p
+  }
   const name=field(b.name,60)
   check(!state.projects.some(p=>p.name.toLowerCase()===name.toLowerCase()),'Choose a unique project name.')
   const id=uid()
-  let path=join(root,'projects',id)
-  if(b.path)path=await validateProjectPath(b.path)
-  else await mkdir(path,{mode:0o700})
+  const path=join(root,'projects',id)
+  await mkdir(path,{mode:0o700})
   const p={id,name,path};await save('projects',p);state.projects.push(p);notify();return p
  }
  case 'settings':{
@@ -256,9 +379,21 @@ async function change(b:any):Promise<any>{
  case 'cancel':{
   const run=state.runs.find(r=>r.id===b.id&&r.source==='studio'&&wait(r))
   check(run,'Can only stop a Studio job that is still active.')
-  if(run.status==='queued'){run.status='cancelled';run.end=Date.now();await save('runs',run)
+  if(run.status==='queued'){run.status='cancelled';run.end=Date.now();run.lastActivity=run.end;await save('runs',run)
    const card=state.tasks.find(t=>t.runId===run.id&&t.stage==='doing')
    if(card){card.stage='ready';card.runId=undefined;await save('tasks',card)}
+  }else if(run.model==='helium'){
+   const res=await engine.cancel(run.id)
+   if(res==='missing'){
+    run.status='cancelled';run.end=Date.now();run.lastActivity=run.end
+    run.warn=run.warn||'Engine job folder was not found; stopped tracking in Studio.'
+    await save('runs',run)
+    const card=state.tasks.find(t=>t.runId===run.id&&t.stage==='doing')
+    if(card){card.stage='ready';await save('tasks',card)}
+    pump()
+   }else if(res==='requested'){
+    void pollEngine()
+   }
   }else active.get(run.id)?.cancel()
   notify();break
  }
@@ -380,6 +515,9 @@ const server=createServer(async(req,res)=>{
   let raw='';req.setEncoding('utf8')
   for await(const part of req){raw+=part;check(raw.length<36000,'Request too large')}
   const b=JSON.parse(raw)
+  if(b&&typeof b==='object'&&b.action==='listDirs'){
+   res.end(JSON.stringify(await handleListDirs(b)));return
+  }
   if(b&&typeof b==='object'&&b.action==='pickFolder'){
    res.end(JSON.stringify(await handlePickFolder()));return
   }
@@ -391,12 +529,16 @@ server.on('upgrade',(req,socket,head)=>{
  if(!valid(req.headers.host)||req.headers.origin!=='http://'+req.headers.host||req.url!=='/live')return socket.destroy()
  ws.handleUpgrade(req,socket,head,c=>{c.on('error',()=>{});c.send(String(revision))})
 })
+await pollEngine()
 await sync()
 server.listen(port,host,()=>console.log('Orkestra Studio • http://'+host+':'+port))
 void quota()
-setInterval(()=>void sync(),3500)
-setInterval(()=>{if(ws.clients.size)void quota()},180000)
+const syncTimer=setInterval(()=>void sync(),3500)
+const engineTimer=setInterval(()=>{if(engine.hasActive())void pollEngine()},1500)
+const quotaTimer=setInterval(()=>{if(ws.clients.size)void quota()},180000)
 for(const signal of ['SIGINT','SIGTERM'])process.once(signal,async()=>{
+ closing=true
+ clearInterval(syncTimer);clearInterval(engineTimer);clearInterval(quotaTimer)
  for(const a of active.values())a.cancel()
  for(const m of running.values())m.cancel()
  server.close()

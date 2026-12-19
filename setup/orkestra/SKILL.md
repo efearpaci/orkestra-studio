@@ -3,6 +3,24 @@ name: orkestra
 description: Use when the user invokes orkestra or asks Astra to manage substantive work. Route tasks to Helium, optionally to explicitly authorized Claude workers, verify results and update local experience.
 ---
 
+<!-- orkestra-engine:start -->
+## Orkestra Engine (Default for Helium Work)
+
+Use the Orkestra engine by default for substantive Helium work. These instructions take priority over any older direct `helium` / `helium.mjs` commands below.
+
+- Write a private JSON plan file outside tracked repository files (never commit private plans).
+- Launch with one blocking call (no polling unless the user asks):
+  - macOS / Linux: `node "$HOME/.agents/skills/orkestra/engine.mjs" run /absolute/private/plan.json`
+  - Windows PowerShell: `node "$env:USERPROFILE\.agents\skills\orkestra\engine.mjs" run C:\absolute\private\plan.json`
+- Use `submit PLAN.json` (prints `{"jobId":"..."}` immediately) followed by `wait JOBID`, `status JOBID`, or `cancel JOBID` only when detached execution is needed.
+- Exact plan schema: `{"version":1,"workspaceRoot":"/abs/path","assignments":[{"id":"a1","name":"task","instructions":"...","mode":"plan"|"edit","effort":"medium"|"high"|"xhigh"}]}` (optional: `jobId` for Studio, `wallMs`, `tokenBudget`, `verify`, `checks:[{"path":"rel/file","contains":"text"}]`). Plans run sequentially, stop on failure, and cannot execute arbitrary shell commands.
+- `run` and `wait` print only a compact final receipt JSON (`jobId`, `status`, `tokens`, `retriesUsed`, `summary`, `assignments`, `started`, `ended`); full job artifacts (`plan.json`, `progress.json`, `events.ndjson`, `receipt.json`, `cancel`) stay privately under `~/.orkestra/jobs/<jobId>/` (`ORKESTRA_JOBS` overrides with an absolute path).
+- Never route Opus through the engine. Helium Medium is the minimum effort; never select Low.
+- `tokenBudget` is best-effort stop control between assignments or retries, not hard provider-side token enforcement. Checks inspect relative files only. Scope restrictions are prompt-enforced, not an OS sandbox.
+- If the Orkestra Studio directory is moved, run `npm ci` in the new Studio directory and then `node setup/install.mjs --upgrade-engine` to refresh `engine.mjs` and `engine-root.txt`.
+- Preserve local user preferences, account settings, `learn.py` experience workflow, read-only restrictions, and existing `/dispatch` approval policies below.
+<!-- orkestra-engine:end -->
+
 # Orkestra
 
 Treat plain “orkestra” (case insensitive), $orkestra and /orkestra as activation. Apply this workflow for the task and continuing work in the chat until the user opts out. If given only the name, resume an unambiguous active task or ask what to work on. Never assume a new chat contains prior project state. The aliases $helium, /helium and $helium-team route here. Activation alone never authorizes Opus.
@@ -32,23 +50,33 @@ The rolling history lives in experience.json beside the helper and retains 300 o
 
 - Keep conversation and status replies direct. For work requests, default to management-only: translate the user's intent into a concise, improved Helium brief including exact scope, constraints and acceptance tests.
 - Delegate all implementation, hard work, integration, tests and corrections to Helium. Do not take over even small fixes unless the user explicitly asks.
-- Use the fewest useful workers. Combine related changes that share context. Parallelize independent assignments with disjoint files, normally up to five. Record existing changes first and avoid simultaneous edits to a worker's files.
+- Use the fewest useful workers. Combine related changes that share context. Sequence dependent assignments inside one engine plan (stops on failure), or split independent assignments with disjoint files across separate plans when parallelism is warranted. Record existing changes first and avoid simultaneous edits to a worker's files.
 - Keep context minimal across follow-ups; avoid repeating unchanged instructions or files in briefs.
 - Pick the lowest effort likely to succeed on the first attempt, never below Helium Medium. Raise it when errors are costly or verification is hard. Lower it when clear acceptance tests make mistakes cheap to catch. Reassess at each handoff.
 
 ## Helium
 
-Use the external CLI. Before the first launch per session check "$HOME/.gemini/bin/agy" login --status and confirm the intended account. Check agy usage for quota issues. Use only material authorized for Google. Keep secrets out of briefs and instruct workers to avoid secrets and unrelated files. Scope is prompt-enforced. Use normal sandbox escalation if needed for logs, networking and the local server.
+Use the Orkestra engine by default for substantive Helium work (see the engine block at the top of this skill). Before the first launch per session check `"$HOME/.gemini/bin/agy" login --status` (Windows: `%USERPROFILE%\.gemini\bin\agy.exe login --status`) and confirm the intended account. Check `agy usage` for quota issues. Use only material authorized for Google. Keep secrets out of plans and instruct workers to avoid secrets and unrelated files. Scope is prompt-enforced, not an OS sandbox.
 
-Pass -E explicitly. Helium Medium is the minimum and default, including mechanical tasks. Never select Low. Choose high for complex work or xhigh (maximum) whenever the expected benefit justifies the cost. Astra may choose the maximum immediately without further approval.
+Set `effort` explicitly per assignment. Helium Medium is the minimum and default, including mechanical tasks. Never select Low. Choose `high` for complex work or `xhigh` (maximum) whenever the expected benefit justifies the cost. Astra may choose the maximum immediately without further approval.
 
-Write a short private brief per worker outside tracked files. Include exact scope, relevant interfaces, acceptance checks and constraints. Forbid nested delegation. Ask for changed paths, checks and blockers in about 80 words. Have workers write deliverables to files instead of echoing them.
+Write a short private plan JSON file outside tracked files. Include exact scope, relevant interfaces, acceptance checks and constraints in each assignment's `instructions`. Forbid nested delegation. Ask for changed paths, checks and blockers in about 80 words. Have workers write deliverables to files instead of echoing them.
+
+    node "$HOME/.agents/skills/orkestra/engine.mjs" run /absolute/private/plan.json
+    # Windows PowerShell (explicit home path):
+    node "$env:USERPROFILE\.agents\skills\orkestra\engine.mjs" run C:\absolute\private\plan.json
+
+Use `mode: "plan"` for read-only work and `mode: "edit"` for changes. Run with one blocking `run` call and do not poll unless the user asks. Use `submit PLAN.json` (emits `{"jobId":"..."}` immediately) followed by `wait JOBID`, `status JOBID`, or `cancel JOBID` only when detached execution is needed. Never bypass approvals. Keep full artifacts private under `~/.orkestra/jobs/<jobId>/` (`ORKESTRA_JOBS` overrides with an absolute path) and inspect the compact final receipt (`status`, `tokens`, `retriesUsed`, `summary`, per-assignment `status`/`files`/`hash`). Never route Opus through the engine. `tokenBudget` is best-effort stop control between assignments or retries, not hard provider-side enforcement. `checks` inspect relative files only and cannot run shell commands.
+
+If Studio is moved to a different folder, run `npm ci` in the new Studio directory and then `node setup/install.mjs --upgrade-engine` to update `engine.mjs` and `engine-root.txt`.
+
+Legacy direct CLI fallback (only when the engine is unavailable or not applicable):
 
     "$HOME/.local/bin/helium" -C /absolute/project -M edit -E medium -n name -f /absolute/brief.md
     # Windows PowerShell (explicit home path):
     node "$env:USERPROFILE\.local\bin\helium.mjs" -C C:\absolute\project -M edit -E medium -n name -f C:\absolute\brief.md
 
-Use plan for read-only work and edit for changes. Never bypass approvals. Run independent calls with short exec_command yields, then collect each session via write_stdin with a long wait. Save verbose output locally and inspect the short report, exit status, denied actions and errors. Require exit 0, status SUCCESS and the requested gemini-helium-<effort>.
+Require exit 0, status SUCCESS and the requested `gemini-helium-<effort>` when using the legacy CLI directly.
 
 ## Optional Claude Opus 5.5 Medium workers
 

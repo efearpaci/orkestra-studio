@@ -10,7 +10,7 @@ import {
  ChevronRight,
  Columns3,
  Folder,
- FolderPlus,
+ FolderOpen,
  GitCompareArrows,
  Inbox,
  LayoutDashboard,
@@ -187,7 +187,7 @@ export default function Studio(){
   [s],
  )
 
- if(!s)return <main className="loading"><img src="/icon.svg" width={48} alt=""/><span>{error||'Connecting to Orkestra…'}</span></main>
+ if(!s)return <main className="loading"><img src="/icon.svg?v=04" width={48} height={48} alt=""/><span>{error||'Connecting to Orkestra…'}</span></main>
 
  const allRuns=s.runs as LiveRun[]
  const runs=allRuns.filter(r=>matchesProjectScope(r,project))
@@ -197,6 +197,7 @@ export default function Studio(){
  const attention=runs.filter(r=>!ack.includes(r.id)&&(['failed','interrupted'].includes(r.status)||r.warn||(active(r)&&now-r.start>900000)))
  const isExternalScope=project===EXTERNAL_SCOPE||project.startsWith(EXT_GROUP_PREFIX)
  const target=isExternalScope?'':project
+ const selectedProj=s.projects.find(p=>p.id===target)
  const working=s.sessions.filter(x=>x.status==='running'&&(!target||x.project===target)).length
  const allWorking=s.sessions.filter(x=>x.status==='running').length
  const paused=isPausedConfig(s.config)
@@ -227,7 +228,7 @@ export default function Studio(){
  return <div className={'shell '+(menu?'opened':'')}>
  {menu&&<button className="shade" onClick={()=>open(false)} aria-label="Close menu"/>}
  <aside className="sidebar">
-  <button className="brand" onClick={()=>go(0)}><img src="/icon.svg" width={30} height={30} alt=""/>Orkestra<span>Studio</span></button>
+  <button className="brand" onClick={()=>go(0)}><img src="/icon.svg?v=04" width={30} height={30} alt=""/>Orkestra<span>Studio</span></button>
   <nav aria-label="Main navigation">{[0,9,1,2,4,5,3,6,7,8].map(i=>{
    const [name,Icon]=pages[i]
    return <div key={name}>
@@ -255,7 +256,7 @@ export default function Studio(){
  <main className="desk">
   <header className="topbar">
    <button className="icon mobile" aria-label="Open menu" onClick={()=>open(true)}><Menu/></button>
-   <div className="chooser">
+   <div className="chooser" title={selectedProj?.path}>
     <Folder size={15}/>
     <span>{scopeLabel(project,s.projects)}</span>
     <ChevronDown size={14}/>
@@ -291,11 +292,12 @@ export default function Studio(){
     </div>
     <div className="headline-actions">
      {page===0&&<>
-      <button className="secondary" disabled={!s.projects.length} onClick={()=>startManager(target)}><MessagesSquare size={15}/><span>Start manager</span></button>
-      <button className="primary" disabled={!s.projects.length} onClick={add}><Plus size={15}/><span>New run</span></button>
+      <button className="secondary" onClick={()=>create(true)}><FolderOpen size={15}/><span>Choose folder</span></button>
+      <button className="secondary" onClick={()=>startManager(target)}><MessagesSquare size={15}/><span>Start manager</span></button>
+      <button className="primary" onClick={add}><Plus size={15}/><span>New run</span></button>
      </>}
-     {page===4&&<button className="primary" onClick={()=>create(true)}><FolderPlus size={15}/><span>Connect folder</span></button>}
-     {page!==0&&page!==4&&page!==7&&page!==8&&page!==9&&<button className="primary" disabled={!s.projects.length} onClick={add}><Plus size={15}/><span>New run</span></button>}
+     {page===4&&<button className="primary" onClick={()=>create(true)}><FolderOpen size={15}/><span>Choose folder</span></button>}
+     {page!==0&&page!==4&&page!==7&&page!==8&&page!==9&&<button className="primary" onClick={add}><Plus size={15}/><span>New run</span></button>}
     </div>
    </div>
 
@@ -349,7 +351,7 @@ export default function Studio(){
       <h2>Managed folders</h2>
       <p className="quiet">New workers run in these folders. Imported CLI runs are read-only and grouped by project label.</p>
      </div>
-     <button className="secondary" onClick={()=>create(true)}><FolderPlus size={15}/><span>Connect folder</span></button>
+     <button className="secondary" onClick={()=>create(true)}><FolderOpen size={15}/><span>Choose folder</span></button>
     </div>
     {s.projects.map(p=><article key={p.id}>
      <Folder/>
@@ -367,7 +369,7 @@ export default function Studio(){
    {page===6&&<Analytics runs={runs} projects={s.projects} astra={s.astra} inspect={inspect}/>}
    {page===7&&<Memory s={s}/>}
    {page===8&&<Settings s={s} save={send}/>}
-   {page===9&&<Chat s={s} project={target} send={send} initialSession={targetSession} onSessionChange={setTargetSession} startNewKey={startNewKey}/>}
+   {page===9&&<Chat s={s} project={target} send={send} onSelectProject={id=>{if(id)scope(id)}} initialSession={targetSession} onSessionChange={setTargetSession} startNewKey={startNewKey}/>}
   </div>
  </main>
 
@@ -380,9 +382,9 @@ export default function Studio(){
   </div>
  </Dialog>}
 
- {newProject&&<ProjectForm send={send} close={()=>create(false)} submit={async b=>{const p=await send(b);if(p?.id)scope(p.id);create(false)}}/>}
+ {newProject&&<ProjectForm send={send} close={()=>create(false)} onSelected={p=>{if(p?.id)scope(p.id);create(false)}}/>}
 
- {draft&&<Launch draft={draft} s={s} close={()=>launch(undefined)} submit={async b=>{
+ {draft&&<Launch draft={draft} s={s} send={send} onSelectProject={id=>{if(id)scope(id)}} close={()=>launch(undefined)} submit={async b=>{
   const result=await send(b)
   launch(undefined)
   if(b.project)scope(b.project)

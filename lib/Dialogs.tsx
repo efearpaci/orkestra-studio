@@ -2,39 +2,53 @@
 import {useEffect,useId,useRef,useState,type ReactNode} from 'react'
 import {X,ArrowUpRight,RotateCcw,FolderPlus,FolderOpen,Square,Play,Copy,Check,CornerDownRight} from 'lucide-react'
 import {active,api,cap,date,clock,duration,fmt,label,model,statuses,time} from './view'
-import type {Run,Snapshot,Task} from './types'
+import type {Project,Run,Snapshot,Task} from './types'
 import {Provider} from './Timeline'
+import {DeviceFolderDialog,DeviceFolderPicker,type SelectedProject} from './DeviceFolderPicker'
 const errMsg=(e:unknown)=>e instanceof Error?e.message:String(e)
-function suggestProjectName(folderPath:string){
- const cleaned=folderPath.trim().replace(/[\\/]+$/,'')
- if(!cleaned)return ''
- const last=cleaned.split(/[\\/]+/).filter(Boolean).at(-1)||''
- if(/^[a-z]:$/i.test(last))return ''
- return last.slice(0,60)
-}
+const defaultSend=(b:object)=>api(b)
 export function Dialog({title,children,close,drawer=false}:{title:string,children:ReactNode,close:()=>void,drawer?:boolean}){
  const ref=useRef<HTMLDialogElement>(null)
  useEffect(()=>{const d=ref.current!;d.showModal();return()=>d.close()},[])
  return <dialog ref={ref} aria-label={title} className={drawer?'drawer modal':'modal'} onCancel={e=>{e.preventDefault();close()}} onClick={e=>{if(e.target===ref.current)close()}}><div className="inner"><div className="spread dialogtitle"><h2>{title}</h2><button className="icon" aria-label="Close dialog" onClick={close}><X/></button></div>{children}</div></dialog>
 }
 export type Draft={task?:Task;run?:Run;project?:string}
-export function Launch({draft,s,close,submit}:{draft:Draft;s:Snapshot;close:()=>void;submit:(v:any)=>Promise<void>}){
+export function Launch({draft,s,close,submit,send:sendProp,onSelectProject}:{draft:Draft;s:Snapshot;close:()=>void;submit:(v:any)=>Promise<void>;send?:(b:object)=>Promise<any>;onSelectProject?:(projectId:string)=>void}){
  const {run,task}=draft
+ const sendReq=sendProp||defaultSend
  const [provider,select]=useState(run?.model||'helium'),[effort,setEffort]=useState(run&&run.effort!=='low'?run.effort:s.config.effort)
  const [mode,setMode]=useState(run?.mode||'plan'),[error,fail]=useState(''),[sending,send]=useState(false)
- const [project,setProject]=useState(task?.project||run?.project||draft.project||s.projects[0]?.id)
+ const [project,setProject]=useState(task?.project||run?.project||draft.project||'')
+ const [extraProject,setExtraProject]=useState<Project|undefined>(undefined)
+ const [choosingFolder,setChoosingFolder]=useState(false)
  const [consent,agree]=useState(false),[verify,setVerify]=useState(false)
+ const locked=!!task||!!run
+ const selectedProject=s.projects.find(p=>p.id===project)||(extraProject&&extraProject.id===project?extraProject:undefined)
  const opus=provider==='opus'
  const canVerify=!opus&&mode==='edit'
  const cost=s.runs.filter(r=>r.model===provider&&r.effort===(opus?'medium':effort)&&r.status==='success').map(r=>r.usage.total).filter(Boolean).sort((a,b)=>a-b)
  const expected=cost.length?cost[Math.floor(cost.length/2)]:0
  const today=s.runs.filter(r=>new Date(r.start).toDateString()===new Date().toDateString()).reduce((a,r)=>a+r.usage.total,0)
  const over=s.config.budget>0&&today+expected>=s.config.budget
- return <Dialog title={run?'Retry assignment':'New run'} close={close}><form className="stack" onSubmit={async e=>{
-  e.preventDefault();if(sending)return;send(true);fail('')
+ return <>
+ <Dialog title={run?'Retry assignment':'New run'} close={close}><form className="stack" onSubmit={async e=>{
+  e.preventDefault();if(sending)return
+  if(!project){fail('Select a project or choose a folder on this device.');return}
+  send(true);fail('')
   try{await submit({...Object.fromEntries(new FormData(e.currentTarget)),action:'launch',project,mode,model:provider,effort:opus?'medium':effort,authorized:opus&&consent,verify:canVerify&&verify,parent:run?.id,taskId:task?.id||s.tasks.find(t=>t.runId===run?.id)?.id})}catch(e){fail(errMsg(e));send(false)}
  }}>
- <label>Project<select required value={project} disabled={!!task||!!run} onChange={e=>setProject(e.target.value)}>{s.projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select><small className="path">{s.projects.find(p=>p.id===project)?.path}</small></label>
+ <div className="stack" style={{gap:5}}>
+  <div className="spread" style={{gap:8,flexWrap:'wrap'}}>
+   <label htmlFor="launch-project-select" style={{margin:0}}>Project folder</label>
+   {!locked&&<button type="button" className="secondary" onClick={()=>setChoosingFolder(true)} style={{minHeight:28,padding:'4px 10px',fontSize:12}}><FolderOpen size={14}/><span>Choose folder</span></button>}
+  </div>
+  <select id="launch-project-select" required value={project} disabled={locked} onChange={e=>{const id=e.target.value;setProject(id);fail('');if(id)onSelectProject?.(id)}}>
+   <option value="" disabled>Choose a project folder…</option>
+   {s.projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+   {extraProject&&!s.projects.some(p=>p.id===extraProject.id)&&<option value={extraProject.id}>{extraProject.name}</option>}
+  </select>
+  <small className="path">{selectedProject?selectedProject.path:'No folder selected. Choose an existing project or browse this device.'}</small>
+ </div>
  <label>Assignment<input autoFocus name="name" required maxLength={100} defaultValue={task?.title||run?.name} placeholder="Review the checkout flow"/></label>
  <label>Brief<textarea name="brief" required rows={4} maxLength={8000} placeholder="Describe the goal, files in scope and how to verify the result." defaultValue={task?.description||task?.title||run?.brief}/></label>
  <div className="split"><label>Worker<select value={provider} onChange={e=>{const next=e.target.value as Run['model'];select(next);agree(false);if(next==='opus')setVerify(false)}}><option value="helium">Gemini Helium</option><option disabled={!s.claude} value="opus">Opus 5.5{!s.claude?' (sign in)':''}</option></select></label>
@@ -46,83 +60,69 @@ export function Launch({draft,s,close,submit}:{draft:Draft;s:Snapshot;close:()=>
  {expected>0&&<small>Typical {cap(opus?'medium':effort)} usage · {fmt(expected)} tokens across {cost.length} comparable runs (median)</small>}
  {over&&<label className="check warn"><input type="checkbox" required/>Continue despite the daily token warning.</label>}
  {error&&<p className="warn" role="alert">{error}</p>}
- <button type="submit" className="primary full" disabled={sending||!(opus?s.claude:s.helium)}><Play size={16}/>{sending?'Queueing…':'Start worker'}</button>
+ <button type="submit" className="primary full" disabled={sending||!project||!(opus?s.claude:s.helium)}><Play size={16}/>{sending?'Queueing…':'Start worker'}</button>
  </form></Dialog>
+ {choosingFolder&&<DeviceFolderDialog
+  send={sendReq}
+  initialPath={selectedProject?.path}
+  close={()=>setChoosingFolder(false)}
+  onConfirm={p=>{
+   setExtraProject({id:p.id,name:p.name,path:p.path})
+   setProject(p.id)
+   fail('')
+   onSelectProject?.(p.id)
+   setChoosingFolder(false)
+  }}
+ />}
+ </>
 }
-export function ProjectForm({submit,close,send}:{submit:(v:any)=>Promise<void>;close:()=>void;send:(b:object)=>Promise<any>}){
- const nameId=useId(),pathId=useId(),hintId=useId(),errId=useId(),confirmId=useId()
+export function ProjectForm({submit,close,send,onSelected}:{submit?:(v:any)=>Promise<void>;close:()=>void;send:(b:object)=>Promise<any>;onSelected?:(project:SelectedProject)=>void}){
+ const nameId=useId(),errId=useId()
  const mounted=useRef(true)
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[])
- const [name,setName]=useState(''),[nameEdited,setNameEdited]=useState(false)
- const [path,setPath]=useState(''),[confirmed,setConfirmed]=useState(false)
- const [picking,setPicking]=useState(false),[submitting,setSubmitting]=useState(false)
- const [err,setErr]=useState(''),[status,setStatus]=useState('')
- const trimmedPath=path.trim(),trimmedName=name.trim()
- function updatePath(next:string){
-  setPath(next)
-  setConfirmed(false)
-  setErr('')
-  if(!nameEdited||!name.trim()){
-   setName(suggestProjectName(next))
-  }
+ const [showEmpty,setShowEmpty]=useState(false)
+ const [emptyName,setEmptyName]=useState('')
+ const [submitting,setSubmitting]=useState(false)
+ const [err,setErr]=useState('')
+ async function handlePicked(p:SelectedProject){
+  if(onSelected){onSelected(p);return}
+  if(submit){await submit({action:'project',name:p.name,path:p.path})}
  }
- async function chooseFolder(){
-  if(picking||submitting)return
-  setPicking(true);setErr('');setStatus('Opening folder dialog…')
-  try{
-   const res=await send({action:'pickFolder'})
-   if(!mounted.current)return
-   if(res?.cancelled){
-    setStatus('Folder selection cancelled.')
-    return
-   }
-   const picked=typeof res?.path==='string'?res.path:''
-   if(!picked){
-    setErr('No folder path returned. Enter an absolute folder path manually.')
-    setStatus('')
-    return
-   }
-   setPath(picked)
-   setConfirmed(false)
-   const suggested=typeof res?.name==='string'&&res.name.trim()?res.name.trim().slice(0,60):suggestProjectName(picked)
-   if(!nameEdited||!name.trim()){
-    setName(suggested)
-   }
-   setStatus('Folder selected. Review the details and confirm before adding.')
-  }catch(e){
-   if(!mounted.current)return
-   setErr(errMsg(e))
-   setStatus('')
-  }finally{
-   if(mounted.current)setPicking(false)
-  }
- }
- return <Dialog title="Add project" close={close}><form className="stack" onSubmit={async e=>{
-  e.preventDefault()
-  if(picking||submitting)return
-  if(!trimmedName){setErr('Enter a project name.');return}
-  if(trimmedPath&&!confirmed){setErr('Confirm the selected folder before adding this project.');return}
-  setSubmitting(true);setErr('')
-  try{
-   await submit({action:'project',name:trimmedName,...(trimmedPath?{path:trimmedPath}:{})})
-  }catch(e){
-   if(mounted.current){setErr(errMsg(e));setSubmitting(false)}
-  }
- }}>
- <label htmlFor={nameId}>Project name<input id={nameId} autoFocus required name="name" maxLength={60} value={name} onChange={e=>{const v=e.target.value;setName(v);setNameEdited(v.trim().length>0);setErr('')}} placeholder="Mobile app" aria-invalid={err&&!trimmedName?true:undefined} aria-describedby={err?errId:undefined} disabled={submitting}/></label>
- <div className="stack">
-  <label htmlFor={pathId}>Existing folder (optional)</label>
-  <div className="row">
-   <input id={pathId} name="path" value={path} onChange={e=>updatePath(e.target.value)} placeholder="~/my-project" aria-invalid={err&&trimmedPath?true:undefined} aria-describedby={err?hintId+' '+errId:hintId} disabled={picking||submitting} style={{flex:1}}/>
-   <button type="button" className="secondary" onClick={()=>void chooseFolder()} disabled={picking||submitting} aria-busy={picking||undefined}><FolderOpen size={16}/>{picking?'Opening…':'Choose folder'}</button>
+ return <Dialog title="Choose folder" close={close}>
+  <div className="stack">
+   <DeviceFolderPicker send={send} onConfirm={handlePicked}/>
+   <hr/>
+   {!showEmpty
+    ?<button type="button" className="textbtn" onClick={()=>{setShowEmpty(true);setErr('')}} style={{alignSelf:'flex-start'}}>Or create a new empty workspace inside Studio</button>
+    :<form className="stack" onSubmit={async e=>{
+     e.preventDefault()
+     if(submitting)return
+     const trimmed=emptyName.trim()
+     if(!trimmed){setErr('Enter a workspace name.');return}
+     setSubmitting(true);setErr('')
+     try{
+      if(onSelected){
+       const created=await send({action:'project',name:trimmed}) as SelectedProject
+       if(!mounted.current)return
+       onSelected(created)
+      }else if(submit){
+       await submit({action:'project',name:trimmed})
+      }
+     }catch(e){
+      if(mounted.current){setErr(errMsg(e));setSubmitting(false)}
+     }
+    }}>
+     <label htmlFor={nameId}>New empty Studio workspace name
+      <input id={nameId} name="name" maxLength={60} value={emptyName} onChange={e=>{setEmptyName(e.target.value);setErr('')}} placeholder="Scratch workspace" aria-describedby={err?errId:undefined} disabled={submitting}/>
+     </label>
+     {err&&<p id={errId} className="warn" role="alert">{err}</p>}
+     <div className="row" style={{justifyContent:'flex-end'}}>
+      <button type="button" className="secondary" disabled={submitting} onClick={()=>{setShowEmpty(false);setErr('')}}>Cancel</button>
+      <button type="submit" className="primary" disabled={submitting||!emptyName.trim()}><FolderPlus size={15}/>{submitting?'Creating…':'Create empty workspace'}</button>
+     </div>
+    </form>}
   </div>
-  <small id={hintId}>Choose a trusted folder or enter an absolute path manually. Leave blank for a new empty workspace inside Studio.</small>
- </div>
- {trimmedPath&&<label className="check" htmlFor={confirmId}><input id={confirmId} type="checkbox" required checked={confirmed} onChange={e=>{setConfirmed(e.target.checked);setErr('')}} disabled={picking||submitting}/>Confirm adding trusted folder <span className="path">{trimmedPath}</span> as <b>{trimmedName||'this project'}</b>.</label>}
- {status&&<p className="quiet" role="status" aria-live="polite">{status}</p>}
- {err&&<p id={errId} className="warn" role="alert">{err}</p>}
- <button type="submit" className="primary full" disabled={picking||submitting||(!!trimmedPath&&!confirmed)}><FolderPlus/>{submitting?'Adding…':'Add project'}</button>
- </form></Dialog>
+ </Dialog>
 }
 export function Inspector({id,close,s,retry,stop,inspect,compare}:{compare:()=>void;id:string;close:()=>void;s:Snapshot;retry:(r:Run)=>void;stop:(id:string)=>Promise<void>;inspect:(id:string)=>void}){
  const [r,set]=useState<Run>(),[tab,pick]=useState('Report'),[error,fail]=useState(''),[copied,copy]=useState(false)

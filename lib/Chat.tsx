@@ -1,9 +1,10 @@
 'use client'
 import {useEffect,useId,useMemo,useRef,useState} from 'react'
-import {Plus,Pencil,Trash2,Send,Square,ChevronRight,ChevronDown,Check,X,MessageSquare,Loader2,Terminal,Play} from 'lucide-react'
-import type {Access,Manager,Message,Provider as ProviderId,Session,SessionInfo,Snapshot} from './types'
+import {Plus,Pencil,Trash2,Send,Square,ChevronRight,ChevronDown,Check,X,MessageSquare,Loader2,Terminal,Play,FolderOpen} from 'lucide-react'
+import type {Access,Manager,Message,Project,Provider as ProviderId,Session,SessionInfo,Snapshot} from './types'
 import {accessLabel,cap,clock,fmt,managerKind,session as loadSession} from './view'
 import {Dialog} from './Dialogs'
+import {DeviceFolderDialog} from './DeviceFolderPicker'
 import {Provider} from './Timeline'
 
 const DISPATCH_PREFIX='/dispatch '
@@ -90,15 +91,18 @@ function ToolGroup({items}:{items:Message[]}){
  </div>
 }
 
-function NewSessionDialog({s,defaultProject,send,close,onCreated}:{
+function NewSessionDialog({s,defaultProject,send,close,onCreated,onSelectProject}:{
  s:Snapshot
  defaultProject:string
  send:(b:object)=>Promise<any>
  close:()=>void
  onCreated:(id:string)=>void
+ onSelectProject?:(projectId:string)=>void
 }){
  const firstManager=s.managers.find(m=>m.available)||s.managers[0]
- const [proj,setProj]=useState(()=>defaultProject||s.projects[0]?.id||'')
+ const [proj,setProj]=useState(()=>defaultProject||'')
+ const [extraProject,setExtraProject]=useState<Project|undefined>(undefined)
+ const [choosingFolder,setChoosingFolder]=useState(false)
  const [provider,setProvider]=useState<ProviderId|''>(firstManager?.provider||'')
  const manager=s.managers.find(m=>m.provider===provider)||firstManager
  const [model,setModel]=useState(()=>manager?.models[0]?.id||'')
@@ -151,15 +155,18 @@ function NewSessionDialog({s,defaultProject,send,close,onCreated}:{
   setEffort(pickEffort(mdl?.efforts||[],effort))
  }
 
+ const selectedProject=s.projects.find(p=>p.id===proj)||(extraProject&&extraProject.id===proj?extraProject:undefined)
  const canSubmit=!sending&&!!manager?.available&&!!currentModel&&!!proj&&!!text.trim()
 
- return <Dialog title="New manager session" close={close}>
+ return <>
+ <Dialog title="New manager session" close={close}>
   <form className="stack" onSubmit={async e=>{
    e.preventDefault()
    if(!canSubmit||!manager||!currentModel)return
    setSending(true);setError('')
    try{
     const res=await send({action:'sessionCreate',project:proj,provider:manager.provider,model:currentModel.id,effort,access,text:text.trim()})
+    onSelectProject?.(proj)
     if(res?.id)onCreated(String(res.id))
     close()
    }catch(err){
@@ -167,11 +174,20 @@ function NewSessionDialog({s,defaultProject,send,close,onCreated}:{
     setSending(false)
    }
   }}>
-   <label>Project
-    <select required value={proj} onChange={e=>setProj(e.target.value)}>
+   <div className="stack" style={{gap:5}}>
+    <div className="spread" style={{gap:8,flexWrap:'wrap'}}>
+     <label htmlFor="session-project-select" style={{margin:0}}>Project folder</label>
+     <button type="button" className="secondary" onClick={()=>setChoosingFolder(true)} style={{minHeight:28,padding:'4px 10px',fontSize:12}}>
+      <FolderOpen size={14}/><span>Choose folder</span>
+     </button>
+    </div>
+    <select id="session-project-select" required value={proj} onChange={e=>{const id=e.target.value;setProj(id);setError('');if(id)onSelectProject?.(id)}}>
+     <option value="" disabled>Choose a project folder…</option>
      {s.projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+     {extraProject&&!s.projects.some(p=>p.id===extraProject.id)&&<option value={extraProject.id}>{extraProject.name}</option>}
     </select>
-   </label>
+    <small className="path">{selectedProject?selectedProject.path:'No folder selected. Choose an existing project or browse this device.'}</small>
+   </div>
    <label>Manager
     <select required value={manager?.provider||''} onChange={e=>handleProvider(e.target.value as ProviderId)}>
      {s.managers.map(m=><option key={m.provider} value={m.provider} disabled={!m.available}>
@@ -216,6 +232,19 @@ function NewSessionDialog({s,defaultProject,send,close,onCreated}:{
    </button>
   </form>
  </Dialog>
+ {choosingFolder&&<DeviceFolderDialog
+  send={send}
+  initialPath={selectedProject?.path}
+  close={()=>setChoosingFolder(false)}
+  onConfirm={p=>{
+   setExtraProject({id:p.id,name:p.name,path:p.path})
+   setProj(p.id)
+   setError('')
+   onSelectProject?.(p.id)
+   setChoosingFolder(false)
+  }}
+ />}
+ </>
 }
 
 export default function Chat({
@@ -225,6 +254,7 @@ export default function Chat({
  initialSession,
  onSessionChange,
  startNewKey,
+ onSelectProject,
 }:{
  s:Snapshot
  project:string
@@ -232,6 +262,7 @@ export default function Chat({
  initialSession?:string
  onSessionChange?:(id:string)=>void
  startNewKey?:number
+ onSelectProject?:(projectId:string)=>void
 }){
  const filtered=useMemo(()=>{
   const base=project?s.sessions.filter(x=>x.project===project):s.sessions
@@ -818,6 +849,7 @@ export default function Chat({
    s={s}
    defaultProject={project}
    send={send}
+   onSelectProject={onSelectProject}
    close={()=>setShowNew(false)}
    onCreated={id=>{
     pickSession(id)

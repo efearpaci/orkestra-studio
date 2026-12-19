@@ -40,6 +40,12 @@ const addUsage=(a:Usage,b:Usage):Usage=>({
  cached:a.cached+b.cached,
  total:a.total+b.total,
 })
+const RECOVERABLE_READ_ERROR=/^tool error: read_file: file does not exist\r?$/
+function classifyProblems(code:number|null,lines:ReadonlyArray<string>){
+ const hard=code===0?lines.filter(l=>!RECOVERABLE_READ_ERROR.test(l)):[...lines]
+ const warnings=code===0?lines.filter(l=>RECOVERABLE_READ_ERROR.test(l)):[]
+ return {hard,warnings}
+}
 function appendWarn(existing:string|undefined,next:string|undefined):string|undefined{
  const parts=[existing,next].filter((x):x is string=>Boolean(x&&x.trim()))
  if(!parts.length)return undefined
@@ -231,9 +237,10 @@ export async function execute(r:Run,dir:string,notify:()=>void,options?:ExecuteO
    r.report=clean(lines.join('\n'))
    pushPhaseEvent('Claude Code returned a verified model result')
   }
+  const initialProblems=classifyProblems(initial.code,initial.problem)
   if(initial.problem.length)r.warn=appendWarn(r.warn,clean(initial.problem.join('\n').slice(-650)))
   if(!r.report||initial.code!==0)r.report=clean((initial.err||initial.stdout||'No report received').slice(-4500))
-  const initialSucceeded=initial.code===0&&!initial.problem.length
+  const initialSucceeded=initial.code===0&&!initialProblems.hard.length
   const shouldValidate=Boolean(r.verify&&r.source==='studio'&&isH&&r.mode==='edit'&&initialSucceeded&&before)
   if(!shouldValidate||!before||cancelled){
    if(!cancelled)r.status=initialSucceeded?'success':'failed'
@@ -304,11 +311,12 @@ export async function execute(r:Run,dir:string,notify:()=>void,options?:ExecuteO
   }
   if(cancelled)return
 
-  if(repairError||!repair||repair.code!==0||repair.problem.length>0){
-   if(repair?.problem.length)r.warn=appendWarn(r.warn,clean(repair.problem.join('\n').slice(-650)))
+  const repairProblems=repair?classifyProblems(repair.code,repair.problem):{hard:[],warnings:[]}
+  if(repair?.problem.length)r.warn=appendWarn(r.warn,clean(repair.problem.join('\n').slice(-650)))
+  if(repairError||!repair||repair.code!==0||repairProblems.hard.length>0){
    const reason=repairError
     ? (rootBroken?'Project location changed during correction.':'Correction could not start.')
-    : repair?.problem.length
+    : repairProblems.hard.length
      ? 'Correction hit worker/tool errors.'
      : 'Correction worker failed.'
    const detail=repairError||repair?.report||repair?.err||repair?.stdout||reason

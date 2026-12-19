@@ -12,6 +12,8 @@ import type {Session,Manager,Message,Access,Provider,Usage} from './types'
 
 const home=homedir()
 const skill=join(home,'.agents','skills','orkestra')
+export const enginePath=join(skill,'engine.mjs')
+export const engineCmd=`node "${enginePath}"`
 export const heliumCmd=windows?`node "${join(home,'.local','bin','helium.mjs')}"`:join(home,'.local','bin','helium')
 const efforts4=['low','medium','high','xhigh'],efforts5=[...efforts4,'max']
 
@@ -39,7 +41,7 @@ const accessText={
  edit:'EDIT + WORKERS: you may launch Orkestra workers with the commands below and, only if the user explicitly asks, edit files inside the project. Other shell commands may be denied.',
  auto:'FULL AUTO: you may run commands without approval. Stay inside the project folder and the worker briefs folder.',
 }
-const followupPolicy='Reminder: management-only default to conserve GPT/Claude quota — answer conversation/status directly; for work or fixes send concise Helium briefs (scope, constraints, acceptance tests, -E medium|high|xhigh), review concise evidence only, send specific feedback to Helium and request verification instead of taking over even small fixes unless explicitly asked, avoid repeated context, stop unproductive retries and report blockers. Opus only if explicitly allowed.'
+const followupPolicy='Reminder: management-only default to conserve GPT/Claude quota — answer conversation/status directly; for work or fixes write a concise private Helium engine plan (scope, constraints, acceptance tests, effort medium|high|xhigh, no shell commands in plans) and run one blocking engine call (no polling unless asked), review concise receipt/evidence only, send specific feedback to Helium and request verification instead of taking over even small fixes unless explicitly asked, avoid repeated context, stop unproductive retries and report blockers. Opus only if explicitly allowed (never via engine).'
 export function buildPrompt(s:Session,dir:string,briefs:string,text:string,first:boolean){
  if(s.access!=='read'&&isDispatch(text))return dispatchPrompt(text,first,dir)
  if(!first){
@@ -51,10 +53,10 @@ export function buildPrompt(s:Session,dir:string,briefs:string,text:string,first
 function preamble(s:Session,dir:string,briefs:string){
  return `You are the project manager in Orkestra Studio, chatting with the user in a side panel. Project folder: ${dir}
 Access for this session — ${accessText[s.access]}
-${s.access==='read'?'':`Follow the Orkestra skill (${join(skill,'SKILL.md')}): read it before your first delegation. Default to management-only to conserve GPT and Claude quota: answer conversation and status questions directly; for work requests translate the user's intent into a concise, improved Helium brief with exact scope, constraints, and acceptance tests. Delegate all implementation, hard work, integration, tests, and corrections to Gemini Helium workers (parallel with disjoint files when independent). Review concise evidence and targeted findings only; send specific feedback to Helium and request verification — do not take over even small fixes unless the user explicitly asks. Avoid repeating context, stop unproductive retries, and report blockers. Only use Opus workers if the user explicitly allows it in this chat.
-Write worker briefs as files in ${briefs} and launch each worker with exactly this command form:
-  ${heliumCmd} -C "${dir}" -M edit -E medium -n <name> -f "${join(briefs,'<name>.md')}"
-(-M plan for read-only work; -E medium|high|xhigh, minimum medium.) Workers can take minutes: start independent ones together in the background and wait for all of them.
+${s.access==='read'?'':`Follow the Orkestra skill (${join(skill,'SKILL.md')}): read it before your first delegation. Default to management-only to conserve GPT and Claude quota: answer conversation and status questions directly; for work requests translate the user's intent into a concise, improved Helium plan with exact scope, constraints, and acceptance tests. Delegate all implementation, hard work, integration, tests, and corrections to Gemini Helium workers via the Orkestra engine (sequential assignments in one plan; split independent work across separate plans with disjoint files when needed). Review concise evidence and targeted findings only; send specific feedback to Helium and request verification — do not take over even small fixes unless the user explicitly asks. Avoid repeating context, stop unproductive retries, and report blockers. Only use Opus workers if the user explicitly allows it in this chat (never route Opus through the engine).
+Write private plan JSON files in ${briefs} (exact schema: {"version":1,"workspaceRoot":${JSON.stringify(dir)},"assignments":[{"id":"a1","name":"<name>","instructions":"<concise brief>","mode":"edit","effort":"medium"}]}, optional wallMs, tokenBudget (best-effort, not hard enforcement), verify, checks[{path,contains}]; mode "plan" for read-only; effort medium|high|xhigh, minimum medium; no shell commands in plans; stops on failure) and launch with one blocking call (no polling unless asked):
+  ${engineCmd} run "${join(briefs,'<name>.json')}"
+Use submit PLAN.json then wait JOBID (or status/cancel JOBID) only when detached execution is needed. Keep full artifacts private; summarize only the compact final receipt.
 `}Keep replies concise and direct; summarize what each worker did and what you verified.
 
 User message:
@@ -76,7 +78,7 @@ function killTree(child:ChildProcess){
 function command(s:Session,dir:string,briefs:string,text:string,first:boolean):{cmd:string;args:string[];stdin?:string;env?:Record<string,string>}{
  const prompt=buildPrompt(s,dir,briefs,text,first)
  if(s.provider==='claude'){
-  const allow=[heliumCmd,'"'+heliumCmd+'"',join(skill,'opus-worker'),`python3 ${join(skill,'learn.py')}`,'git status','git diff','git log','ls']
+  const allow=[engineCmd,join(skill,'opus-worker'),`python3 ${join(skill,'learn.py')}`,'git status','git diff','git log','ls']
   const perm=s.access==='read'?['--permission-mode','plan']:s.access==='edit'?['--permission-mode','acceptEdits','--allowedTools',...allow.map(c=>`Bash(${c}:*)`)]:['--dangerously-skip-permissions']
   return {cmd:claude!,stdin:prompt,args:['-p','--output-format','stream-json','--verbose','--model',s.model,'--effort',s.effort,
    ...(s.thread?['--resume',s.thread]:['--session-id',s.thread=randomUUID()]),'--add-dir',briefs,skill,...perm],

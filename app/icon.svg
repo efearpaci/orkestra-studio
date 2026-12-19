@@ -1,1 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48"><rect width="48" height="48" rx="14" fill="#5847E9"/><g stroke="white" fill="none" stroke-width="4" stroke-linecap="round" transform="rotate(25 24 24)"><path d="M10 22v4M17 15v18M24 9v30M31 15v18M38 22v4"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 380 380" width="380" height="380">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0.5" x2="1" y2="0.5">
+      <stop offset="0%" stop-color="#7741ee"/>
+      <stop offset="50%" stop-color="#a334fc"/>
+      <stop offset="100%" stop-color="#8d47ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="380" height="380" rx="82" fill="#0c0c1a"/>
+  <g fill="url(#g)">
+    <path d="M43 147 C83 135 103 51 190 51 S297 135 337 147 L337 161 C287 154 265 79 190 79 S93 154 43 161 Z"/>
+    <path d="M43 171 C100 167 113 94 190 94 S280 167 337 171 L337 183 L267 181 C258 181 257 178 254 171 C233 105 147 105 126 171 C123 178 122 181 113 181 L43 183 Z"/>
+  </g>
+  <g fill="url(#g)" transform="translate(0 380) scale(1 -1)">
+    <path d="M43 147 C83 135 103 51 190 51 S297 135 337 147 L337 161 C287 154 265 79 190 79 S93 154 43 161 Z"/>
+    <path d="M43 171 C100 167 113 94 190 94 S280 167 337 171 L337 183 L267 181 C258 181 257 178 254 171 C233 105 147 105 126 171 C123 178 122 181 113 181 L43 183 Z"/>
+  </g>
+</svg>

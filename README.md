@@ -1,4 +1,4 @@
-# Orkestra Studio
+# <img src="app/icon.svg" width="32" height="32" alt="Orkestra Studio" align="absmiddle" /> Orkestra Studio
 
 Orkestra Studio is a local workspace dashboard for managing Orkestra worker runs, manager sessions, projects, and usage on **macOS** and **Windows 10/11**. No accounts or credentials are bundled.
 
@@ -42,7 +42,19 @@ node setup/start.mjs
 This command works the same way in macOS Terminal and Windows PowerShell or Command Prompt.
 </details>
 
-The launcher installs only missing helper files, including the Helium worker (`~/.local/bin/helium` on macOS or `%USERPROFILE%\.local\bin\helium.mjs` on Windows) and the `orkestra` skill in `~/.agents/skills/orkestra`. It never overwrites existing files or edits `AGENTS.md`.
+The launcher installs only missing helper files, including the Helium worker (`~/.local/bin/helium` on macOS or `%USERPROFILE%\.local\bin\helium.mjs` on Windows), the `orkestra` skill in `~/.agents/skills/orkestra` (or `%USERPROFILE%\.agents\skills\orkestra` on Windows), and the Orkestra engine (`engine.mjs`) with an adjacent `engine-root.txt` containing the absolute Studio directory. It never overwrites existing, unrelated, or custom files, and does not edit `AGENTS.md`.
+
+### Upgrading an existing installation
+
+To update an existing installation to the Orkestra engine without overwriting your custom files, preferences, account rules, `learn.py` helper, or experience history, run:
+
+```bash
+node setup/install.mjs --upgrade-engine
+```
+
+This refreshes `engine.mjs` and `engine-root.txt`, backs up any changed `SKILL.md` privately under `~/.agents/skills/orkestra/.backups/` (Windows: `%USERPROFILE%\.agents\skills\orkestra\.backups\`), and surgically inserts or updates the engine instructions block without breaking YAML frontmatter. Re-running it is idempotent.
+
+If you **move the Orkestra Studio folder**, run `npm ci` in the new folder and then run `node setup/install.mjs --upgrade-engine` to re-link `engine-root.txt` and refresh `engine.mjs`.
 
 ## Provider Setup
 
@@ -51,6 +63,26 @@ You can explore Studio without connecting any accounts. To run workers or manage
 - **Google Antigravity CLI** for Helium workers and Gemini managers. Place it at `~/.gemini/bin/agy` on macOS or `%USERPROFILE%\.gemini\bin\agy.exe` on Windows (or anywhere on `PATH`), run `agy login`, and run `agy models` to confirm `gemini-helium-medium` is available.
 - **Codex** (optional) populates local usage data and supports Astra manager sessions.
 - **Claude Code** (optional) supports Claude managers and Opus 5.5 Medium workers. Run `claude auth login --claudeai` if your subscription includes it. Opus workers require Python and per-run authorization in the launch dialog.
+
+## Orkestra Engine
+
+Substantive Helium work uses the durable Orkestra engine by default:
+
+```bash
+# macOS / Linux
+node "$HOME/.agents/skills/orkestra/engine.mjs" run /absolute/private/plan.json
+```
+
+```powershell
+# Windows PowerShell
+node "$env:USERPROFILE\.agents\skills\orkestra\engine.mjs" run C:\absolute\private\plan.json
+```
+
+- **`run PLAN.json`** runs sequentially (stopping on failure), blocks with no polling needed unless requested, and prints only a compact final receipt JSON (`jobId`, `status`, `tokens`, `retriesUsed`, `summary`, `assignments`, `started`, `ended`).
+- **`submit PLAN.json`** starts a detached job and prints `{"jobId":"..."}` immediately. Use **`wait JOBID`**, **`status JOBID`**, or **`cancel JOBID`** when detached control is needed.
+- **Plan schema:** `{ version: 1, jobId?, workspaceRoot, wallMs?, tokenBudget?, assignments: [{ id, name, instructions, mode: "plan" | "edit", effort: "medium" | "high" | "xhigh", verify?, checks?: [{ path, contains }] }] }`. `workspaceRoot` must be an absolute path; `jobId` is an optional UUID used by Studio.
+- **Durable job folder:** detailed artifacts (`plan.json`, `progress.json`, `events.ndjson`, `receipt.json`, and an optional `cancel` marker file) are stored privately under `~/.orkestra/jobs/<jobId>/` (`%USERPROFILE%\.orkestra\jobs\<jobId>\` on Windows). Override with an absolute `ORKESTRA_JOBS` path.
+- **Limitations:** plans cannot execute arbitrary shell commands (`checks` inspect relative files only). `tokenBudget` is best-effort stop control between assignments or retries, not hard provider-side token enforcement. Claude Opus workers are never routed through the engine. Scope restrictions are prompt-enforced, not an OS-level sandbox.
 
 ## Core Workspace Features
 
@@ -63,9 +95,9 @@ The Overview displays a live roster grouped by project, showing running workers,
 
 ### Project Connection
 
-Open **Projects** or click **Connect folder** on the Overview to register a trusted local directory. You can pick a folder with the native folder dialog, type an absolute path manually, or leave the path empty to create a fresh workspace inside Studio. Existing folders require explicit confirmation before they are added.
+Open **Projects** or click **Choose folder** on the Overview to register a trusted local directory. Use the in-app folder browser or the native folder picker (with no home-directory restriction; safe external folders and mounted volumes are supported while symlinks, system, hidden, and overlapping folders are blocked), type an absolute path manually, or leave the path empty to create a fresh workspace inside Studio. Existing folders require explicit confirmation before they are added.
 
-Use the project scope menu in the top bar to focus on **All projects**, a single managed folder, or read-only **Imported runs** grouped by project label.
+You can also select or connect a project directly when launching a worker run or starting a manager session. Use the project scope menu in the top bar to focus on **All projects**, a single managed folder, or read-only **Imported runs** grouped by project label.
 
 ### Grouped Runs
 
@@ -89,7 +121,7 @@ Inside **More tools**, open **Analytics** to review token usage breakdowns, coho
 
 Open **Managers** to start or continue sessions with Astra, Claude, or Gemini managers. Sessions keep their conversation history locally and let you switch model or effort for the next message.
 
-- **Access levels** control what a manager may do. **Read only** answers without edits or workers. **Edit + workers** permits project edits and worker delegation where supported. **Full auto** runs commands without asking and should only be used in trusted folders.
+- **Access levels** control what a manager may do. **Read only** answers without edits or workers. **Edit + workers** permits project edits and worker delegation where supported (via the Orkestra engine by default for Helium work). **Full auto** runs commands without asking and should only be used in trusted folders.
 - **`/dispatch` review** turns a message starting with `/dispatch ` into a structured proposal card for one Helium run with scope, brief, mode, and effort. Nothing executes until you click **Approve & launch Helium**. This shortcut requires **Edit + workers** or **Full auto** access.
 - **Insert handoff** inserts a sanitized, fingerprinted summary of the current project's tasks and recent runs into the composer so a new or ongoing manager session has context without copying raw logs or paths. Validation evidence in a handoff is labeled as potentially stale.
 
@@ -105,7 +137,7 @@ When launching a **Gemini Helium** run in **Allow edits** mode (directly or from
 
 ## Local Data Privacy
 
-Studio stores runs, briefs, sessions, tasks, and observed diffs locally in its `.studio` database and binds to `127.0.0.1` for local use only. Do not expose or host it on a public network.
+Studio stores runs, briefs, sessions, tasks, and observed diffs locally in its `.studio` database and binds to `127.0.0.1` for local use only. Detailed Orkestra engine job artifacts are stored privately under `~/.orkestra/jobs` (`%USERPROFILE%\.orkestra\jobs` on Windows, or `ORKESTRA_JOBS`). Do not expose or host Studio on a public network.
 
 When you start a worker or manager turn, the brief, conversation, and any accessed project files are sent to your chosen provider (Google Antigravity, Codex, or Claude Code) under your own account. Keep credentials and private secrets out of briefs and connected folders, and review file diffs after edit runs because scope restrictions are prompt-enforced.
 
@@ -114,6 +146,10 @@ When you start a worker or manager turn, the brief, conversation, and any access
 To restart Studio after pulling updates, stop the running terminal and launch `Start Studio.command` or `Start Studio.bat` again. The launcher rebuilds automatically when the source changes.
 
 ```bash
+npm run check
 npm test
+npm run build
 npm run integration
 ```
+
+For offline smoke verification without live provider calls, run `studio-smoke`. The optional macOS `engine-pilot --live` check uses real provider quotas.

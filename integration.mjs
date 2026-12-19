@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -250,15 +250,108 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     const pickTestJson = await pickTest.json();
     assert.match(pickTestJson.error || '', /disabled in test mode/i);
 
-    // Project path validation rejects home, hidden/settings roots, relative, outside home, and overlapping paths
+    // Project path validation rejects home, hidden/settings roots, relative, UNC, system/drive roots, and overlapping paths
     const home = homedir();
     assertRejected((await post(base, { action: 'project', name: 'HomeDir', path: home })).status);
     assertRejected((await post(base, { action: 'project', name: 'DotConfig', path: join(home, '.config') })).status);
     assertRejected((await post(base, { action: 'project', name: 'LibraryDir', path: join(home, 'Library') })).status);
     assertRejected((await post(base, { action: 'project', name: 'AppDataDir', path: join(home, 'AppData') })).status);
     assertRejected((await post(base, { action: 'project', name: 'RelPath', path: 'relative/path' })).status);
-    assertRejected((await post(base, { action: 'project', name: 'OutsideHome', path: baseTmp })).status);
-    assertRejected((await post(base, { action: 'project', name: 'OverlapExact', path: project.path })).status);
+    assertRejected((await post(base, { action: 'project', name: 'UncWin', path: '\\\\server\\share\\proj' })).status);
+    assertRejected((await post(base, { action: 'project', name: 'UncPosix', path: '//server/share/proj' })).status);
+    assertRejected((await post(base, { action: 'project', name: 'RootDir', path: process.platform === 'win32' ? 'C:\\' : '/' })).status);
+    if (process.platform === 'darwin') {
+      assertRejected((await post(base, { action: 'project', name: 'VolumesRoot', path: '/Volumes' })).status);
+      assertRejected((await post(base, { action: 'project', name: 'EtcDir', path: '/etc' })).status);
+    }
+    assertRejected((await post(base, { action: 'project', name: 'OverlapBase', path: baseTmp })).status);
+    // Exact match on an existing managed project reuses it instead of duplicating
+    const exactReuseRes = await post(base, { action: 'project', name: 'OverlapExact', path: project.path });
+    if (process.platform === 'win32') {
+      assertRejected(exactReuseRes.status);
+    } else {
+      assert.equal(exactReuseRes.status, 200);
+      const exactReuse = await exactReuseRes.json();
+      assert.equal(exactReuse.id, project.id);
+      assert.equal(exactReuse.reused, true);
+    }
+
+    // Guarded listDirs rejects missing header, cross-origin, UNC, symlinks, and system paths
+    const listNoHeader = await fetch(`${base}/api/studio`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: base },
+      body: JSON.stringify({ action: 'listDirs' }),
+    });
+    assertRejected(listNoHeader.status);
+    assertRejected((await post(base, { action: 'listDirs' }, { origin: 'https://evil.example' })).status);
+    assertRejected((await post(base, { action: 'listDirs', path: '\\\\server\\share\\proj' })).status);
+    assertRejected((await post(base, { action: 'listDirs', path: '//server/share/proj' })).status);
+    if (process.platform !== 'win32') {
+      assertRejected((await post(base, { action: 'listDirs', path: '/etc' })).status);
+    }
+
+    const realHome = await realpath(home);
+    const listHomeRes = await post(base, { action: 'listDirs' });
+    assert.equal(listHomeRes.status, 200);
+    const listHome = await listHomeRes.json();
+    assert.equal(listHome.path, realHome);
+    assert.equal(listHome.canSelect, false);
+    assert.ok(Array.isArray(listHome.roots) && listHome.roots.some((r) => r.kind === 'home' && r.path === realHome));
+    assert.ok(listHome.entries.every((e) => !e.name.startsWith('.') && !/^(library|appdata)$/i.test(e.name)));
+
+    // Real external folder outside home: browse filtering, create, exact reuse, overlap rejection
+    const extParent = resolve(baseTmp, 'ext-browse');
+    const extProj = resolve(extParent, 'alpha-app');
+    const extOther = resolve(extParent, 'beta-app');
+    const extChild = resolve(extProj, 'sub');
+    await mkdir(extChild, { recursive: true });
+    await mkdir(extOther, { recursive: true });
+    await mkdir(resolve(extParent, '.hidden'), { recursive: true });
+    await mkdir(resolve(extParent, 'Library'), { recursive: true });
+    await writeFile(resolve(extParent, 'README.txt'), 'not a folder');
+    let symlinkCreated = false;
+    const extLink = resolve(extParent, 'link-out');
+    try {
+      await symlink(extOther, extLink);
+      symlinkCreated = true;
+    } catch {}
+
+    const listExtRes = await post(base, { action: 'listDirs', path: extParent });
+    assert.equal(listExtRes.status, 200);
+    const listExt = await listExtRes.json();
+    assert.deepEqual(listExt.entries.map((e) => e.name), ['alpha-app', 'beta-app']);
+    if (symlinkCreated) {
+      assertRejected((await post(base, { action: 'listDirs', path: extLink })).status);
+      assertRejected((await post(base, { action: 'project', name: 'LinkProj', path: extLink })).status);
+    }
+
+    const realExtProj = await realpath(extProj);
+    const createExtRes = await post(base, { action: 'project', name: 'ExtApp', path: extProj });
+    assert.equal(createExtRes.status, 200);
+    const extProject = await createExtRes.json();
+    assert.equal(extProject.path, realExtProj);
+    assert.equal(extProject.path.startsWith(realHome + sep), false, 'External test project should be outside home');
+
+    // Exact folder reuse returns existing project without duplicating
+    const reuseRes = await post(base, { action: 'project', name: 'IgnoredDuplicateName', path: extProj });
+    assert.equal(reuseRes.status, 200);
+    const reusedProject = await reuseRes.json();
+    assert.equal(reusedProject.id, extProject.id);
+    assert.equal(reusedProject.reused, true);
+
+    const listExtSelected = await (await post(base, { action: 'listDirs', path: extProj })).json();
+    assert.equal(listExtSelected.canSelect, true);
+    assert.deepEqual(listExtSelected.existingProject, { id: extProject.id, name: 'ExtApp' });
+
+    // Non-exact child overlap stays rejected
+    assertRejected((await post(base, { action: 'project', name: 'ExtChild', path: extChild })).status);
+
+    // Handoff works for external project without leaking path
+    const extHandoffRes = await post(base, { action: 'handoff', project: extProject.id });
+    assert.equal(extHandoffRes.status, 200);
+    const extHandoff = await extHandoffRes.json();
+    assert.ok(extHandoff.text.includes(`Project handoff: ExtApp (${extProject.id})`));
+    assert.equal(extHandoff.text.includes(realExtProj), false, 'Handoff leaked external project path');
 
     // Queue pause validation, persistence, and preservation across settings updates
     assertRejected((await post(base, { action: 'queuePause', paused: 'yes' })).status);
