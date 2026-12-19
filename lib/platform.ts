@@ -10,6 +10,7 @@ function locate(name:string,folder:string){
 }
 export const agy=process.env.HELIUM_AGY||locate('agy','.gemini/bin')
 export const claude=locate('claude','.local/bin')
+export const codex=process.env.ORK_CODEX||['/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'].find(p=>!windows&&existsSync(p))||locate('codex','.local/bin')
 export const python=locate(windows?'python':'python3','.local/bin')||locate('py','.local/bin')
 export function allowed(home:string,path:string){
  const rel=relative(home,path),parts=rel.split(sep)

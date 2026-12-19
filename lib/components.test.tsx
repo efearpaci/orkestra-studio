@@ -14,7 +14,7 @@ import {groups} from './view'
 const noop=()=>{}
 const run=parseHelium([JSON.stringify({event:'init',init:{model:'gemini-helium-low'}}),JSON.stringify({event:'result',result:{duration_seconds:12,status:'SUCCESS',response:'ok',usage:{input_tokens:100,output_tokens:30,thinking_tokens:20,cache_read_tokens:40}}})].join('\n'),'20261219-030000-legacy-123.jsonl',false)
 const runs=[{...run,name:'Verification',id:'2',start:run.start+5000},run]
-const s:Snapshot={runs,projects:[{id:'p',name:'Project',path:'/test'}],lessons:[],tasks:[],config:{effort:'medium',budget:0,limit:2},now:Date.now(),helium:true,claude:false}
+const s:Snapshot={sessions:[],managers:[],runs,projects:[{id:'p',name:'Project',path:'/test'}],lessons:[],tasks:[],config:{effort:'medium',budget:0,limit:2},now:Date.now(),helium:true,claude:false}
 test('legacy effort is retained, no double count, launch never offers low',()=>{
  assert.equal(run.effort,'low');assert.equal(run.usage.total,130)
  const form=render(<Launch draft={{}} s={s} close={noop} submit={async()=>{}}/>)

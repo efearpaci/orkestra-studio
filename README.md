@@ -48,6 +48,24 @@ You can explore Studio without connecting any accounts. To launch workers, insta
 - **Codex (optional):** Open Codex desktop sessions to populate usage data, and invoke `$orkestra` in a new Codex chat.
 - **Claude Code (optional):** Run `claude auth login --claudeai` if your subscription includes Opus 5.5. Studio looks for `~/.local/bin/claude` (Windows: `%USERPROFILE%\.local\bin\claude.exe`) or `claude` on your `PATH`. Opus workers need Python. Each Opus launch requires confirmation.
 
+## Manager chat
+
+Open **Managers** in the sidebar to chat with a project manager that plans the work and delegates it to Helium workers.
+
+1. Click **New session**, then pick the project, the manager and its model and effort:
+   - **Astra 6.3** through Codex
+   - **Opus 5.5** or **Sonnet 5.5** through Claude Code
+   - **Gemini Helium, Neon or Carbon** through Antigravity
+2. Choose what the manager may do on its own:
+   - **Read only:** reads and answers.
+   - **Edit + workers:** edits project files and launches Orkestra workers, but other shell commands are denied.
+   - **Full auto:** runs any command without asking. Use it only in trusted projects.
+
+   Gemini managers offer only Read only and Full auto, because Antigravity can't allow just the worker commands.
+3. Chat as you would in the provider's own app. Each session keeps its history and resumes the same provider conversation, even after Studio restarts. You can change the model or effort for the next message, rename or delete sessions, and press **Stop** to end a running turn.
+
+Workers that a manager launches appear under **Runs**. Managers use your own CLI sign-ins and count against your plan limits.
+
 ## First Run & Security
 
 1. Select **New run** and choose **Playground**, a fresh folder inside Studio.

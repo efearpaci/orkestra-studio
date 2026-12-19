@@ -10,8 +10,9 @@ import {promisify} from 'node:util'
 import {connect} from './lib/database'
 import {active,execute,empty,helium,opus,logDir} from './lib/runner'
 import {scanHelium} from './lib/history'
+import {managers,validChoice,newSession,turn,info,running} from './lib/manager'
 import {readLessons,readAstra,parseGoogle} from './lib/telemetry'
-import type {Snapshot,Run,Task} from './lib/types'
+import type {Snapshot,Run,Task,Session} from './lib/types'
 
 const port=Number(process.env.PORT||4317),host='127.0.0.1',base=process.cwd(),home=homedir()
 const testing=process.env.STUDIO_TEST==='1'
@@ -33,14 +34,17 @@ if(!state.projects.length){
 for(const r of state.runs)if(r.source==='studio'&&wait(r)){
  r.status='interrupted';r.warn='Studio restarted. Inspect the work folder before retrying.';r.end=Date.now();await save('runs',r)
 }
-const snap:Snapshot=Object.assign(state,{lessons:[],now:Date.now(),helium:false,claude:false}) as Snapshot
+for(const s of state.sessions)if(s.status==='running'){
+ s.status='idle';s.messages.push({id:uid(),role:'error',text:'Studio restarted during this turn. Check the project folder, then continue.',at:Date.now()});await save('sessions',s)
+}
+const snap:Snapshot=Object.assign(state,{lessons:[],now:Date.now(),helium:false,claude:false,managers:managers()}) as unknown as Snapshot
 let revision=0
 function notify(){
  revision++
  for(const c of ws.clients)if(c.readyState===1)c.send(String(revision))
 }
 function snapshot(){
- return {...snap,now:Date.now(),runs:state.runs.map(({diff,brief,report,events,cwd,...r})=>({...r,events:[],report:'',diff:''})).sort((a,b)=>b.start-a.start)}
+ return {...snap,now:Date.now(),managers:managers(),sessions:state.sessions.map(info).sort((a,b)=>b.updated-a.updated),runs:state.runs.map(({diff,brief,report,events,cwd,...r})=>({...r,events:[],report:'',diff:''})).sort((a,b)=>b.start-a.start)}
 }
 let reading=false
 async function sync(){
@@ -96,6 +100,13 @@ function pump(){
   }).catch(e=>console.error('Worker persistence failed',String(e)))
  }
  notify()
+}
+function startTurn(s:Session,dir:string,text:string){
+ let saving=0
+ void turn(s,dir,root,text,final=>{
+  notify()
+  if(final||Date.now()-saving>2000){saving=Date.now();void save('sessions',s).catch(e=>console.error('Session save failed',String(e)))}
+ }).catch(async e=>{s.status='failed';s.error=String(e);s.messages.push({id:uid(),role:'error',text:'Could not start the manager: '+String(e),at:Date.now()});await save('sessions',s);notify()})
 }
 function check(v:unknown,msg:string):asserts v{if(!v)throw Error(msg)}
 function field(s:unknown,max=100){check(typeof s==='string'&&s.trim()&&s.trim().length<=max&&!s.includes('\0'),'Enter a valid value up to '+max+' characters.');return s.trim()}
@@ -156,6 +167,35 @@ async function change(b:any){
   }else active.get(run.id)?.cancel()
   notify();break
  }
+ case 'sessionCreate':{
+  check(project,'Choose a managed project.')
+  check(validChoice(b.provider,b.model,b.effort,b.access),'That manager, model, effort or access level is unavailable.')
+  check(state.sessions.length<200,'Too many sessions. Delete some first.')
+  const text=field(b.text,12000)
+  const s=newSession({project:project.id,provider:b.provider,model:b.model,effort:b.effort,access:b.access,title:b.title?field(b.title,60):undefined},text)
+  state.sessions.push(s);await save('sessions',s)
+  startTurn(s,project.path,text);return {id:s.id}
+ }
+ case 'sessionSend':{
+  const s=state.sessions.find(x=>x.id===b.id);check(s,'Session not found.')
+  check(s.status!=='running','The manager is still working. Wait or stop it first.')
+  const p=state.projects.find(x=>x.id===s.project);check(p,'This session\'s project was removed.')
+  if(b.model||b.effort){check(validChoice(s.provider,b.model||s.model,b.effort||s.effort),'Invalid model or effort.');s.model=b.model||s.model;s.effort=b.effort||s.effort}
+  check(running.size<4,'Four managers are already working. Wait for one to finish.')
+  startTurn(s,p.path,field(b.text,12000));break
+ }
+ case 'sessionStop':{const s=state.sessions.find(x=>x.id===b.id);check(s&&running.has(s.id),'This manager is not working.');running.get(s.id)!.cancel();break}
+ case 'sessionUpdate':{
+  const s=state.sessions.find(x=>x.id===b.id);check(s,'Session not found.')
+  if(b.title)s.title=field(b.title,60)
+  if(b.access){check(s.status!=='running'&&validChoice(s.provider,s.model,s.effort,b.access),'Invalid access level.');s.access=b.access}
+  s.updated=Date.now();await save('sessions',s);notify();break
+ }
+ case 'sessionDelete':{
+  const i=state.sessions.findIndex(x=>x.id===b.id);check(i>=0,'Session not found.')
+  check(!running.has(b.id),'Stop the manager before deleting this session.')
+  await remove('sessions',b.id);state.sessions.splice(i,1);notify();break
+ }
  case 'refresh':void quota();void sync();break
  default:throw Error('Unknown command.')
  }
@@ -176,8 +216,8 @@ const server=createServer(async(req,res)=>{
  try{
   check(req.headers['x-orkestra']==='1','Invalid client')
   if(req.method==='GET'){
-   const id=url.searchParams.get('id')
-   const data=id?state.runs.find(r=>r.id===id):snapshot()
+   const id=url.searchParams.get('id'),sid=url.searchParams.get('session')
+   const data=sid?state.sessions.find(s=>s.id===sid):id?state.runs.find(r=>r.id===id):snapshot()
    check(data,'Run not found.');res.end(JSON.stringify(data));return
   }
   check(req.method==='POST'&&req.headers.origin===origin&&req.headers['content-type']==='application/json','Invalid origin or method')
@@ -199,6 +239,7 @@ setInterval(()=>void sync(),3500)
 setInterval(()=>{if(ws.clients.size)void quota()},180000)
 for(const signal of ['SIGINT','SIGTERM'])process.once(signal,async()=>{
  for(const a of active.values())a.cancel()
+ for(const m of running.values())m.cancel()
  server.close()
  for(const c of ws.clients)c.terminate()
  await new Promise(r=>setTimeout(r,2000))

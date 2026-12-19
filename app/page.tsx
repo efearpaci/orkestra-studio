@@ -1,6 +1,6 @@
 'use client'
 import {useEffect,useRef,useState,useCallback} from 'react'
-import {Moon,Sun,Activity,BarChart3,PanelLeft,Brain,ChevronDown,ChevronRight,Columns3,Folder,GitCompareArrows,Inbox,LayoutDashboard,Menu,Plus,Search,Settings2,Terminal,Workflow,X,ArrowRight,Monitor,CheckCheck} from 'lucide-react'
+import {Moon,Sun,Activity,BarChart3,PanelLeft,Brain,ChevronDown,ChevronRight,Columns3,Folder,GitCompareArrows,Inbox,LayoutDashboard,Menu,Plus,Search,Settings2,Terminal,Workflow,X,ArrowRight,Monitor,CheckCheck,MessagesSquare} from 'lucide-react'
 import type {Snapshot,Run,Task} from '../lib/types'
 import {active,api,cap,compact,label,model,fmt} from '../lib/view'
 import Timeline,{Provider} from '../lib/Timeline'
@@ -9,12 +9,13 @@ import {Memory,Runs,Settings,Usage} from '../lib/Panels'
 import Analytics from '../lib/Analytics'
 import Board from '../lib/Board'
 import Compare from '../lib/Compare'
+import Chat from '../lib/Chat'
 
 const pages=[
  ['Overview',LayoutDashboard],['Runs',Activity],['Attention',Inbox],['Compare',GitCompareArrows],
- ['Projects',Folder],['Task board',Columns3],['Analytics',BarChart3],['Memory',Brain],['Settings',Settings2]
+ ['Projects',Folder],['Task board',Columns3],['Analytics',BarChart3],['Memory',Brain],['Settings',Settings2],['Managers',MessagesSquare]
 ] as const
-const titles=['Overview','Runs','Needs attention','Compare runs','Projects','Task board','Analytics','Learning memory','Settings']
+const titles=['Overview','Runs','Needs attention','Compare runs','Projects','Task board','Analytics','Learning memory','Settings','Manager sessions']
 export default function Studio(){
  const [s,update]=useState<Snapshot>(),[live,connect]=useState(false),[page,set]=useState(0),[project,scope]=useState('')
  const [menu,open]=useState(false),[draft,launch]=useState<Draft>(),[newProject,create]=useState(false),[detail,inspect]=useState(''),[search,find]=useState(false),[q,query]=useState(''),[error,fail]=useState(''),[pair,compare]=useState(''),[ack,read]=useState<string[]>([])
@@ -40,14 +41,15 @@ export default function Studio(){
  const target=project==='external'?'':project
  const matched=s.runs.filter(r=>[r.name,label(r),model(r),r.effort,r.status].join(' ').toLowerCase().includes(q.toLowerCase()))
  const add=()=>launch({project:target})
- const manage=()=>go(8)
+ const manage=()=>go(9)
+ const working=s.sessions.filter(x=>x.status==='running').length
  const sections=['Workspace','','','','Organize','','Insights','','']
  return <div className={'shell '+(menu?'opened':'')}>
  {menu&&<button className="shade" onClick={()=>open(false)} aria-label="Close menu"/>}
  <aside className="sidebar">
  <button className="brand" onClick={()=>go(0)}><img src="/icon.svg" width={34} height={34} alt=""/>Orkestra<span>Studio</span></button>
- <nav>{[0,1,2,4,5,3,6,7,8].map(i=>{const [name,Icon]=pages[i];return <div key={name}>{i===3&&<button aria-expanded={more} onClick={()=>tools(!more)}><ChevronDown/>{more?'Fewer tools':'More tools'}</button>}{(![3,6,7].includes(i)||more||page===i)&&<button className={i===page?'selected':''} onClick={()=>go(i)}><Icon/>{name}{i===2&&!!attention.length&&<b>{attention.length}</b>}{i===1&&!!busy.length&&<em>{busy.length}</em>}</button>}</div>})}</nav>
- <div className="sidefoot"><button className="agent" onClick={manage}><Provider kind="astra"/><div><b>Astra 6.3</b><small>Manager · {cap(s.astra?.effort||'unknown')}</small></div><ChevronRight size={16}/></button><span className="machine"><Monitor size={14}/>Local workspace</span></div>
+ <nav>{[0,9,1,2,4,5,3,6,7,8].map(i=>{const [name,Icon]=pages[i];return <div key={name}>{i===3&&<button aria-expanded={more} onClick={()=>tools(!more)}><ChevronDown/>{more?'Fewer tools':'More tools'}</button>}{(![3,6,7].includes(i)||more||page===i)&&<button className={i===page?'selected':''} onClick={()=>go(i)}><Icon/>{name}{i===2&&!!attention.length&&<b>{attention.length}</b>}{i===1&&!!busy.length&&<em>{busy.length}</em>}{i===9&&!!working&&<em>{working}</em>}</button>}</div>})}</nav>
+ <div className="sidefoot"><button className="agent" onClick={manage}><Provider kind="astra"/><div><b>Manager chat</b><small>{working?working+' working':s.sessions.length+' sessions'}</small></div><ChevronRight size={16}/></button><span className="machine"><Monitor size={14}/>Local workspace</span></div>
  </aside>
  <main className="desk">
  <header><button className="icon mobile" aria-label="Open menu" onClick={()=>open(true)}><Menu/></button>
@@ -57,7 +59,7 @@ export default function Studio(){
  <div className="content">
  {error&&<p className="warn">{error}</p>}
  <div className="spread headline"><div><h1>{titles[page]}</h1>{page===0&&<p>{busy.length?busy.length+" active workers":"No active workers"}</p>}</div>
- {page===4?<button className="primary" onClick={()=>create(true)}><Plus/>Add project</button>:page!==8&&page!==7&&<button className="primary" onClick={add}><Plus/>New run</button>}</div>
+ {page===4?<button className="primary" onClick={()=>create(true)}><Plus/>Add project</button>:page!==8&&page!==7&&page!==9&&<button className="primary" onClick={add}><Plus/>New run</button>}</div>
  {page===0&&<>
  <button className="mapToggle" aria-expanded={expanded} onClick={()=>expand(!expanded)}><Workflow/>Execution map<ChevronDown/></button>
  {expanded&&<Timeline key={project} runs={runs} inspect={inspect} launch={add} manager={manage}/>}
@@ -71,6 +73,7 @@ export default function Studio(){
  {page===6&&<Analytics runs={runs} astra={s.astra} inspect={inspect}/>}
  {page===7&&<Memory s={s}/>}
  {page===8&&<Settings s={s} save={send}/>}
+ {page===9&&<Chat s={s} project={target} send={send}/>}
  </div></main>
  {search&&<Dialog title="Find a run or page" close={()=>find(false)}><div className="searchbox"><Search/><input autoFocus placeholder="Search runs, models and pages" value={q} onChange={e=>query(e.target.value)}/></div><div className="commands">{pages.map(([n,I],i)=>n.toLowerCase().includes(q.toLowerCase())&&<button key={i} onClick={()=>go(i)}><I/>{n}</button>)}{matched.slice(0,25).map(r=><button key={r.id} onClick={()=>{find(false);inspect(r.id)}}><Provider kind={r.model}/>{label(r)}<small>{model(r)} {cap(r.effort)}</small></button>)}{!matched.length&&!pages.some(([n])=>n.toLowerCase().includes(q.toLowerCase()))&&<p>No results</p>}</div></Dialog>}
  {newProject&&<ProjectForm close={()=>create(false)} submit={async b=>{const p=await send(b);scope(p.id);create(false);go(5)}}/>}

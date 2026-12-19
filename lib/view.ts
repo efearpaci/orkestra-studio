@@ -23,3 +23,9 @@ export async function api(data?:object,id?:string){
  const res=await fetch('/api/studio'+(id?'?id='+encodeURIComponent(id):''),{method:data?'POST':'GET',headers:{'X-Orkestra':'1','Content-Type':'application/json'},cache:'no-store',body:JSON.stringify(data)})
  const r=await res.json();if(!res.ok)throw Error(r.error);return r
 }
+export async function session(id:string){
+ const res=await fetch('/api/studio?session='+encodeURIComponent(id),{headers:{'X-Orkestra':'1'},cache:'no-store'})
+ const r=await res.json();if(!res.ok)throw Error(r.error);return r as import('./types').Session
+}
+export const managerKind=(p:string)=>p==='codex'?'astra':p==='claude'?'opus':'helium'
+export const accessLabel={read:'Read only',edit:'Edit + workers',auto:'Full auto'} as const
