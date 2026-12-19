@@ -45,7 +45,7 @@ describe('label safe descriptive titles', () => {
 
   it('never leaks prompts, paths, secrets, or sensitive filenames and summarizes actions/extensions', () => {
     const promptRun = makeRun({
-      name: 'please-read-my-private-billing-document-and-summarize-it',
+      name: 'please-read-my-private-billing-document-and-summarize-every-single-line-item-for-the-quarter',
       mode: 'edit',
       events: ['edit_file done', 'write_file done'],
       files: ['App.tsx', 'view.ts', 'creds.env', 'server.key'],
@@ -75,6 +75,48 @@ describe('label safe descriptive titles', () => {
     });
     assert.equal(label(tokenRun), 'Run checks and commands');
     assert.equal(label(tokenRun).includes('sk-1234'), false);
+  });
+
+  it('keeps long descriptive names truncated on a word boundary and counts nested file paths', () => {
+    assert.equal(
+      label(makeRun({ name: 'Fix folder picker overlap with built-in Playground', mode: 'edit', files: ['lib/a.ts'] })),
+      'Fix folder picker overlap with built in playground',
+    );
+
+    const longTitle = label(makeRun({
+      name: 'Fix folder picker overlap with built-in Playground dialog layout issues',
+      mode: 'edit',
+      events: ['edit_file done'],
+      files: ['lib/a.ts'],
+    }));
+    assert.equal(longTitle, 'Fix folder picker overlap with built in playground dialog…');
+    assert.equal(longTitle.startsWith('Edit '), false);
+    assert.ok(longTitle.length <= 60);
+
+    const nestedFilesRun = makeRun({
+      name: 'task',
+      mode: 'edit',
+      events: ['edit_file done'],
+      files: ['lib/a.ts', 'lib\\b.test.ts', 'server.ts', 'secrets/.env', 'lib/'],
+    });
+    assert.equal(label(nestedFilesRun), 'Edit 3 .ts files');
+
+    const urlRun = makeRun({
+      name: 'https://example.com/issue',
+      mode: 'plan',
+      events: ['search_web done'],
+      files: [],
+    });
+    assert.equal(label(urlRun), 'Research web references');
+    assert.equal(label(urlRun).includes('example.com'), false);
+
+    const relPathRun = makeRun({
+      name: 'fix/lib/view.ts',
+      mode: 'edit',
+      events: ['edit_file done'],
+      files: ['lib/view.ts'],
+    });
+    assert.equal(label(relPathRun), 'Edit 1 .ts file');
   });
 });
 

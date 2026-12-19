@@ -1,4 +1,4 @@
-import {windows,agy,claude,python} from './lib/platform'
+import {windows,agy,claude,python,overlaps} from './lib/platform'
 import next from 'next'
 import {createServer} from 'node:http'
 import {WebSocketServer} from 'ws'
@@ -17,7 +17,7 @@ import {readLessons,readAstra,parseGoogle} from './lib/telemetry'
 import {createFolderPicker,pickerCommand} from './lib/folder-picker'
 import {listDeviceFolders,validateProjectDirectory} from './lib/DeviceFolders'
 import {createEngineStudio} from './lib/engineStudio'
-import {previewGitPush,executeGitPush,DEFAULT_PUSH_LOCKS} from './lib/gitPush'
+import {previewGitPush,executeGitPush,executeGitCommit,DEFAULT_PUSH_LOCKS} from './lib/gitPush'
 import type {Snapshot,Run,Task,Session} from './lib/types'
 
 const port=Number(process.env.PORT||4317),host='127.0.0.1',base=process.cwd(),home=homedir()
@@ -281,11 +281,16 @@ function startTurn(s:Session,dir:string,text:string){
 function check(v:unknown,msg:string):asserts v{if(!v)throw Error(msg)}
 function field(s:unknown,max=100){check(typeof s==='string'&&s.trim()&&s.trim().length<=max&&!s.includes('\0'),'Enter a valid value up to '+max+' characters.');return s.trim()}
 async function projectRefsForValidation(){
- return Promise.all(state.projects.map(async p=>({
-  id:p.id,
-  name:p.name,
-  path:await realpath(p.path).catch(()=>p.path),
- })))
+ const realRoot=await realpath(root).catch(()=>root)
+ return Promise.all(state.projects.map(async p=>{
+  const realProjectPath=await realpath(p.path).catch(()=>p.path)
+  return {
+   id:p.id,
+   name:p.name,
+   path:realProjectPath,
+   ...(overlaps(realRoot,realProjectPath)?{managed:true}:{}),
+  }
+ }))
 }
 async function handleListDirs(b:any){
  return listDeviceFolders(b?.path,{
@@ -339,6 +344,24 @@ async function handleGitPush(b:any){
    project:project.id,
    expectedRepo:typeof b.expectedRepo==='string'?b.expectedRepo:'',
    expectedBranch:typeof b.expectedBranch==='string'?b.expectedBranch:'',
+   expectedSha:typeof b.expectedSha==='string'?b.expectedSha:'',
+   confirmed:b.confirmed===true,
+  },
+  project.path,
+  {
+   isManagedWorkActive:hasActiveManagedWork,
+   locks:DEFAULT_PUSH_LOCKS,
+  },
+ )
+}
+async function handleGitCommit(b:any){
+ const project=resolveManagedProject(b)
+ check(b.confirmed===true,'Explicit confirmation is required before committing.')
+ return executeGitCommit(
+  {
+   project:project.id,
+   message:typeof b.message==='string'?b.message:'',
+   files:Array.isArray(b.files)?b.files:[],
    expectedSha:typeof b.expectedSha==='string'?b.expectedSha:'',
    confirmed:b.confirmed===true,
   },
@@ -565,6 +588,9 @@ const server=createServer(async(req,res)=>{
   }
   if(b&&typeof b==='object'&&b.action==='gitPush'){
    res.end(JSON.stringify(await handleGitPush(b)));return
+  }
+  if(b&&typeof b==='object'&&b.action==='gitCommit'){
+   res.end(JSON.stringify(await handleGitCommit(b)));return
   }
   const result=chain.then(()=>change(b));chain=result.then(()=>{},()=>{})
   res.end(JSON.stringify(await result))

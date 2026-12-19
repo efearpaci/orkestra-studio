@@ -13,6 +13,8 @@ export type Frame = {
   warnings: string[];
   bytes: number;
   redacted: number;
+  skipInfo?: Record<string, { reason?: string; sig: string }>;
+  redactedFiles?: Record<string, number>;
 };
 
 type DiffResult = Pick<Run, 'files' | 'diff' | 'warn'>;
@@ -319,6 +321,11 @@ export async function capture(root: string): Promise<Frame> {
 
   const files: Record<string, string> = Object.create(null) as Record<string, string>;
   const skipped: string[] = [];
+  const skipInfo: Record<string, { reason?: string; sig: string }> = Object.create(null) as Record<
+    string,
+    { reason?: string; sig: string }
+  >;
+  const redactedFiles: Record<string, number> = Object.create(null) as Record<string, number>;
   const warnings: string[] = [];
   const warnSet = new Set<string>();
   const seenDirs = new Set<string>([`${rootStat.dev}:${rootStat.ino}`]);
@@ -330,14 +337,16 @@ export async function capture(root: string): Promise<Frame> {
 
   const warn = (msg: string): void => addWarn(warnings, warnSet, msg);
 
-  const skip = (rel: string, reason?: string): void => {
+  const skip = (rel: string, reason?: string, sig?: string): void => {
     if (skipped.length < MAX_SKIPPED) {
       skipped.push(rel);
     } else {
       truncated = true;
       warn('skipped file list truncated');
     }
-    if (reason) warn(reason);
+    if (sig !== undefined) {
+      skipInfo[rel] = reason ? { reason, sig } : { sig };
+    }
   };
 
   async function walk(dir: string, prefix: string, depth: number): Promise<void> {
@@ -375,12 +384,15 @@ export async function capture(root: string): Promise<Frame> {
       try {
         st = await lstat(full);
       } catch (err) {
-        skip(rel, `concurrent fs change: ${errCode(err)}`);
+        skip(rel);
+        warn(`concurrent fs change: ${errCode(err)}`);
         continue;
       }
 
+      const sig = `${st.size}:${st.mtimeMs}`;
+
       if (st.isSymbolicLink()) {
-        skip(rel);
+        skip(rel, undefined, sig);
         continue;
       }
 
@@ -398,20 +410,24 @@ export async function capture(root: string): Promise<Frame> {
       }
 
       if (!st.isFile()) {
-        skip(rel);
+        skip(rel, undefined, sig);
         continue;
       }
 
-      if (isSecretName(name) || isBinaryName(name)) continue;
+      if (isSecretName(name) || isBinaryName(name)) {
+        skipInfo[rel] = { sig };
+        continue;
+      }
 
       if (fileCount >= MAX_FILES) {
         truncated = true;
-        skip(rel, 'file count limit reached');
+        skip(rel);
+        warn('file count limit reached');
         return;
       }
 
       if (st.size > MAX_FILE_BYTES) {
-        skip(rel, 'oversized file(s) skipped');
+        skip(rel, 'oversized file(s) skipped', sig);
         continue;
       }
 
@@ -421,12 +437,12 @@ export async function capture(root: string): Promise<Frame> {
         fh = await open(full, OPEN_FLAGS);
         const res = await readCapped(fh, MAX_FILE_BYTES);
         if (res.kind === 'skip') {
-          skip(rel, res.reason === 'size' ? 'oversized file(s) skipped' : undefined);
+          skip(rel, res.reason === 'size' ? 'oversized file(s) skipped' : undefined, sig);
           continue;
         }
         buf = res.buf;
       } catch (err) {
-        skip(rel, `unreadable file(s): ${errCode(err)}`);
+        skip(rel, `unreadable file(s): ${errCode(err)}`, sig);
         continue;
       } finally {
         if (fh) {
@@ -436,12 +452,12 @@ export async function capture(root: string): Promise<Frame> {
 
       const decoded = decodeText(buf);
       if (decoded === null) {
-        skip(rel, 'binary file(s) skipped');
+        skip(rel, 'binary file(s) skipped', sig);
         continue;
       }
 
       if (PRIVATE_KEY_RE.test(decoded)) {
-        skip(rel, 'secret key file(s) skipped');
+        skip(rel, 'secret key file(s) skipped', sig);
         continue;
       }
 
@@ -449,7 +465,8 @@ export async function capture(root: string): Promise<Frame> {
       const sizeBytes = Buffer.byteLength(clean.text, 'utf8');
       if (bytes + sizeBytes > MAX_TOTAL_BYTES) {
         truncated = true;
-        skip(rel, 'total memory limit reached');
+        skip(rel);
+        warn('total memory limit reached');
         return;
       }
 
@@ -457,14 +474,13 @@ export async function capture(root: string): Promise<Frame> {
       fileCount++;
       bytes += sizeBytes;
       redacted += clean.count;
+      if (clean.count > 0) redactedFiles[rel] = clean.count;
     }
   }
 
   await walk(root, '', 0);
 
-  if (redacted > 0) warn('redacted secret-like token(s)');
-
-  return { files, skipped, truncated, warnings, bytes, redacted };
+  return { files, skipped, truncated, warnings, bytes, redacted, skipInfo, redactedFiles };
 }
 
 export function compare(before: Frame, after: Frame): DiffResult {
@@ -478,7 +494,17 @@ export function compare(before: Frame, after: Frame): DiffResult {
   for (const w of after.warnings) warn(w);
   if (before.truncated) warn('before snapshot truncated; baseline incomplete');
   if (after.truncated) warn('after snapshot truncated; deletions omitted');
-  if (before.redacted > 0 || after.redacted > 0) warn('redacted secret-like token(s)');
+
+  const beforeSkip = before.skipInfo ?? {};
+  const afterSkip = after.skipInfo ?? {};
+  const skipKeys = new Set<string>([...Object.keys(beforeSkip), ...Object.keys(afterSkip)]);
+  for (const rel of Array.from(skipKeys).sort(cmp)) {
+    const b = Object.hasOwn(beforeSkip, rel) ? beforeSkip[rel] : undefined;
+    const a = Object.hasOwn(afterSkip, rel) ? afterSkip[rel] : undefined;
+    if (b && a && b.sig === a.sig && b.reason === a.reason) continue;
+    const reason = a?.reason ?? b?.reason;
+    if (reason) warn(reason);
+  }
 
   const keySet = new Set<string>([...Object.keys(before.files), ...Object.keys(after.files)]);
   const keys = Array.from(keySet).sort(cmp);
@@ -557,6 +583,15 @@ export function compare(before: Frame, after: Frame): DiffResult {
       patch(rel, '/dev/null', prev, '');
     }
   }
+
+  const beforeRedacted = before.redactedFiles ?? {};
+  const afterRedacted = after.redactedFiles ?? {};
+  const hasRedacted = changed.some(
+    (rel) =>
+      (Object.hasOwn(beforeRedacted, rel) && (beforeRedacted[rel] ?? 0) > 0) ||
+      (Object.hasOwn(afterRedacted, rel) && (afterRedacted[rel] ?? 0) > 0),
+  );
+  if (hasRedacted) warn('redacted secret-like token(s)');
 
   const diff = diffParts.join('');
   if (warnings.length > 0) {

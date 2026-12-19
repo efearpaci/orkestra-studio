@@ -42,7 +42,7 @@ export type ValidatedProjectPath={
  overlapsProject?:ExistingProjectMatch
 }
 
-type ProjectRef=Pick<Project,'id'|'name'|'path'>
+type ProjectRef=Pick<Project,'id'|'name'|'path'>&{managed?:boolean}
 
 function pathMod(platform:NodeJS.Platform=process.platform){
  return platform==='win32'?win32:posix
@@ -157,7 +157,7 @@ function matchProjects(
   if(candidate===target){
    return {existingProject:{id:p.id,name:p.name}}
   }
-  if(!overlapsProject&&(overlaps(candidate,target,platform)||overlaps(target,candidate,platform))){
+  if(!overlapsProject&&(overlaps(candidate,target,platform)||(p.managed!==true&&overlaps(target,candidate,platform)))){
    overlapsProject={id:p.id,name:p.name}
   }
  }

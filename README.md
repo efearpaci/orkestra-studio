@@ -103,7 +103,7 @@ You can also select or connect a project directly when launching a worker run or
 
 Use **Push to GitHub** on the **Overview** (which asks you to choose a connected project when scoped to **All projects**) or per project on **Projects**. Studio previews the `origin` GitHub `owner/repo`, current branch, HEAD short SHA, recent commits to push, and uncommitted change count, then requires fresh confirmation before running a non-force push with your local Git credentials (non-interactive HTTPS or SSH).
 
-- **Commit-first:** Only committed `HEAD` is pushed to the same remote branch (first push supported). Studio never stages, commits, creates repositories, force-pushes, runs Git hooks, or pushes untracked files, tags, or other refs.
+- **Commit-first:** From the dialog, Studio can commit the files you tick (never secret-like files, Git hooks disabled, and nothing staged or committed outside your selection) and then pushes committed `HEAD` to the same remote branch (first push supported). Studio never creates repositories, force-pushes, runs Git hooks, or pushes tags or other refs.
 - **Preview & hooks:** Preview compares against your local `origin` tracking ref; run `git fetch` first for the latest remote state. Pushes omit local Git hooks—if pre-push checks or Git LFS are required, use `git push` directly.
 - **Safety checks:** Pushing requires the exact repository root, a single GitHub HTTPS or SSH `origin` push URL (no embedded credentials, mirror configs, or multiple push URLs), a non-detached branch, unchanged preview state, and no active Studio runs or manager sessions in that project.
 

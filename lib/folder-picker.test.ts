@@ -333,3 +333,58 @@ test('device folder navigator browses real temp dirs outside home, filters entri
   await rm(base,{recursive:true,force:true})
  }
 })
+
+test('managed projects allow selecting ancestors but still block descendants',async()=>{
+ const {base,realBase}=await createAllowedTempBase('orkestra-fp-managed-')
+ const fakeHome=join(realBase,'fake-home')
+ const volumesDir=join(realBase,'Volumes')
+ const managedApp=join(realBase,'app')
+ const managedPlayground=join(managedApp,'.studio','projects','Playground')
+ const nonHiddenManaged=join(realBase,'managed-root','projects','Playground')
+ const nonHiddenManagedChild=join(nonHiddenManaged,'nested')
+
+ await Promise.all([
+  mkdir(fakeHome,{recursive:true}),
+  mkdir(volumesDir,{recursive:true}),
+  mkdir(managedPlayground,{recursive:true}),
+  mkdir(nonHiddenManagedChild,{recursive:true}),
+ ])
+
+ try{
+  // a) Managed project inside <tmp>/app/.studio/projects/Playground does not block selecting <tmp>/app
+  const managedProjects=[{id:'proj-playground',name:'Playground',path:managedPlayground,managed:true}]
+  const ancestorView=await listDeviceFolders(managedApp,{home:fakeHome,volumesDir,projects:managedProjects})
+  assert.equal(ancestorView.canSelect,true)
+  assert.equal(ancestorView.overlapsProject,undefined)
+
+  const validatedAncestor=await validateProjectDirectory(managedApp,{
+   home:homedir(),
+   projects:managedProjects,
+  })
+  assert.equal(validatedAncestor.path,managedApp)
+  assert.equal(validatedAncestor.overlapsProject,undefined)
+
+  // b) Selecting a folder inside a managed project is still reported as overlapping
+  // (use a non-hidden path because hidden segments like .studio are blocked before overlap checks)
+  const nonHiddenManagedProjects=[{id:'proj-managed-2',name:'Managed Playground',path:nonHiddenManaged,managed:true}]
+  const insideView=await listDeviceFolders(nonHiddenManagedChild,{home:fakeHome,volumesDir,projects:nonHiddenManagedProjects})
+  assert.equal(insideView.canSelect,false)
+  assert.deepEqual(insideView.overlapsProject,{id:'proj-managed-2',name:'Managed Playground'})
+  await assert.rejects(
+   ()=>validateProjectDirectory(nonHiddenManagedChild,{home:homedir(),projects:nonHiddenManagedProjects}),
+   /overlaps existing project "Managed Playground"/,
+  )
+
+  // c) Same layout with managed omitted still blocks <tmp>/app
+  const unmanagedProjects=[{id:'proj-playground',name:'Playground',path:managedPlayground}]
+  const blockedAncestorView=await listDeviceFolders(managedApp,{home:fakeHome,volumesDir,projects:unmanagedProjects})
+  assert.equal(blockedAncestorView.canSelect,false)
+  assert.deepEqual(blockedAncestorView.overlapsProject,{id:'proj-playground',name:'Playground'})
+  await assert.rejects(
+   ()=>validateProjectDirectory(managedApp,{home:homedir(),projects:unmanagedProjects}),
+   /overlaps existing project "Playground"/,
+  )
+ }finally{
+  await rm(base,{recursive:true,force:true})
+ }
+})

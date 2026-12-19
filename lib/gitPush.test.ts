@@ -10,7 +10,9 @@ import {
  buildPushArgs,
  canonicalPathsEqual,
  defaultGitRunner,
+ executeGitCommit,
  executeGitPush,
+ isSensitivePath,
  parseGitHubRemoteUrl,
  parsePushPorcelain,
  parseStatusPorcelainZ,
@@ -18,6 +20,8 @@ import {
  sanitizeGitError,
  validateBranchName,
  validateSha,
+ type GitCommitRequest,
+ type GitPushDeps,
  type GitRunResult,
  type GitRunner,
 } from './gitPush'
@@ -343,6 +347,156 @@ test('preview and push guards reject non-root, multiple push URLs, mirror, detac
  assert.equal(res.commitUrl,`https://github.com/octocat/hello-world/commit/${SHA_A}`)
  const pushCall=mock.calls.find(c=>c.includes('push'))
  assert.deepEqual(pushCall,buildPushArgs('main',SHA_A))
+})
+
+test('preview lists changes, flags sensitive paths, truncates at 300, and updates blockedReason',async()=>{
+ const sensitive=['.env','sub/.env.local','.env.production','cert.pem','private.key','store.p12','cert.pfx','id_rsa','id_rsa.pub','id_ed25519','id_ed25519.pub','app.keystore','credentials.json','credentials-prod.json','secrets.yaml','.npmrc','.netrc','.pypirc','a\\b\\.env']
+ for(const p of sensitive)assert.equal(isSensitivePath(p),true,p)
+ const safe=['.env.example','.env.sample','.env.template','src/index.ts','README.md','credentials.ts','mysecrets.json','key.txt']
+ for(const p of safe)assert.equal(isSensitivePath(p),false,p)
+
+ const preview=await previewGitPush('p1','/repo',{
+  ...mockFs,
+  execGit:makeMockGit(baseHandlers({
+   'status --porcelain=v1 -z --untracked-files=all':{
+    stdout:'M  src/app.ts\0?? .env\0?? .env.example\0R  safe.txt\0.env.prod\0',
+    stderr:'',
+    code:0,
+   },
+   'rev-parse --verify --quiet refs/remotes/origin/main^{commit}':{stdout:`${SHA_A}\n`,stderr:'',code:0},
+   'rev-list --count':{stdout:'0\n',stderr:'',code:0},
+  })).runner,
+ })
+ assert.deepEqual(preview.changes,[
+  {path:'src/app.ts',status:'M',sensitive:false},
+  {path:'.env',status:'??',sensitive:true},
+  {path:'.env.example',status:'??',sensitive:false},
+  {path:'safe.txt',status:'R',sensitive:true},
+ ])
+ assert.equal(preview.changesTruncated,false)
+ assert.equal(preview.canPush,false)
+ assert.equal(preview.blockedReason,'Commit your changes below, then push.')
+
+ const cleanPreview=await previewGitPush('p1','/repo',{
+  ...mockFs,
+  execGit:makeMockGit(baseHandlers({
+   'rev-parse --verify --quiet refs/remotes/origin/main^{commit}':{stdout:`${SHA_A}\n`,stderr:'',code:0},
+   'rev-list --count':{stdout:'0\n',stderr:'',code:0},
+  })).runner,
+ })
+ assert.deepEqual(cleanPreview.changes,[])
+ assert.equal(cleanPreview.changesTruncated,false)
+ assert.equal(cleanPreview.blockedReason,'Already up to date with origin/main. Commit changes locally before pushing.')
+
+ const many=Array.from({length:305},(_,i)=>`?? f${i}.txt`).join('\0')+'\0'
+ const truncated=await previewGitPush('p1','/repo',{
+  ...mockFs,
+  execGit:makeMockGit(baseHandlers({
+   'status --porcelain=v1 -z --untracked-files=all':{stdout:many,stderr:'',code:0},
+  })).runner,
+ })
+ assert.equal(truncated.uncommitted.total,305)
+ assert.equal(truncated.changes.length,300)
+ assert.equal(truncated.changesTruncated,true)
+})
+
+test('executeGitCommit validates inputs, guards, and commits only selected files without hooks',async()=>{
+ const status='M  src/a.ts\0?? src/b.ts\0?? .env\0UU conflict.ts\0'
+ const rejectCases:[GitCommitRequest,RegExp,Partial<GitPushDeps>?][]=[
+  [{project:'p1',message:'msg',files:['src/a.ts'],expectedSha:SHA_A,confirmed:false},/confirmation/i],
+  [{project:'p1',message:'   \r\n  ',files:['src/a.ts'],expectedSha:SHA_A,confirmed:true},/1 and 500/i],
+  [{project:'p1',message:'x'.repeat(501),files:['src/a.ts'],expectedSha:SHA_A,confirmed:true},/1 and 500/i],
+  [{project:'p1',message:'bad\0msg',files:['src/a.ts'],expectedSha:SHA_A,confirmed:true},/invalid/i],
+  [{project:'p1',message:'msg',files:[],expectedSha:SHA_A,confirmed:true},/at least one file/i],
+  [{project:'p1',message:'msg',files:['unknown.ts'],expectedSha:SHA_A,confirmed:true},/not in the current list/i],
+  [{project:'p1',message:'msg',files:['.env'],expectedSha:SHA_A,confirmed:true},/Secret-like/i],
+  [{project:'p1',message:'msg',files:['conflict.ts'],expectedSha:SHA_A,confirmed:true},/conflicts/i],
+  [{project:'p1',message:'msg',files:['src/a.ts'],expectedSha:SHA_B,confirmed:true},/changed since preview/i],
+  [{project:'p1',message:'msg',files:['src/a.ts'],expectedSha:SHA_A,confirmed:true},/active runs/i,{isManagedWorkActive:()=>true}],
+  [{project:'p1',message:'msg',files:['src/a.ts'],expectedSha:SHA_A,confirmed:true},/already in progress/i,{locks:new Set(['project:p1'])}],
+ ]
+ for(const [req,pattern,extra] of rejectCases){
+  const mock=makeMockGit(baseHandlers({
+   'status --porcelain=v1 -z --untracked-files=all':{stdout:status,stderr:'',code:0},
+  }))
+  await assert.rejects(
+   ()=>executeGitCommit(req,'/repo',{...mockFs,execGit:mock.runner,locks:new Set<string>(),...extra}),
+   pattern,
+  )
+  assert.equal(mock.calls.some(c=>c.includes('add')||c.includes('commit')||c.includes('push')),false)
+ }
+
+ const mock=makeMockGit(baseHandlers({
+  'status --porcelain=v1 -z --untracked-files=all':{stdout:'M  src/a.ts\0?? src/b.ts\0?? .env\0',stderr:'',code:0},
+  '-c core.hooksPath=/dev/null --literal-pathspecs add':{stdout:'',stderr:'',code:0},
+  '-c core.hooksPath=/dev/null --literal-pathspecs commit':{stdout:'',stderr:'',code:0},
+  'rev-parse HEAD':{stdout:`${SHA_B}\n`,stderr:'',code:0},
+ }))
+ const res=await executeGitCommit(
+  {project:'p1',message:'  feat: add\r\nthings  ',files:['src/a.ts','src/b.ts'],expectedSha:SHA_A,confirmed:true},
+  '/repo',
+  {...mockFs,execGit:mock.runner,locks:new Set()},
+ )
+ assert.deepEqual(res,{
+  ok:true,
+  sha:SHA_B,
+  shortSha:SHA_B.slice(0,7),
+  summary:`Committed 2 files as ${SHA_B.slice(0,7)}.`,
+ })
+ const addIdx=mock.calls.findIndex(c=>c.includes('add'))
+ const commitIdx=mock.calls.findIndex(c=>c.includes('commit'))
+ const revIdx=mock.calls.findIndex(c=>c.join(' ')==='rev-parse HEAD')
+ assert.ok(addIdx>=0&&commitIdx>addIdx&&revIdx>commitIdx)
+ assert.deepEqual(mock.calls[addIdx],[
+  '-c','core.hooksPath=/dev/null',
+  '--literal-pathspecs',
+  'add','-A','--',
+  'src/a.ts','src/b.ts',
+ ])
+ assert.deepEqual(mock.calls[commitIdx],[
+  '-c','core.hooksPath=/dev/null',
+  '--literal-pathspecs',
+  'commit','--no-verify','--only','-m','feat: add\nthings','--',
+  'src/a.ts','src/b.ts',
+ ])
+ assert.equal(mock.calls.some(c=>c.includes('push')),false)
+
+ const winMock=makeMockGit(baseHandlers({
+  'status --porcelain=v1 -z --untracked-files=all':{stdout:'M  src/a.ts\0',stderr:'',code:0},
+  '-c core.hooksPath=NUL --literal-pathspecs add':{stdout:'',stderr:'',code:0},
+  '-c core.hooksPath=NUL --literal-pathspecs commit':{stdout:'',stderr:'',code:0},
+  'rev-parse HEAD':{stdout:`${SHA_B}\n`,stderr:'',code:0},
+ }))
+ await executeGitCommit(
+  {project:'p1',message:'win commit',files:['src/a.ts'],expectedSha:SHA_A,confirmed:true},
+  '/repo',
+  {...mockFs,platform:'win32',execGit:winMock.runner,locks:new Set()},
+ )
+ assert.ok(winMock.calls.some(c=>c[1]==='core.hooksPath=NUL'&&c.includes('add')))
+ assert.ok(winMock.calls.some(c=>c[1]==='core.hooksPath=NUL'&&c.includes('commit')))
+
+ const failMock=makeMockGit(baseHandlers({
+  'status --porcelain=v1 -z --untracked-files=all':{stdout:'M  src/a.ts\0',stderr:'',code:0},
+  '-c core.hooksPath=/dev/null --literal-pathspecs add':{stdout:'',stderr:'',code:0},
+  '-c core.hooksPath=/dev/null --literal-pathspecs commit':{
+   stdout:'',
+   stderr:'fatal: could not commit /Users/dev/secret/repo with ghp_secretToken123456',
+   code:1,
+  },
+ }))
+ await assert.rejects(
+  ()=>executeGitCommit(
+   {project:'p1',message:'fail',files:['src/a.ts'],expectedSha:SHA_A,confirmed:true},
+   '/repo',
+   {...mockFs,execGit:failMock.runner,locks:new Set()},
+  ),
+  err=>{
+   assert.ok(err instanceof Error)
+   assert.equal(err.message.includes('ghp_secretToken123456'),false)
+   assert.equal(err.message.includes('/Users/dev'),false)
+   return true
+  },
+ )
 })
 
 test('end-to-end local git fake transport pushes only committed HEAD and rejects non-fast-forward',async()=>{

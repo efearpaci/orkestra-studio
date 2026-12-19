@@ -41,7 +41,6 @@ import LiveRoster,{
  EXT_GROUP_PREFIX,
  buildScopeOptions,
  computeConnectionState,
- isExternalRun,
  isPausedConfig,
  matchesProjectScope,
  projectLabelForRun,
@@ -359,7 +358,7 @@ export default function Studio(){
      <div>
       <b>{p.name}</b>
       <small className="path">{p.path}</small>
-      <small>{s.tasks.filter(t=>t.project===p.id).length} tasks · {s.runs.filter(t=>!isExternalRun(t as LiveRun)&&t.project===p.id).length} runs</small>
+      <small>{s.tasks.filter(t=>t.project===p.id).length} tasks · {s.runs.filter(t=>t.project===p.id).length} runs</small>
      </div>
      <button className="secondary" onClick={()=>setPushTarget({project:p.id,locked:true})}><Upload size={14}/><span>Push to GitHub</span></button>
      <button className="secondary" onClick={()=>{scope(p.id);go(5)}}>Board</button>
@@ -376,7 +375,7 @@ export default function Studio(){
  </main>
 
  {search&&<Dialog title="Find a run or page" close={()=>find(false)}>
-  <div className="searchbox"><Search/><input autoFocus placeholder="Search runs, projects, models and pages" value={q} onChange={e=>query(e.target.value)}/></div>
+  <div className="searchbox"><Search/><input autoFocus data-autofocus placeholder="Search runs, projects, models and pages" value={q} onChange={e=>query(e.target.value)}/></div>
   <div className="commands">
    {pages.map(([n,I],i)=>n.toLowerCase().includes(q.toLowerCase())&&<button key={i} onClick={()=>go(i)}><I/>{n}</button>)}
    {matched.slice(0,25).map(r=><button key={r.id} onClick={()=>{find(false);inspect(r.id)}}><Provider kind={r.model}/><span>{label(r)}</span><small>{projectLabelForRun(r,s.projects)} · {model(r)} {cap(r.effort)}</small></button>)}

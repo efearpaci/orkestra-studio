@@ -9,7 +9,7 @@ const errMsg=(e:unknown)=>e instanceof Error?e.message:String(e)
 const defaultSend=(b:object)=>api(b)
 export function Dialog({title,children,close,drawer=false}:{title:string,children:ReactNode,close:()=>void,drawer?:boolean}){
  const ref=useRef<HTMLDialogElement>(null)
- useEffect(()=>{const d=ref.current!;d.showModal();return()=>d.close()},[])
+ useEffect(()=>{const d=ref.current!;d.showModal();const target=d.querySelector<HTMLElement>('[data-autofocus]');target?.focus();return()=>d.close()},[])
  return <dialog ref={ref} aria-label={title} className={drawer?'drawer modal':'modal'} onCancel={e=>{e.preventDefault();close()}} onClick={e=>{if(e.target===ref.current)close()}}><div className="inner"><div className="spread dialogtitle"><h2>{title}</h2><button className="icon" aria-label="Close dialog" onClick={close}><X/></button></div>{children}</div></dialog>
 }
 export type Draft={task?:Task;run?:Run;project?:string}
@@ -49,7 +49,7 @@ export function Launch({draft,s,close,submit,send:sendProp,onSelectProject}:{dra
   </select>
   <small className="path">{selectedProject?selectedProject.path:'No folder selected. Choose an existing project or browse this device.'}</small>
  </div>
- <label>Assignment<input autoFocus name="name" required maxLength={100} defaultValue={task?.title||run?.name} placeholder="Review the checkout flow"/></label>
+ <label>Assignment<input autoFocus data-autofocus name="name" required maxLength={100} defaultValue={task?.title||run?.name} placeholder="Review the checkout flow"/></label>
  <label>Brief<textarea name="brief" required rows={4} maxLength={8000} placeholder="Describe the goal, files in scope and how to verify the result." defaultValue={task?.description||task?.title||run?.brief}/></label>
  <div className="split"><label>Worker<select value={provider} onChange={e=>{const next=e.target.value as Run['model'];select(next);agree(false);if(next==='opus')setVerify(false)}}><option value="helium">Gemini Helium</option><option disabled={!s.claude} value="opus">Opus 5.5{!s.claude?' (sign in)':''}</option></select></label>
  <label>Effort<select value={opus?'medium':effort} disabled={opus} onChange={e=>setEffort(e.target.value as Run['effort'])}>{['medium','high','xhigh'].map(v=><option value={v} key={v}>{cap(v)}</option>)}</select></label></div>

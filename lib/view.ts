@@ -82,15 +82,23 @@ function normalizeSlug(raw:string):string{
 
 function isSafeDescriptiveSlug(raw:string):boolean{
  const s=normalizeSlug(raw)
- if(!s||s.length<2||s.length>42)return false
+ if(!s||s.length<2||s.length>80)return false
  if(!/^[a-z0-9-]+$/.test(s))return false
  if(/^\d/.test(s))return false
  if(GENERIC_SLUGS.has(s)||GENERIC_NUMBERED_RE.test(s)||UUID_OR_HEX_RE.test(s))return false
  if(UNSAFE_SLUG_RE.test(raw)||UNSAFE_SLUG_RE.test(s))return false
  const parts=s.split('-').filter(Boolean)
- if(!parts.length||parts.length>5)return false
+ if(!parts.length||parts.length>12)return false
  if(parts.every(p=>/^\d+$/.test(p)||p.length<=1))return false
  return true
+}
+
+function truncateTitle(s:string,max=60):string{
+ if(s.length<=max)return s
+ const slice=s.slice(0,max-1)
+ const boundary=s[max-1]===' '?slice.length:slice.lastIndexOf(' ')
+ const head=(boundary>0?slice.slice(0,boundary):slice).trimEnd()
+ return head+'…'
 }
 
 function formatSafeSlug(raw:string):string{
@@ -102,12 +110,14 @@ function safeFileSummary(files:string[]):{count:number;exts:string[]}{
  const counts=new Map<string,number>()
  let safeCount=0
  for(const file of files){
-  if(typeof file!=='string'||!file||file.includes('/')||file.includes('\\'))continue
-  if(SENSITIVE_NAME_RE.test(file))continue
+  if(typeof file!=='string'||!file)continue
+  const base=file.split(/[/\\]/).pop()?.trim()||''
+  if(!base||base==='.'||base==='..')continue
+  if(SENSITIVE_NAME_RE.test(base))continue
   safeCount++
-  const dot=file.lastIndexOf('.')
-  if(dot>0&&dot<file.length-1){
-   const rawExt=file.slice(dot+1).toLowerCase()
+  const dot=base.lastIndexOf('.')
+  if(dot>0&&dot<base.length-1){
+   const rawExt=base.slice(dot+1).toLowerCase()
    const mapped=SAFE_EXT_MAP[rawExt]
    if(mapped)counts.set(mapped,(counts.get(mapped)||0)+1)
   }
@@ -150,7 +160,7 @@ export function label(r:Run):string{
  const slug=normalizeSlug(rawName)
  const known=SLUG_LABELS[slug]
  if(known)return known
- if(isSafeDescriptiveSlug(rawName))return formatSafeSlug(rawName)
+ if(isSafeDescriptiveSlug(rawName))return truncateTitle(formatSafeSlug(rawName))
  return describeFromActivity(r)
 }
 

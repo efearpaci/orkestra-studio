@@ -331,7 +331,16 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
       assertRejected((await post(base, { action: 'project', name: 'VolumesRoot', path: '/Volumes' })).status);
       assertRejected((await post(base, { action: 'project', name: 'EtcDir', path: '/etc' })).status);
     }
-    assertRejected((await post(base, { action: 'project', name: 'OverlapBase', path: baseTmp })).status);
+    // A parent of Studio's own data folder only contains Studio-managed workspaces, so it stays selectable
+    const listBaseRes = await post(base, { action: 'listDirs', path: baseTmp });
+    assert.equal(listBaseRes.status, 200);
+    const listBase = await listBaseRes.json();
+    assert.equal(listBase.canSelect, true, 'Parent of Studio data should be selectable');
+    assert.equal(listBase.overlapsProject, undefined);
+    // A folder inside a Studio-managed workspace is still an overlap
+    const insideManaged = resolve(project.path, 'inner');
+    await mkdir(insideManaged, { recursive: true });
+    assertRejected((await post(base, { action: 'project', name: 'InsideManaged', path: insideManaged })).status);
     // Exact match on an existing managed project reuses it instead of duplicating
     const exactReuseRes = await post(base, { action: 'project', name: 'OverlapExact', path: project.path });
     assert.equal(exactReuseRes.status, 200);
@@ -418,6 +427,8 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
 
     // Non-exact child overlap stays rejected
     assertRejected((await post(base, { action: 'project', name: 'ExtChild', path: extChild })).status);
+    // A parent of a normal project is still rejected
+    assertRejected((await post(base, { action: 'project', name: 'ExtParent', path: extParent })).status);
 
     // Handoff works for external project without leaking path
     const extHandoffRes = await post(base, { action: 'handoff', project: extProject.id });

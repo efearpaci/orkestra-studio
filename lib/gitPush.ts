@@ -12,9 +12,14 @@ const AUTH_HEADER_RE=/\b(authorization\s*:\s*\S+(?:\s+\S+)?|bearer\s+\S+|basic\s
 const URL_CRED_RE=/([a-z][a-z0-9+.-]*:\/\/)([^@\s/]+)@/gi
 const KV_SECRET_RE=/\b(password|passwd|token|secret|api[_-]?key)\s*([=:])\s*[^\s,;]+/gi
 const MAX_PREVIEW_COMMITS=10
+const MAX_PREVIEW_CHANGES=300
 const INSPECT_TIMEOUT_MS=10_000
 const PUSH_TIMEOUT_MS=60_000
 const MAX_BUFFER_BYTES=1024*1024
+const ENV_SAFE_NAMES=new Set(['.env.example','.env.sample','.env.template'])
+const SENSITIVE_EXT_RE=/\.(?:pem|key|p12|pfx|keystore)$/
+const SENSITIVE_KEY_RE=/^(?:id_rsa|id_ed25519)/
+const SENSITIVE_CREDS_RE=/^credentials.*\.json$/
 
 export const DEFAULT_PUSH_LOCKS=new Set<string>()
 
@@ -42,6 +47,12 @@ export type GitUncommittedCounts={
  conflicted:number
 }
 
+export type GitStatusChange={
+ path:string
+ status:string
+ sensitive:boolean
+}
+
 export type GitPushPreview={
  project:string
  repo:string
@@ -58,9 +69,26 @@ export type GitPushPreview={
  behindCount:number
  recentCommits:GitPushCommit[]
  uncommitted:GitUncommittedCounts
+ changes:GitStatusChange[]
+ changesTruncated:boolean
  canPush:boolean
  blockedReason?:string
  activeWork:boolean
+}
+
+export type GitCommitRequest={
+ project:string
+ message:string
+ files:string[]
+ expectedSha:string
+ confirmed:boolean
+}
+
+export type GitCommitResult={
+ ok:true
+ sha:string
+ shortSha:string
+ summary:string
 }
 
 export type GitPushRequest={
@@ -316,7 +344,28 @@ export function sanitizeGitError(raw:string,timedOut=false):string{
  return safeText.length>220?safeText.slice(0,219)+'…':safeText
 }
 
-export function parseStatusPorcelainZ(output:string):GitUncommittedCounts{
+export function isSensitivePath(filePath:string):boolean{
+ if(typeof filePath!=='string'||!filePath)return false
+ const base=(filePath.replace(/[\\/]+$/,'').split(/[\\/]/).pop()||'').toLowerCase()
+ if(!base)return false
+ if(base==='.env')return true
+ if(base.startsWith('.env.'))return !ENV_SAFE_NAMES.has(base)
+ if(SENSITIVE_EXT_RE.test(base))return true
+ if(SENSITIVE_KEY_RE.test(base))return true
+ if(SENSITIVE_CREDS_RE.test(base))return true
+ if(base.startsWith('secrets.'))return true
+ return base==='.npmrc'||base==='.netrc'||base==='.pypirc'
+}
+
+function isConflictedStatus(status:string):boolean{
+ return status.includes('U')||status==='AA'||status==='DD'
+}
+
+function parseStatusEntries(output:string):{
+ counts:GitUncommittedCounts
+ changes:GitStatusChange[]
+ changesTruncated:boolean
+}{
  const counts:GitUncommittedCounts={
   total:0,
   staged:0,
@@ -324,7 +373,9 @@ export function parseStatusPorcelainZ(output:string):GitUncommittedCounts{
   untracked:0,
   conflicted:0,
  }
- if(!output)return counts
+ const changes:GitStatusChange[]=[]
+ let changesTruncated=false
+ if(!output)return {counts,changes,changesTruncated}
  const parts=output.split('\0')
  for(let i=0;i<parts.length;i++){
   const entry=parts[i]
@@ -332,20 +383,38 @@ export function parseStatusPorcelainZ(output:string):GitUncommittedCounts{
   const x=entry[0]
   const y=entry[1]
   if(x==='!'&&y==='!')continue
+  const path=entry.slice(3)
+  let origPath:string|undefined
+  if(x==='R'||x==='C'||y==='R'||y==='C'){
+   if(i+1<parts.length)origPath=parts[++i]
+  }
   if(x==='?'&&y==='?'){
    counts.untracked++
    counts.total++
-   continue
+  }else{
+   counts.total++
+   if(x==='U'||y==='U'||(x==='A'&&y==='A')||(x==='D'&&y==='D')){
+    counts.conflicted++
+   }
+   if(x!==' ')counts.staged++
+   if(y!==' ')counts.unstaged++
   }
-  counts.total++
-  if(x==='U'||y==='U'||(x==='A'&&y==='A')||(x==='D'&&y==='D')){
-   counts.conflicted++
+  if(!path)continue
+  if(changes.length<MAX_PREVIEW_CHANGES){
+   changes.push({
+    path,
+    status:(x+y).trim(),
+    sensitive:isSensitivePath(path)||(origPath?isSensitivePath(origPath):false),
+   })
+  }else{
+   changesTruncated=true
   }
-  if(x!==' ')counts.staged++
-  if(y!==' ')counts.unstaged++
-  if(x==='R'||x==='C'||y==='R'||y==='C')i++
  }
- return counts
+ return {counts,changes,changesTruncated}
+}
+
+export function parseStatusPorcelainZ(output:string):GitUncommittedCounts{
+ return parseStatusEntries(output).counts
 }
 
 export function parsePushPorcelain(
@@ -476,6 +545,8 @@ type InspectedRepo={
  behindCount:number
  recentCommits:GitPushCommit[]
  uncommitted:GitUncommittedCounts
+ changes:GitStatusChange[]
+ changesTruncated:boolean
  hasCustomSshCommand:boolean
 }
 
@@ -574,7 +645,7 @@ async function inspectRepoForPush(
  if(statusRes.code!==0){
   throw Error(sanitizeGitError(statusRes.stderr,statusRes.timedOut))
  }
- const uncommitted=parseStatusPorcelainZ(statusRes.stdout)
+ const {counts:uncommitted,changes,changesTruncated}=parseStatusEntries(statusRes.stdout)
 
  const remoteRef=`refs/remotes/origin/${branch}`
  const refRes=await run(['rev-parse','--verify','--quiet',`${remoteRef}^{commit}`])
@@ -634,6 +705,8 @@ async function inspectRepoForPush(
   behindCount,
   recentCommits,
   uncommitted,
+  changes,
+  changesTruncated,
   hasCustomSshCommand,
  }
 }
@@ -655,7 +728,9 @@ export async function previewGitPush(
    ?`Branch has diverged from origin/${inspected.branch}. Pull or rebase locally before pushing (force push is disabled).`
    :`origin/${inspected.branch} has newer commits. Pull locally before pushing.`
  }else if(!inspected.isFirstPush&&inspected.commitsToPush===0){
-  blockedReason=`Already up to date with origin/${inspected.branch}. Commit changes locally before pushing.`
+  blockedReason=inspected.uncommitted.total>0
+   ?'Commit your changes below, then push.'
+   :`Already up to date with origin/${inspected.branch}. Commit changes locally before pushing.`
  }
 
  return {
@@ -674,9 +749,150 @@ export async function previewGitPush(
   behindCount:inspected.behindCount,
   recentCommits:inspected.recentCommits,
   uncommitted:inspected.uncommitted,
+  changes:inspected.changes,
+  changesTruncated:inspected.changesTruncated,
   canPush:!blockedReason,
   ...(blockedReason?{blockedReason}:{}),
   activeWork,
+ }
+}
+
+export async function executeGitCommit(
+ req:GitCommitRequest,
+ projectPath:string,
+ deps:GitPushDeps={},
+):Promise<GitCommitResult>{
+ if(!req||typeof req!=='object'){
+  throw Error('Invalid commit request.')
+ }
+ if(req.confirmed!==true){
+  throw Error('Explicit confirmation is required before committing.')
+ }
+ if(typeof req.project!=='string'||!req.project.trim()){
+  throw Error('Choose a connected project.')
+ }
+ if(typeof req.message!=='string'||req.message.includes('\0')){
+  throw Error('Commit message is invalid.')
+ }
+ const message=req.message.replace(/\r\n?/g,'\n').trim()
+ if(!message||message.length>500){
+  throw Error('Commit message must be between 1 and 500 characters.')
+ }
+ if(!Array.isArray(req.files)||req.files.length===0){
+  throw Error('Select at least one file to commit.')
+ }
+ if(req.files.length>MAX_PREVIEW_CHANGES){
+  throw Error(`You can commit at most ${MAX_PREVIEW_CHANGES} files at a time.`)
+ }
+ const seen=new Set<string>()
+ const files:string[]=[]
+ for(const file of req.files){
+  if(typeof file!=='string'||!file||file.includes('\0')){
+   throw Error('Selected file path is invalid.')
+  }
+  if(seen.has(file))continue
+  seen.add(file)
+  files.push(file)
+ }
+ const expectedSha=validateSha(req.expectedSha)
+
+ if(deps.isManagedWorkActive?.(req.project)){
+  throw Error('Wait for active runs and manager sessions in this project to finish before committing.')
+ }
+
+ const locks=deps.locks||DEFAULT_PUSH_LOCKS
+ const projectLock=`project:${req.project}`
+ if(locks.has(projectLock)){
+  throw Error('A Git operation is already in progress for this project.')
+ }
+ locks.add(projectLock)
+ let pathLock=''
+ try{
+  const inspected=await inspectRepoForPush(projectPath,deps)
+  const platform=deps.platform||process.platform
+  pathLock=`path:${platform==='win32'?inspected.canonicalRoot.toLowerCase():inspected.canonicalRoot}`
+  if(locks.has(pathLock)){
+   throw Error('A Git operation is already in progress for this repository.')
+  }
+  locks.add(pathLock)
+
+  if(deps.isManagedWorkActive?.(req.project)){
+   throw Error('Wait for active runs and manager sessions in this project to finish before committing.')
+  }
+  if(inspected.headSha!==expectedSha){
+   throw Error('Repository state changed since preview. Refresh the preview and confirm again.')
+  }
+
+  const changeMap=new Map(inspected.changes.map(c=>[c.path,c]))
+  for(const file of files){
+   const entry=changeMap.get(file)
+   if(!entry){
+    throw Error('One or more selected files are not in the current list of changes. Refresh the preview and try again.')
+   }
+   if(entry.sensitive||isSensitivePath(file)){
+    throw Error('Secret-like files cannot be committed from Studio.')
+   }
+   if(isConflictedStatus(entry.status)){
+    throw Error('Resolve merge conflicts before committing.')
+   }
+  }
+
+  const execGit=deps.execGit||defaultGitRunner
+  const env=buildGitEnv(inspected.hasCustomSshCommand)
+  const hooksPath=platform==='win32'?'NUL':'/dev/null'
+  const addArgs=[
+   '-c',`core.hooksPath=${hooksPath}`,
+   '--literal-pathspecs',
+   'add','-A','--',
+   ...files,
+  ]
+  const addRes=await execGit(addArgs,{
+   cwd:inspected.canonicalRoot,
+   timeoutMs:PUSH_TIMEOUT_MS,
+   env,
+  })
+  if(addRes.code!==0){
+   const combined=[addRes.stderr,addRes.stdout].filter(Boolean).join('\n')
+   throw Error(sanitizeGitError(combined,addRes.timedOut))
+  }
+
+  const commitArgs=[
+   '-c',`core.hooksPath=${hooksPath}`,
+   '--literal-pathspecs',
+   'commit','--no-verify','--only','-m',message,'--',
+   ...files,
+  ]
+  const commitRes=await execGit(commitArgs,{
+   cwd:inspected.canonicalRoot,
+   timeoutMs:PUSH_TIMEOUT_MS,
+   env,
+  })
+  if(commitRes.code!==0){
+   const combined=[commitRes.stderr,commitRes.stdout].filter(Boolean).join('\n')
+   throw Error(sanitizeGitError(combined,commitRes.timedOut))
+  }
+
+  const revRes=await execGit(['rev-parse','HEAD'],{
+   cwd:inspected.canonicalRoot,
+   timeoutMs:INSPECT_TIMEOUT_MS,
+   env,
+  })
+  if(revRes.code!==0||!revRes.stdout.trim()){
+   const combined=[revRes.stderr,revRes.stdout].filter(Boolean).join('\n')
+   throw Error(sanitizeGitError(combined,revRes.timedOut))
+  }
+  const sha=validateSha(stripTrailingNewline(revRes.stdout))
+  const shortSha=sha.slice(0,7)
+  const count=files.length
+  return {
+   ok:true,
+   sha,
+   shortSha,
+   summary:`Committed ${count} ${count===1?'file':'files'} as ${shortSha}.`,
+  }
+ }finally{
+  if(pathLock)locks.delete(pathLock)
+  locks.delete(projectLock)
  }
 }
 

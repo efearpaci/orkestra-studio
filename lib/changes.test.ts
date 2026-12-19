@@ -215,3 +215,36 @@ test('missing root returns empty truncated frame without throwing', async () => 
   assert.equal(frame.truncated, true);
   assert.ok(frame.warnings.length > 0);
 });
+
+test('warns on secret keys and redactions only for changed files', async () => {
+  await withTmp(async (dir) => {
+    const keyHeader = '-----BEGIN ' + 'PRIVATE KEY-----';
+    const sk = 'sk-' + 'a'.repeat(28);
+    const sk2 = 'sk-' + 'b'.repeat(28);
+
+    await writeFile(join(dir, 'fixture.ts'), `${keyHeader}\nMIIEvQIBADANBgkqhkiG9w0BAQ\n`);
+    await writeFile(join(dir, 'tok.ts'), `const k = "${sk}";\n`);
+    await writeFile(join(dir, 'ok.ts'), 'export const v = 1;\n');
+    const before = await capture(dir);
+
+    await writeFile(join(dir, 'ok.ts'), 'export const v = 2;\n');
+    const afterNormal = await capture(dir);
+    const resNormal = compare(before, afterNormal);
+    assert.deepEqual(resNormal.files, ['ok.ts']);
+    assert.equal(resNormal.warn, undefined);
+
+    await writeFile(join(dir, 'fixture.ts'), `${keyHeader}\nMIIEvQIBADANBgkqhkiG9w0BAQ\nextra\n`);
+    const afterKey = await capture(dir);
+    const resKey = compare(afterNormal, afterKey);
+    assert.ok(resKey.warn?.includes('secret key file(s) skipped'));
+
+    await writeFile(join(dir, 'tok.ts'), `const k = "${sk}";\nconst k2 = "${sk2}";\n`);
+    const afterTok = await capture(dir);
+    const resTok = compare(afterKey, afterTok);
+    assert.deepEqual(resTok.files, ['tok.ts']);
+    assert.ok(resTok.warn?.includes('redacted secret-like token(s)'));
+    assert.ok(!resTok.diff.includes(sk));
+    assert.ok(!resTok.diff.includes(sk2));
+    assert.ok(resTok.diff.includes('[REDACTED]'));
+  });
+});

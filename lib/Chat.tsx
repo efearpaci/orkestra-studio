@@ -224,7 +224,7 @@ function NewSessionDialog({s,defaultProject,send,close,onCreated,onSelectProject
       {insertingHandoff?'Inserting…':'Insert handoff'}
      </button>
     </div>
-    <textarea id={firstMsgId} ref={firstMsgRef} autoFocus required rows={4} maxLength={12000} value={text} onChange={e=>setText(e.target.value)} placeholder="Ask the manager to review the codebase, start with /dispatch <task>, or insert a project handoff."/>
+    <textarea id={firstMsgId} ref={firstMsgRef} autoFocus data-autofocus required rows={4} maxLength={12000} value={text} onChange={e=>setText(e.target.value)} placeholder="Ask the manager to review the codebase, start with /dispatch <task>, or insert a project handoff."/>
    </div>
    {error&&<p className="warn chat-inline-err">{error}</p>}
    <button type="submit" className="primary full" disabled={!canSubmit}>
