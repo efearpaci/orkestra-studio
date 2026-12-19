@@ -302,7 +302,18 @@ export function sanitizeGitError(raw:string,timedOut=false):string{
  if(/remote .* does not appear to be a git repository/i.test(text)){
   return 'Origin remote is unavailable or inaccessible.'
  }
- return text.length>220?text.slice(0,219)+'…':text
+ if(/failed to push some refs/i.test(text)){
+  return 'Git push failed because the remote rejected one or more refs.'
+ }
+ const safeText=text
+  .replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'")]+/gi,'[remote]')
+  .replace(/\b[A-Za-z0-9._%+-]+@[^\s/:]+:[^\s'")]+/g,'[remote]')
+  .replace(/(?:^|[\s'"])(?:\/[^\s'"]+){2,}/g,' [path]')
+  .replace(/(?:^|[\s'"])[A-Za-z]:\\[^\s'"]+/g,' [path]')
+  .replace(/\s+/g,' ')
+  .trim()
+ if(!safeText)return 'Git push failed.'
+ return safeText.length>220?safeText.slice(0,219)+'…':safeText
 }
 
 export function parseStatusPorcelainZ(output:string):GitUncommittedCounts{
@@ -738,7 +749,8 @@ export async function executeGitPush(
    env,
   })
   if(pushRes.code!==0){
-   throw Error(sanitizeGitError(pushRes.stderr||pushRes.stdout,pushRes.timedOut))
+   const combined=[pushRes.stderr,pushRes.stdout].filter(Boolean).join('\n')
+   throw Error(sanitizeGitError(combined,pushRes.timedOut))
   }
   const parsed=parsePushPorcelain(pushRes.stdout,inspected.branch)
   return {

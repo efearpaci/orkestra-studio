@@ -186,6 +186,58 @@ test('parseStatusPorcelainZ, parsePushPorcelain, and sanitizeGitError handle edg
  assert.match(sanitizeGitError('Authentication failed for https://github.com/o/r.git'),/non-interactive/i)
  assert.match(sanitizeGitError('Permission denied (publickey)'),/SSH authentication/i)
  assert.match(sanitizeGitError('',true),/timed out/i)
+
+ // Fallback errors must never leak raw URLs or file paths
+ const failedRefs=sanitizeGitError("error: failed to push some refs to 'file:///var/folders/ab/cdef/origin.git'")
+ assert.equal(failedRefs.includes('file://'),false)
+ assert.equal(failedRefs.includes('/var/folders'),false)
+ const fallbackUrl=sanitizeGitError("unexpected error accessing https://github.com/octocat/secret.git at /Users/dev/repo")
+ assert.equal(fallbackUrl.includes('https://'),false)
+ assert.equal(fallbackUrl.includes('/Users/dev'),false)
+})
+
+test('executeGitPush classifies errors split across stderr and stdout without leaking URLs or paths',async()=>{
+ const cases:[string,string,RegExp][]=[
+  [
+   "error: failed to push some refs to 'file:///var/folders/ab/origin.git'\n",
+   `To file:///var/folders/ab/origin.git\n!\t${SHA_A}:refs/heads/main\t[rejected] (non-fast-forward)\nDone\n`,
+   /force push is disabled/i,
+  ],
+  [
+   "error: failed to push some refs to 'file:///var/folders/ab/origin.git'\n",
+   `To file:///var/folders/ab/origin.git\n!\t${SHA_A}:refs/heads/main\t[rejected] (fetch first)\nDone\n`,
+   /force push is disabled/i,
+  ],
+  [
+   "error: failed to push some refs to 'file:///var/folders/ab/origin.git'\n",
+   `To file:///var/folders/ab/origin.git\n!\t${SHA_A}:refs/heads/main\t[remote rejected] (protected branch hook declined)\nDone\n`,
+   /branch protection/i,
+  ],
+  [
+   "error: failed to push some refs to 'file:///var/folders/ab/origin.git'\n",
+   '',
+   /rejected one or more refs/i,
+  ],
+ ]
+ for(const [stderr,stdout,expected] of cases){
+  const mock=makeMockGit(baseHandlers({
+   '-c core.hooksPath=/dev/null push':{stdout,stderr,code:1},
+  }))
+  await assert.rejects(
+   ()=>executeGitPush(
+    {project:'p1',expectedRepo:'octocat/hello-world',expectedBranch:'main',expectedSha:SHA_A,confirmed:true},
+    '/repo',
+    {...mockFs,execGit:mock.runner,locks:new Set()},
+   ),
+   err=>{
+    assert.ok(err instanceof Error)
+    assert.match(err.message,expected)
+    assert.equal(err.message.includes('file://'),false)
+    assert.equal(err.message.includes('/var/folders'),false)
+    return true
+   },
+  )
+ }
 })
 
 test('preview and push guards reject non-root, multiple push URLs, mirror, detached HEAD, active work, and stale state',async()=>{
