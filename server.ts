@@ -8,10 +8,12 @@ import {access,realpath,mkdir,stat} from 'node:fs/promises'
 import {execFile} from 'node:child_process'
 import {promisify} from 'node:util'
 import {connect} from './lib/database'
-import {active,execute,empty,helium,opus,logDir} from './lib/runner'
-import {scanHelium} from './lib/history'
+import {active,execute,empty,clean,helium,opus,logDir} from './lib/runner'
+import {scanHelium,externalDirectory} from './lib/history'
 import {managers,validChoice,newSession,turn,info,running} from './lib/manager'
+import {proposal,handoff} from './lib/handoff'
 import {readLessons,readAstra,parseGoogle} from './lib/telemetry'
+import {createFolderPicker} from './lib/folder-picker'
 import type {Snapshot,Run,Task,Session} from './lib/types'
 
 const port=Number(process.env.PORT||4317),host='127.0.0.1',base=process.cwd(),home=homedir()
@@ -25,9 +27,10 @@ await app.prepare()
 const handler=app.getRequestHandler()
 const {state,db,save,remove}=await connect(join(root,'postgres'))
 const exec=promisify(execFile)
+const picker=createFolderPicker({disabled:testing})
 const ws=new WebSocketServer({noServer:true,maxPayload:512})
 const uid=()=>crypto.randomUUID()
-const wait=(r:Run)=>r.status==='queued'||r.status==='running'
+const wait=(r:Pick<Run,'status'>)=>r.status==='queued'||r.status==='running'
 if(!state.projects.length){
  const p={id:uid(),name:'Playground',path:sandbox};await save('projects',p);state.projects.push(p)
 }
@@ -43,8 +46,75 @@ function notify(){
  revision++
  for(const c of ws.clients)if(c.readyState===1)c.send(String(revision))
 }
+const approvedProposals=new Set<string>()
+const approvingSessions=new Set<string>()
+const SECRET_ACTIVITY_RE=/(?:sk-|gh[pousr]_|github_pat_|glpat-|aiza|xox[baprs]-|akia|asia|hf_|npm_|eyj|\bbearer\b|\bbasic\b|\.env\b|\.\.|[0-9a-f]{16,})/i
+const SAFE_ACTIVITY_PATTERNS:readonly RegExp[]=[
+ /^Worker starting$/,
+ /^Claude Code returned a verified model result$/,
+ /^init (?:helium|opus) (?:low|medium|high|xhigh) (?:plan|edit)$/,
+ /^(?:error|tool|thinking)$/,
+ /^[a-zA-Z][a-zA-Z0-9_.-]{0,40} [a-z_]{1,20}$/,
+ /^response [a-z_]{1,20}(?: \(\d{1,12} tok\))?$/,
+ /^result [a-z_]{1,20}(?: \(\d{1,9}(?:\.\d{1,3})?s\))?(?: \d{1,12} tok)?$/,
+ /^(?:Validation|Revalidation) (?:started|escalated)(?: \((?:attempt \d{1,2}|project root changed|token budget|time budget)\))?$/,
+ /^(?:Validation|Revalidation) (?:passed|partial|skipped|failed) \((?:\d{1,6} checked|after \d{1,2} correction)\)$/,
+ /^Validation failed \(\d{1,6} syntax error\(s\)\); starting correction \d{1,2}\/\d{1,2}$/,
+ /^Revalidation [a-z_]{1,20}; escalated after \d{1,2} correction$/,
+ /^Correction failed; escalated without retry$/,
+]
+function sanitizeActivity(raw:unknown):string|undefined{
+ if(typeof raw!=='string'||/[\x00-\x1f\x7f]/.test(raw))return undefined
+ const text=raw.replace(/\s+/g,' ').trim()
+ if(!text||text.length>120||SECRET_ACTIVITY_RE.test(text))return undefined
+ if(!SAFE_ACTIVITY_PATTERNS.some(re=>re.test(text)))return undefined
+ return text
+}
+function recentActivity(events:unknown):string[]{
+ if(!Array.isArray(events))return []
+ for(let i=events.length-1;i>=0;i--){
+  const safe=sanitizeActivity(events[i])
+  if(safe)return [safe]
+ }
+ return []
+}
 function snapshot(){
- return {...snap,now:Date.now(),managers:managers(),sessions:state.sessions.map(info).sort((a,b)=>b.updated-a.updated),runs:state.runs.map(({diff,brief,report,events,cwd,...r})=>({...r,events:[],report:'',diff:''})).sort((a,b)=>b.start-a.start)}
+ return {...snap,now:Date.now(),managers:managers(),sessions:state.sessions.map(info).sort((a,b)=>b.updated-a.updated),runs:state.runs.map(({diff,brief,report,events,cwd,...r})=>({...r,events:wait(r)?recentActivity(events):[],report:'',diff:''})).sort((a,b)=>b.start-a.start)}
+}
+function safeProjectLabel(raw:unknown):string|undefined{
+ if(typeof raw!=='string')return undefined
+ const trimmed=raw.trim()
+ if(!trimmed||trimmed==='.'||trimmed==='..'||trimmed.length>64)return undefined
+ if(/[\x00-\x1f\x7f/\\]/.test(trimmed)||/^[a-zA-Z]:$/.test(trimmed))return undefined
+ const cleaned=clean(trimmed).trim()
+ if(!cleaned||cleaned==='.'||cleaned==='..'||cleaned.length>64)return undefined
+ if(/[\x00-\x1f\x7f/\\]/.test(cleaned)||/^[a-zA-Z]:$/.test(cleaned))return undefined
+ return cleaned
+}
+function normPath(p:string){
+ const abs=resolve(p)
+ return windows?abs.toLowerCase():abs
+}
+function mapExternalRun(r:Run):Run{
+ const {cwd:_cwd,projectLabel:rawLabel,...rest}=r
+ const base:Run={
+  ...rest,
+  usage:{...rest.usage},
+  events:[...rest.events],
+  files:[...rest.files],
+  source:'external',
+ }
+ const rawCwd=externalDirectory(r)
+ if(typeof rawCwd==='string'&&rawCwd&&isAbsolute(rawCwd)&&(!windows||/^[a-z]:[\\/]/i.test(rawCwd)||rawCwd.startsWith('\\\\'))){
+  const target=normPath(rawCwd)
+  const matched=state.projects.find(p=>p.path&&normPath(p.path)===target)
+  if(matched)return {...base,project:matched.id}
+  const fallback=rawCwd.replace(/\\/g,'/').replace(/\/+$/,'').split('/').pop()||''
+  const label=safeProjectLabel(rawLabel)??safeProjectLabel(fallback)
+  return label?{...base,project:'external',projectLabel:label}:{...base,project:'external'}
+ }
+ const label=safeProjectLabel(rawLabel)
+ return label?{...base,project:'external',projectLabel:label}:{...base,project:'external'}
 }
 let reading=false
 async function sync(){
@@ -56,9 +126,12 @@ async function sync(){
   snap.astra=astra;snap.lessons=lessons
   for(const r of runs){
    const old=state.runs.find(x=>x.id===r.id)
-   if(!old||JSON.stringify(old)!==JSON.stringify(r)){
-    await save('runs',r)
-    if(old)Object.assign(old,r);else state.runs.push(r)
+   if(old&&old.source!=='external')continue
+   const mapped=mapExternalRun(r)
+   if(!old||JSON.stringify(old)!==JSON.stringify(mapped)){
+    await save('runs',mapped)
+    const idx=state.runs.findIndex(x=>x.id===mapped.id)
+    if(idx>=0)state.runs[idx]=mapped;else state.runs.push(mapped)
     changed=true
    }
   }
@@ -85,6 +158,7 @@ async function quota(){
  }finally{checking=false;notify()}
 }
 function pump(){
+ if(state.config.paused){notify();return}
  const taken=new Set(state.runs.filter(r=>r.status==='running'&&r.source==='studio').map(r=>r.project))
  for(const r of state.runs.filter(r=>r.status==='queued').sort((a,b)=>a.start-b.start)){
   if(active.size>=state.config.limit)break
@@ -95,7 +169,7 @@ function pump(){
   void execute(r,temp,notify).then(async()=>{
    await save('runs',r)
    const task=state.tasks.find(t=>t.runId===r.id)
-   if(task&&task.stage==='doing'&&r.status!=='success'){task.stage='ready';await save('tasks',task)}
+   if(task&&task.stage==='doing'){task.stage=r.status==='success'?'done':'ready';await save('tasks',task)}
    notify();pump();void quota()
   }).catch(e=>console.error('Worker persistence failed',String(e)))
  }
@@ -110,28 +184,46 @@ function startTurn(s:Session,dir:string,text:string){
 }
 function check(v:unknown,msg:string):asserts v{if(!v)throw Error(msg)}
 function field(s:unknown,max=100){check(typeof s==='string'&&s.trim()&&s.trim().length<=max&&!s.includes('\0'),'Enter a valid value up to '+max+' characters.');return s.trim()}
+async function validateProjectPath(rawPath:unknown){
+ const pathInput=field(rawPath,1500).replace(/^~(?=[\\/]|$)/,home)
+ check(!/[\r\n]/.test(pathInput),'Use a valid folder path.')
+ check(isAbsolute(pathInput)&&(!windows||/^[a-z]:[\\/]/i.test(pathInput)),'Use an absolute path.')
+ const path=await realpath(pathInput).catch(()=>{throw Error('Folder not found.')})
+ check(allowed(home,path)&&(await stat(path)).isDirectory(),'Choose a project folder inside your home directory, away from settings and system folders.')
+ check(!state.projects.some(p=>overlaps(p.path,path)||overlaps(path,p.path)),'This folder overlaps an existing project.')
+ return path
+}
+async function handlePickFolder(){
+ check(!testing,'Native folder picker is disabled in test mode. Enter an absolute folder path manually.')
+ const picked=await picker.pick()
+ if(picked.cancelled)return {cancelled:true}
+ const path=await validateProjectPath(picked.path)
+ return {cancelled:false,path,name:basename(path).slice(0,60)}
+}
 const choices=['medium','high','xhigh']
-async function change(b:any){
+async function change(b:any):Promise<any>{
  check(b&&typeof b==='object','Invalid request')
  const project=state.projects.find(p=>p.id===b.project)
  switch(b.action){
+ case 'pickFolder':return handlePickFolder()
  case 'project':{
   const name=field(b.name,60)
   check(!state.projects.some(p=>p.name.toLowerCase()===name.toLowerCase()),'Choose a unique project name.')
   const id=uid()
   let path=join(root,'projects',id)
-  if(b.path){
-   const pathInput=field(b.path,1500).replace(/^~\//,home+'/')
-   check(isAbsolute(pathInput)&&(!windows||/^[a-z]:[\\/]/i.test(pathInput)),'Use an absolute path.')
-   path=await realpath(pathInput).catch(()=>{throw Error('Folder not found.')})
-   check(allowed(home,path)&&(await stat(path)).isDirectory(),'Choose a project folder inside your home directory, away from settings and Library.')
-   check(!state.projects.some(p=>overlaps(p.path,path)||overlaps(path,p.path)),'This folder overlaps an existing project.')
-  }else await mkdir(path,{mode:0o700})
+  if(b.path)path=await validateProjectPath(b.path)
+  else await mkdir(path,{mode:0o700})
   const p={id,name,path};await save('projects',p);state.projects.push(p);notify();return p
  }
  case 'settings':{
   check(choices.includes(b.effort)&&Number.isInteger(b.limit)&&b.limit>=1&&b.limit<=5&&Number.isInteger(b.budget)&&b.budget>=0&&b.budget<1e10,'Invalid settings.')
-  const c={effort:b.effort,limit:b.limit,budget:b.budget};await save('config',c);state.config=c;pump();break
+  const c={...state.config,effort:b.effort,limit:b.limit,budget:b.budget};await save('config',c);state.config=c;pump();break
+ }
+ case 'queuePause':{
+  check(typeof b.paused==='boolean','Invalid pause state.')
+  const c={...state.config,paused:b.paused};await save('config',c);state.config=c
+  if(!c.paused)pump();else notify()
+  return {paused:c.paused}
  }
  case 'task':{
   check(project&&/^[a-f0-9-]{36}$/.test(b.id)&&['backlog','ready','doing','done'].includes(b.stage),'Invalid task or project.')
@@ -149,11 +241,14 @@ async function change(b:any){
   check(!testing&&project,'Choose a managed project.')
   check(b.model==='helium'?snap.helium&&choices.includes(b.effort):b.model==='opus'&&b.effort==='medium'&&snap.claude&&b.authorized===true,'Provider unavailable or permission missing.')
   check(['plan','edit'].includes(b.mode),'Choose a worker mode.')
+  check(b.verify===undefined||typeof b.verify==='boolean','Invalid validation option.')
+  const verify=b.verify===true
+  check(!verify||(b.model==='helium'&&b.mode==='edit'),'Syntax validation is only available for Helium edit runs.')
   check(state.runs.filter(wait).length<35,'Queue full.')
   const task=state.tasks.find(t=>t.id===b.taskId)
   if(b.taskId)check(task&&task.project===project.id&&!state.runs.some(r=>r.id===task.runId&&wait(r)),'Task already running or project changed.')
   const parent=state.runs.find(r=>r.id===b.parent&&r.source==='studio'&&!wait(r))
-  const r:Run={id:uid(),name:field(b.name),project:project.id,model:b.model,effort:b.effort,mode:b.mode,status:'queued',start:Date.now(),end:null,usage:empty(),events:[],files:[],report:'',diff:'',source:'studio',parent:parent?.id,brief:field(b.brief,8000),cwd:project.path}
+  const r:Run={id:uid(),name:field(b.name),project:project.id,model:b.model,effort:b.effort,mode:b.mode,status:'queued',start:Date.now(),end:null,usage:empty(),events:[],files:[],report:'',diff:'',source:'studio',parent:parent?.id,brief:field(b.brief,8000),cwd:project.path,...(verify?{verify:true}:{})}
   await save('runs',r);state.runs.push(r)
   if(task){task.runId=r.id;task.stage='doing';await save('tasks',task)}
   pump();return {id:r.id}
@@ -163,7 +258,7 @@ async function change(b:any){
   check(run,'Can only stop a Studio job that is still active.')
   if(run.status==='queued'){run.status='cancelled';run.end=Date.now();await save('runs',run)
    const card=state.tasks.find(t=>t.runId===run.id&&t.stage==='doing')
-   if(card){card.stage='ready';await save('tasks',card)}
+   if(card){card.stage='ready';card.runId=undefined;await save('tasks',card)}
   }else active.get(run.id)?.cancel()
   notify();break
  }
@@ -191,10 +286,61 @@ async function change(b:any){
   if(b.access){check(s.status!=='running'&&validChoice(s.provider,s.model,s.effort,b.access),'Invalid access level.');s.access=b.access}
   s.updated=Date.now();await save('sessions',s);notify();break
  }
+ case 'handoff':{
+  check(project,'Choose a managed project.')
+  return {project:project.id,text:handoff(project,state.runs,state.tasks)}
+ }
+ case 'dispatchApprove':{
+  const s=state.sessions.find(x=>x.id===b.id);check(s,'Session not found.')
+  check(typeof b.messageId==='string'&&b.messageId.trim().length>0&&b.messageId.length<=128,'Missing proposal message ID.')
+  check(b.verify===undefined||typeof b.verify==='boolean','Invalid validation option.')
+  check(b.project===undefined||b.project===s.project,'Proposal does not match this session project.')
+  check(!approvingSessions.has(s.id),'An approval is already in progress for this session.')
+  check(!running.has(s.id)&&s.status==='idle','The manager is still working or this session is not idle.')
+  const p=state.projects.find(x=>x.id===s.project);check(p,'This session\'s project was removed.')
+  const latest=s.messages.at(-1)
+  check(latest&&latest.id===b.messageId,'This proposal is stale. Refresh the session before approving.')
+  const key=`${s.id}:${latest.id}`
+  check(!approvedProposals.has(key),'This proposal was already approved.')
+  const prop=proposal(s)
+  check(prop,'No valid Helium proposal is available for approval.')
+  const verify=b.verify===true
+  check(!verify||prop.mode==='edit','Syntax validation is only available for Helium edit runs.')
+  approvingSessions.add(s.id)
+  try{
+   const launched=await change({
+    action:'launch',
+    project:p.id,
+    name:prop.name,
+    brief:prop.brief,
+    model:'helium',
+    effort:prop.effort,
+    mode:prop.mode,
+    verify,
+   }) as {id:string}
+   approvedProposals.add(key)
+   const verifyNote=verify?' · syntax validation enabled':''
+   s.messages.push({
+    id:uid(),
+    role:'assistant',
+    text:`Dispatched Helium worker "${prop.name}" (${prop.mode}, ${prop.effort==='xhigh'?'XHigh':prop.effort}${verifyNote}) for this project. Run ID: ${launched.id}`,
+    at:Date.now(),
+   })
+   if(s.messages.length>600)s.messages.splice(0,s.messages.length-600)
+   s.updated=Date.now()
+   await save('sessions',s)
+   notify()
+   return {id:launched.id,project:p.id,name:prop.name,mode:prop.mode,effort:prop.effort,verify}
+  }finally{
+   approvingSessions.delete(s.id)
+  }
+ }
  case 'sessionDelete':{
   const i=state.sessions.findIndex(x=>x.id===b.id);check(i>=0,'Session not found.')
   check(!running.has(b.id),'Stop the manager before deleting this session.')
-  await remove('sessions',b.id);state.sessions.splice(i,1);notify();break
+  await remove('sessions',b.id);state.sessions.splice(i,1)
+  for(const k of approvedProposals)if(k.startsWith(b.id+':'))approvedProposals.delete(k)
+  notify();break
  }
  case 'refresh':void quota();void sync();break
  default:throw Error('Unknown command.')
@@ -217,13 +363,26 @@ const server=createServer(async(req,res)=>{
   check(req.headers['x-orkestra']==='1','Invalid client')
   if(req.method==='GET'){
    const id=url.searchParams.get('id'),sid=url.searchParams.get('session')
-   const data=sid?state.sessions.find(s=>s.id===sid):id?state.runs.find(r=>r.id===id):snapshot()
+   if(sid){
+    const s=state.sessions.find(x=>x.id===sid)
+    check(s,'Session not found.')
+    const prop=running.has(s.id)||!state.projects.some(p=>p.id===s.project)?undefined:proposal(s)
+    const last=s.messages.at(-1)
+    const payload=prop&&last&&!approvedProposals.has(`${s.id}:${last.id}`)&&!approvingSessions.has(s.id)
+     ?{...s,proposal:prop,proposalMessageId:last.id}
+     :s
+    res.end(JSON.stringify(payload));return
+   }
+   const data=id?state.runs.find(r=>r.id===id):snapshot()
    check(data,'Run not found.');res.end(JSON.stringify(data));return
   }
   check(req.method==='POST'&&req.headers.origin===origin&&req.headers['content-type']==='application/json','Invalid origin or method')
   let raw='';req.setEncoding('utf8')
   for await(const part of req){raw+=part;check(raw.length<36000,'Request too large')}
   const b=JSON.parse(raw)
+  if(b&&typeof b==='object'&&b.action==='pickFolder'){
+   res.end(JSON.stringify(await handlePickFolder()));return
+  }
   const result=chain.then(()=>change(b));chain=result.then(()=>{},()=>{})
   res.end(JSON.stringify(await result))
  }catch(e){res.statusCode=400;res.end(JSON.stringify({error:e instanceof Error?e.message:'Request failed.'}))}

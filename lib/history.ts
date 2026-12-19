@@ -1,7 +1,11 @@
+import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { Effort, Mode, Model, Run, Status, Usage } from './types';
+
+const execFileAsync = promisify(execFile);
 
 const MAX_FILES = 200;
 const MAX_READ_BYTES = 2 * 1024 * 1024;
@@ -11,6 +15,10 @@ const MAX_REPORT_CHARS = 5000;
 const MAX_REDACT_INPUT = 50_000;
 const MAX_FILES_LIST = 200;
 const MAX_CACHE_ENTRIES = 1000;
+const MAX_CWD_CHARS = 4096;
+const MAX_PROJECT_LABEL_CHARS = 64;
+const STALE_LIVE_MS = 20 * 60 * 1000;
+const PID_CHECK_TIMEOUT_MS = 1000;
 
 const DATED_PID_RE = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-(.+)-(\d+)\.jsonl$/;
 const DATED_RE = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-(.+)\.jsonl$/;
@@ -60,19 +68,60 @@ interface ParsedMeta {
 }
 
 interface ParsedResult {
-  run: Run;
+  run: ExtendedRun;
   pid: number | null;
   complete: boolean;
 }
+
+type ExtendedRun = Run & { projectLabel?: string; lastActivity?: number };
 
 interface CacheEntry {
   ino: number;
   size: number;
   mtimeMs: number;
-  run: Run;
+  run: ExtendedRun;
 }
 
 const cache = new Map<string, CacheEntry>();
+const externalDirs = new WeakMap<Run, string>();
+
+export function externalDirectory(r: Run): string | undefined {
+  return externalDirs.get(r);
+}
+
+function updateRun(run: ExtendedRun, patch: Partial<ExtendedRun>): ExtendedRun {
+  const next: ExtendedRun = { ...run, ...patch };
+  const dir = externalDirs.get(run);
+  if (dir !== undefined) externalDirs.set(next, dir);
+  return next;
+}
+
+function sanitizeCwd(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_CWD_CHARS || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function folderBasename(cwd: string): string | undefined {
+  const normalized = cwd.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized || /^[a-zA-Z]:$/.test(normalized)) return undefined;
+  const base = path.posix.basename(normalized);
+  if (
+    !base ||
+    base === '.' ||
+    base === '..' ||
+    /^[a-zA-Z]:$/.test(base) ||
+    /[\x00-\x1f\x7f/\\]/.test(base)
+  ) {
+    return undefined;
+  }
+  const safe = redactReport(base).trim().replace(/[\x00-\x1f\x7f/\\]/g, '');
+  if (!safe || safe === '.' || safe === '..') return undefined;
+  return safe.length > MAX_PROJECT_LABEL_CHARS ? safe.slice(0, MAX_PROJECT_LABEL_CHARS) : safe;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -212,6 +261,8 @@ function parseHeliumInternal(text: string, filename: string, alive: boolean): Pa
   let model: Model = 'helium';
   let effort: Effort = 'medium';
   let mode: Mode = 'plan';
+  let cwd: string | undefined;
+  let projectLabel: string | undefined;
   let hasResult = false;
   let resultStatus: Status = 'failed';
   let resultDuration: number | null = null;
@@ -244,6 +295,11 @@ function parseHeliumInternal(text: string, filename: string, alive: boolean): Pa
       model = me.model;
       effort = me.effort;
       mode = mapMode(obj.init.permission_mode);
+      const nextCwd = sanitizeCwd(obj.init.cwd);
+      if (nextCwd) {
+        cwd = nextCwd;
+        projectLabel = folderBasename(nextCwd);
+      }
       pushEvent(events, `init ${model} ${effort} ${mode}`);
       continue;
     }
@@ -346,8 +402,9 @@ function parseHeliumInternal(text: string, filename: string, alive: boolean): Pa
 
   const status: Status = hasResult ? resultStatus : alive ? 'running' : 'interrupted';
   const end = hasResult && meta.start > 0 && resultDuration !== null ? Math.round(meta.start + resultDuration * 1000) : null;
+  const lastActivity = end ?? (meta.start > 0 ? meta.start : undefined);
 
-  const run: Run = {
+  const run: ExtendedRun = {
     id: `ext-${meta.base}`,
     name: meta.name,
     project: 'external',
@@ -363,8 +420,14 @@ function parseHeliumInternal(text: string, filename: string, alive: boolean): Pa
     files: [...editedFiles],
     diff: '',
     source: 'external',
+    ...(projectLabel ? { projectLabel } : {}),
+    ...(lastActivity !== undefined ? { lastActivity } : {}),
     ...(warn ? { warn } : {}),
   };
+
+  if (cwd) {
+    externalDirs.set(run, cwd);
+  }
 
   return { run, pid: meta.pid, complete: hasResult };
 }
@@ -373,23 +436,54 @@ export function parseHelium(text: string, filename: string, alive: boolean): Run
   return parseHeliumInternal(text, filename, alive).run;
 }
 
+function isValidWorkerPid(pid: number): boolean {
+  const minPid = process.platform === 'win32' ? 5 : 2;
+  return Number.isInteger(pid) && pid >= minPid && pid <= 0x7fffffff;
+}
+
+function isFreshLive(mtimeMs: number, now: number): boolean {
+  return Number.isFinite(mtimeMs) && mtimeMs > 0 && now - mtimeMs <= STALE_LIVE_MS;
+}
+
 function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!isValidWorkerPid(pid)) return false;
   try {
     process.kill(pid, 0);
     return true;
-  } catch (err) {
-    return isRecord(err) && err.code === 'EPERM';
+  } catch {
+    // Reject EPERM as well as ESRCH to avoid false live states from
+    // privileged/system PID reuse on macOS, Linux, and Windows.
+    return false;
   }
 }
 
-function cloneRun(run: Run): Run {
-  return {
+async function isWorkerPidAlive(pid: number): Promise<boolean> {
+  if (!isPidAlive(pid)) return false;
+  if (pid === process.pid || process.platform === 'win32') return true;
+  try {
+    const { stdout } = await execFileAsync('ps', ['-o', 'stat=', '-p', String(pid)], {
+      timeout: PID_CHECK_TIMEOUT_MS,
+      maxBuffer: 4096,
+      windowsHide: true,
+    });
+    const stat = stdout.trim().toUpperCase();
+    if (!stat || stat.includes('Z') || stat.includes('X')) return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function cloneRun(run: ExtendedRun): ExtendedRun {
+  const next: ExtendedRun = {
     ...run,
     usage: { ...run.usage },
     events: [...run.events],
     files: [...run.files],
   };
+  const dir = externalDirs.get(run);
+  if (dir !== undefined) externalDirs.set(next, dir);
+  return next;
 }
 
 async function readChunk(fh: FileHandle, position: number, length: number): Promise<Buffer> {
@@ -461,7 +555,8 @@ export async function scanHelium(dir: string): Promise<Run[]> {
   const resolvedDir = path.resolve(dir);
   const dirPrefix = resolvedDir.endsWith(path.sep) ? resolvedDir : `${resolvedDir}${path.sep}`;
   const active = new Set<string>();
-  const runs: Run[] = [];
+  const now = Date.now();
+  const entriesOut: Array<{ run: ExtendedRun; pid: number | null; complete: boolean; mtimeMs: number; fullPath: string; ino: number; size: number }> = [];
   const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
 
   for (const item of selected) {
@@ -478,7 +573,15 @@ export async function scanHelium(dir: string): Promise<Run[]> {
 
     const cached = cache.get(fullPath);
     if (cached && cached.ino === st.ino && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
-      runs.push(cloneRun(cached.run));
+      entriesOut.push({
+        run: cloneRun(cached.run),
+        pid: null,
+        complete: true,
+        mtimeMs: st.mtimeMs,
+        fullPath,
+        ino: st.ino,
+        size: st.size,
+      });
       continue;
     }
 
@@ -489,31 +592,76 @@ export async function scanHelium(dir: string): Promise<Run[]> {
       if (!fst.isFile()) continue;
       const { text, truncated } = await readCapped(fh, fst.size);
       const parsed = parseHeliumInternal(text, item.name, false);
-      let run = parsed.run;
+      const mtime = Math.floor(fst.mtimeMs);
+      let run: ExtendedRun = parsed.run;
       if (run.start === 0) {
-        const mtime = Math.floor(fst.mtimeMs);
-        run = {
-          ...run,
-          start: mtime,
-        };
+        run = updateRun(run, { start: mtime });
       }
-      if (!parsed.complete && parsed.pid !== null && isPidAlive(parsed.pid)) {
-        run = { ...run, status: 'running' };
-      }
+      const lastActivity = parsed.complete ? (run.end ?? mtime) : mtime;
+      run = updateRun(run, { lastActivity });
       if (truncated && !run.warn) {
-        run = { ...run, warn: 'Log truncated (size limit)' };
+        run = updateRun(run, { warn: 'Log truncated (size limit)' });
       }
-      if (parsed.complete) {
-        cache.set(fullPath, { ino: fst.ino, size: fst.size, mtimeMs: fst.mtimeMs, run: cloneRun(run) });
-      } else {
-        cache.delete(fullPath);
-      }
-      runs.push(run);
+      entriesOut.push({
+        run,
+        pid: parsed.pid,
+        complete: parsed.complete,
+        mtimeMs: fst.mtimeMs,
+        fullPath,
+        ino: fst.ino,
+        size: fst.size,
+      });
     } catch {
       continue;
     } finally {
       if (fh) await fh.close().catch(() => {});
     }
+  }
+
+  // Only the newest fresh incomplete log per PID can be actively running.
+  const newestByPid = new Map<number, number>();
+  for (let i = 0; i < entriesOut.length; i++) {
+    const entry = entriesOut[i]!;
+    if (entry.complete || entry.pid === null) continue;
+    if (!isValidWorkerPid(entry.pid) || !isFreshLive(entry.mtimeMs, now)) continue;
+    const prevIdx = newestByPid.get(entry.pid);
+    if (prevIdx === undefined) {
+      newestByPid.set(entry.pid, i);
+      continue;
+    }
+    const prev = entriesOut[prevIdx]!;
+    const newer =
+      entry.mtimeMs > prev.mtimeMs ||
+      (entry.mtimeMs === prev.mtimeMs &&
+        (entry.run.start > prev.run.start ||
+          (entry.run.start === prev.run.start && entry.run.id.localeCompare(prev.run.id) > 0)));
+    if (newer) {
+      newestByPid.set(entry.pid, i);
+    }
+  }
+
+  const liveIndices = new Set<number>();
+  for (const [pid, idx] of newestByPid.entries()) {
+    if (await isWorkerPidAlive(pid)) {
+      liveIndices.add(idx);
+    }
+  }
+
+  const runs: Run[] = [];
+  for (let i = 0; i < entriesOut.length; i++) {
+    const entry = entriesOut[i]!;
+    let run = entry.run;
+    if (liveIndices.has(i)) {
+      run = updateRun(run, { status: 'running', lastActivity: Math.floor(entry.mtimeMs) });
+    }
+    if (entry.complete) {
+      if (!cache.has(entry.fullPath) || cache.get(entry.fullPath)?.mtimeMs !== entry.mtimeMs || cache.get(entry.fullPath)?.size !== entry.size || cache.get(entry.fullPath)?.ino !== entry.ino) {
+        cache.set(entry.fullPath, { ino: entry.ino, size: entry.size, mtimeMs: entry.mtimeMs, run: cloneRun(run) });
+      }
+    } else {
+      cache.delete(entry.fullPath);
+    }
+    runs.push(run);
   }
 
   pruneCache(dirPrefix, active);

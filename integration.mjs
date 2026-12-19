@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -197,7 +197,83 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     const afterTask = await (await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } })).json();
     assert.ok(afterTask.tasks.some((t) => t.id === taskId && t.title === 'Verify API'));
 
-    // Update settings
+    // Guarded handoff action returns sanitized deterministic project summary
+    const handoffNoHeader = await fetch(`${base}/api/studio`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: base },
+      body: JSON.stringify({ action: 'handoff', project: project.id }),
+    });
+    assertRejected(handoffNoHeader.status);
+    assertRejected((await post(base, { action: 'handoff', project: project.id }, { origin: 'https://evil.example' })).status);
+    assertRejected((await post(base, { action: 'handoff', project: randomUUID() })).status);
+
+    const handoffRes1 = await post(base, { action: 'handoff', project: project.id });
+    assert.equal(handoffRes1.status, 200);
+    const handoff1 = await handoffRes1.json();
+    assert.equal(handoff1.project, project.id);
+    assert.equal(typeof handoff1.text, 'string');
+    assert.ok(handoff1.text.includes(`Project handoff: SmokeProj (${project.id})`));
+    assert.match(handoff1.text, /Fingerprint: sha256:[a-f0-9]{16}/);
+    assert.match(handoff1.text, /may be stale/i);
+    assert.ok(handoff1.text.includes('Verify API'));
+    assert.equal(handoff1.text.includes(project.path), false, 'Handoff leaked project path');
+    assert.equal(handoff1.text.includes(dataDir), false, 'Handoff leaked dataDir');
+    assert.equal(handoff1.text.includes('Black-box CRUD check'), false, 'Handoff leaked raw task description');
+
+    const handoffRes2 = await post(base, { action: 'handoff', project: project.id });
+    assert.equal(handoffRes2.status, 200);
+    assert.equal((await handoffRes2.json()).text, handoff1.text);
+
+    // Guarded dispatchApprove and session GET validation
+    const approveNoHeader = await fetch(`${base}/api/studio`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: base },
+      body: JSON.stringify({ action: 'dispatchApprove', id: randomUUID(), messageId: 'm-1' }),
+    });
+    assertRejected(approveNoHeader.status);
+    assertRejected((await post(base, { action: 'dispatchApprove', id: randomUUID(), messageId: 'm-1' }, { origin: 'https://evil.example' })).status);
+    assertRejected((await post(base, { action: 'dispatchApprove', id: randomUUID(), messageId: 'm-1' })).status);
+    assertRejected((await post(base, { action: 'dispatchApprove', id: randomUUID(), messageId: 'm-1', verify: 'yes' })).status);
+    const missingSession = await fetch(`${base}/api/studio?session=${randomUUID()}`, { headers: { 'x-orkestra': '1' } });
+    assertRejected(missingSession.status);
+
+    // Guarded pickFolder rejects missing header, cross-origin, and disables spawn in test mode
+    const pickNoHeader = await fetch(`${base}/api/studio`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: base },
+      body: JSON.stringify({ action: 'pickFolder' }),
+    });
+    assertRejected(pickNoHeader.status);
+    assertRejected((await post(base, { action: 'pickFolder' }, { origin: 'https://evil.example' })).status);
+    const pickTest = await post(base, { action: 'pickFolder' });
+    assert.equal(pickTest.status, 400);
+    const pickTestJson = await pickTest.json();
+    assert.match(pickTestJson.error || '', /disabled in test mode/i);
+
+    // Project path validation rejects home, hidden/settings roots, relative, outside home, and overlapping paths
+    const home = homedir();
+    assertRejected((await post(base, { action: 'project', name: 'HomeDir', path: home })).status);
+    assertRejected((await post(base, { action: 'project', name: 'DotConfig', path: join(home, '.config') })).status);
+    assertRejected((await post(base, { action: 'project', name: 'LibraryDir', path: join(home, 'Library') })).status);
+    assertRejected((await post(base, { action: 'project', name: 'AppDataDir', path: join(home, 'AppData') })).status);
+    assertRejected((await post(base, { action: 'project', name: 'RelPath', path: 'relative/path' })).status);
+    assertRejected((await post(base, { action: 'project', name: 'OutsideHome', path: baseTmp })).status);
+    assertRejected((await post(base, { action: 'project', name: 'OverlapExact', path: project.path })).status);
+
+    // Queue pause validation, persistence, and preservation across settings updates
+    assertRejected((await post(base, { action: 'queuePause', paused: 'yes' })).status);
+    const pauseRes = await post(base, { action: 'queuePause', paused: true });
+    assert.equal(pauseRes.status, 200);
+    assert.equal((await pauseRes.json()).paused, true);
+
+    const pausedSnap = await (await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } })).json();
+    assert.equal(pausedSnap.config.paused, true);
+
+    // Launch validation guards in test mode (including verify)
+    assertRejected((await post(base, { action: 'launch', project: project.id, name: 'Test', brief: 'Hi', model: 'helium', effort: 'medium', mode: 'plan', verify: true })).status);
+    assertRejected((await post(base, { action: 'launch', project: project.id, name: 'Test', brief: 'Hi', model: 'helium', effort: 'medium', mode: 'edit', verify: 'yes' })).status);
+
+    // Update settings (must preserve config.paused)
     const settingsRes = await post(base, { action: 'settings', limit: 3, budget: 250000, effort: 'high' });
     assert.equal(settingsRes.status, 200);
 
@@ -205,6 +281,7 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     assert.equal(afterSettings.config.limit, 3);
     assert.equal(afterSettings.config.budget, 250000);
     assert.equal(afterSettings.config.effort, 'high');
+    assert.equal(afterSettings.config.paused, true);
 
     // Invalid inputs
     assertRejected((await post(base, { action: 'settings', limit: 9, budget: 100, effort: 'high' })).status);
@@ -219,6 +296,15 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
 
     const afterDel = await (await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } })).json();
     assert.ok(!afterDel.tasks.some((t) => t.id === taskId), 'Task was not deleted');
+
+    const handoffAfterDelRes = await post(base, { action: 'handoff', project: project.id });
+    assert.equal(handoffAfterDelRes.status, 200);
+    const handoffAfterDel = await handoffAfterDelRes.json();
+    assert.equal(handoffAfterDel.text.includes('Verify API'), false);
+    assert.notEqual(
+      handoffAfterDel.text.match(/sha256:[a-f0-9]{16}/)?.[0],
+      handoff1.text.match(/sha256:[a-f0-9]{16}/)?.[0],
+    );
 
     // Restart and verify persistence
     ws.close();
@@ -235,6 +321,14 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     assert.equal(persisted.config.limit, 3);
     assert.equal(persisted.config.budget, 250000);
     assert.equal(persisted.config.effort, 'high');
+    assert.equal(persisted.config.paused, true);
+
+    // Unpause queue and confirm state updates
+    const resumeRes = await post(base, { action: 'queuePause', paused: false });
+    assert.equal(resumeRes.status, 200);
+    assert.equal((await resumeRes.json()).paused, false);
+    const resumedSnap = await (await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } })).json();
+    assert.equal(resumedSnap.config.paused, false);
   } finally {
     ws?.terminate();
     await srv?.stop();

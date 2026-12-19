@@ -11,7 +11,8 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { Astra, Effort, Model, Run, Status, Usage } from './types';
+import type { Astra, Effort, Model, Project, Run, Status, Usage } from './types';
+import WorkerEfficiencyLab from './WorkerEfficiencyLab';
 
 type TimeRange = '24h' | '7d' | 'all';
 type TerminalStatus = 'success' | 'failed' | 'cancelled' | 'interrupted';
@@ -1123,10 +1124,12 @@ function StatusBadge({ status }: { status: TerminalStatus }) {
 
 export default function Analytics({
   runs,
+  projects,
   astra,
   inspect,
 }: {
   runs: Run[];
+  projects?: Project[];
   astra?: Astra;
   inspect: (id: string) => void;
 }) {
@@ -1543,6 +1546,8 @@ export default function Analytics({
           ))}
         </div>
       </div>
+
+      <WorkerEfficiencyLab runs={runs} projects={projects} inspect={inspect} />
 
       {terminalRuns.length === 0 ? (
         <div className="oa-card oa-empty">

@@ -7,6 +7,7 @@ import {join} from 'node:path'
 import {mkdir} from 'node:fs/promises'
 import {windows,agy,claude,codex} from './platform'
 import {empty,clean} from './runner'
+import {isDispatch,dispatchPrompt} from './handoff'
 import type {Session,Manager,Message,Access,Provider,Usage} from './types'
 
 const home=homedir()
@@ -40,6 +41,7 @@ const accessText={
 }
 const followupPolicy='Reminder: management-only default to conserve GPT/Claude quota — answer conversation/status directly; for work or fixes send concise Helium briefs (scope, constraints, acceptance tests, -E medium|high|xhigh), review concise evidence only, send specific feedback to Helium and request verification instead of taking over even small fixes unless explicitly asked, avoid repeated context, stop unproductive retries and report blockers. Opus only if explicitly allowed.'
 export function buildPrompt(s:Session,dir:string,briefs:string,text:string,first:boolean){
+ if(s.access!=='read'&&isDispatch(text))return dispatchPrompt(text,first,dir)
  if(!first){
   const reminder=s.access==='read'?'Reminder: READ ONLY — no edits or workers. Keep replies direct and concise.':followupPolicy
   return `${reminder}\n\nUser message:\n${text}`

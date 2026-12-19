@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { parseHelium, scanHelium } from './history';
+import { externalDirectory, parseHelium, scanHelium } from './history';
+
+type ExtendedRun = ReturnType<typeof parseHelium> & { projectLabel?: string; lastActivity?: number };
 
 const line = (obj: unknown): string => JSON.stringify(obj);
 
@@ -345,6 +347,91 @@ describe('scanHelium', () => {
       assert.equal(run.status, 'success');
       assert.equal(run.report, 'finished');
       assert.ok(run.warn?.includes('truncated'));
+    });
+  });
+
+  it('tracks external cwd via WeakMap without serializing cwd, sets projectLabel basename and lastActivity', async () => {
+    const filename = '20261219-071500-chat-ui-99999999.jsonl';
+    const posixText = [
+      line({ event: 'init', init: { model: 'gemini-helium-high', permission_mode: 'accept-edits', cwd: '/Users/alice/Documents/MyProject/' } }),
+      line({ event: 'result', result: { status: 'SUCCESS', response: 'ok', duration_seconds: 4 } }),
+    ].join('\n');
+    const posixRun = parseHelium(posixText, filename, false) as ExtendedRun;
+    assert.equal('cwd' in posixRun, false);
+    assert.equal(externalDirectory(posixRun), '/Users/alice/Documents/MyProject/');
+    assert.equal(posixRun.projectLabel, 'MyProject');
+    assert.equal(posixRun.lastActivity, new Date(2026, 11, 19, 7, 15, 0).getTime() + 4000);
+    assert.equal(JSON.stringify(posixRun).includes('/Users/alice'), false);
+
+    const winRun = parseHelium(
+      line({ event: 'init', init: { model: 'gemini-helium-medium', permission_mode: 'plan', cwd: 'C:\\work\\night-shift\\' } }),
+      '20261219-072000-efficiency-99999999.jsonl',
+      false,
+    ) as ExtendedRun;
+    assert.equal('cwd' in winRun, false);
+    assert.equal(externalDirectory(winRun), 'C:\\work\\night-shift\\');
+    assert.equal(winRun.projectLabel, 'night-shift');
+
+    const rootRun = parseHelium(
+      line({ event: 'init', init: { model: 'gemini-helium-medium', permission_mode: 'plan', cwd: 'C:\\' } }),
+      '20261219-072500-root-99999999.jsonl',
+      false,
+    ) as ExtendedRun;
+    assert.equal(rootRun.projectLabel, undefined);
+
+    await withTempDir(async (dir) => {
+      const f = path.join(dir, filename);
+      await writeFile(f, posixText);
+      const [first] = await scanHelium(dir) as ExtendedRun[];
+      assert.ok(first);
+      assert.equal('cwd' in first, false);
+      assert.equal(externalDirectory(first), '/Users/alice/Documents/MyProject/');
+      assert.equal(first.projectLabel, 'MyProject');
+
+      // Cache hit must preserve WeakMap directory mapping.
+      const [second] = await scanHelium(dir) as ExtendedRun[];
+      assert.ok(second);
+      assert.equal('cwd' in second, false);
+      assert.equal(externalDirectory(second), '/Users/alice/Documents/MyProject/');
+    });
+  });
+
+  it('prevents false live states from stale mtime, invalid PID, and duplicate PIDs', async () => {
+    await withTempDir(async (dir) => {
+      const staleFile = path.join(dir, `20261219-080000-stale-live-${process.pid}.jsonl`);
+      await writeFile(staleFile, line({ event: 'init', init: { model: 'gemini-helium-medium', permission_mode: 'plan' } }));
+      const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      await utimes(staleFile, old, old);
+
+      const sysPidFile = path.join(dir, '20261219-080500-sys-pid-1.jsonl');
+      await writeFile(sysPidFile, line({ event: 'init', init: { model: 'gemini-helium-medium', permission_mode: 'plan' } }));
+
+      const staleStat = await stat(staleFile);
+      const runs = await scanHelium(dir) as ExtendedRun[];
+      const stale = runs.find((r) => r.name === 'stale-live');
+      const sysPid = runs.find((r) => r.name === 'sys-pid');
+      assert.equal(stale?.status, 'interrupted');
+      assert.equal(stale?.lastActivity, Math.floor(staleStat.mtimeMs));
+      assert.equal(sysPid?.status, 'interrupted');
+
+      // When two incomplete fresh files share the same alive PID, only the newest is running.
+      const olderDup = path.join(dir, `20261219-090000-older-dup-${process.pid}.jsonl`);
+      const newerDup = path.join(dir, `20261219-090100-newer-dup-${process.pid}.jsonl`);
+      await writeFile(olderDup, line({ event: 'init', init: { model: 'gemini-helium-medium', permission_mode: 'plan' } }));
+      await writeFile(newerDup, line({ event: 'init', init: { model: 'gemini-helium-medium', permission_mode: 'plan', cwd: '/Users/alice/Documents/LiveProj' } }));
+      const tOlder = new Date(Date.now() - 20_000);
+      const tNewer = new Date(Date.now() - 2_000);
+      await utimes(olderDup, tOlder, tOlder);
+      await utimes(newerDup, tNewer, tNewer);
+      const newerStat = await stat(newerDup);
+
+      const dupRuns = await scanHelium(dir) as ExtendedRun[];
+      const older = dupRuns.find((r) => r.name === 'older-dup');
+      const newer = dupRuns.find((r) => r.name === 'newer-dup');
+      assert.equal(older?.status, 'interrupted');
+      assert.equal(newer?.status, 'running');
+      assert.equal(newer?.lastActivity, Math.floor(newerStat.mtimeMs));
+      assert.equal(externalDirectory(newer!), '/Users/alice/Documents/LiveProj');
     });
   });
 });

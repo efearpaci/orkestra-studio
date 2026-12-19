@@ -1,8 +1,9 @@
 'use client'
 import {useState} from 'react'
-import {ArrowUpRight, ChevronRight,Check, CircleDashed,AlertCircle,RefreshCw,Search,Clock3,Brain,Plus,Inbox} from 'lucide-react'
+import {RefreshCw,Search,Brain} from 'lucide-react'
 import {Provider} from './Timeline'
-import {active,cap,clock,compact,date,duration,fmt,label,model,statuses,time} from './view'
+import RunGroups from './RunGroups'
+import {cap,clock,fmt} from './view'
 import type {Snapshot,Run,Meter} from './types'
 export function Limit({title,kind,five,week,at}:{title:string;kind:string;five?:Meter;week?:Meter;at?:number}){
  return <article className="limit"><div className="row"><Provider kind={kind}/><b>{title}</b></div>
@@ -16,17 +17,7 @@ export function Usage({s,refresh}:{s:Snapshot;refresh:()=>void}){
  {s.error&&<small>{s.error}</small>}</section>
 }
 export function Runs({runs,inspect,more,projects}:{runs:Run[];inspect:(id:string)=>void;more?:()=>void;projects:Snapshot['projects']}){
- const [status,set]=useState('all'),[q,query]=useState(''),[n,count]=useState(40)
- const filtered=runs.filter(r=>(status==='all'||r.status===status)&&[label(r),r.name,model(r),r.effort,r.status].join(' ').toLowerCase().includes(q.toLowerCase()))
- return <section className="surface runs"><div className="spread"><h2>{more?'Recent runs':'Run history'}</h2>{more?<button className="textbtn" onClick={more}>View all <ArrowUpRight/></button>:<span className="quiet">{filtered.length} runs</span>}</div>
- {!more&&<div className="row filter"><div className="searchbox"><Search/><input placeholder="Filter by name, model or effort" value={q} onChange={e=>query(e.target.value)}/></div><select aria-label="Filter status" value={status} onChange={e=>set(e.target.value)}><option value="all">All statuses</option>{Object.entries(statuses).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></div>}
- <div className="runline tableheader"><span>Assignment</span><span>Status</span><span>Tokens</span><span>Time</span><span/></div>
- {filtered.slice(0,more?5:n).map(r=><button key={r.id} className="runline" onClick={()=>inspect(r.id)} title={date(r.start)+' at '+clock(r.start)}>
- <span className="row resiz"><Provider kind={r.model}/><span className="runtext"><b>{label(r)}</b><small>{model(r)} {cap(r.effort)}{!more?' · '+(projects.find(p=>p.id===r.project)?.name||'CLI')+' · '+date(r.start)+' '+clock(r.start):''}</small></span></span>
- <span className={'pill '+r.status}>{active(r)?<CircleDashed/>:r.status==='success'?<Check/>:<AlertCircle/>}{statuses[r.status]}</span><span>{r.usage.total?fmt(r.usage.total):'—'}</span><span>{duration(r,Date.now())?time(duration(r,Date.now())):'—'}</span><ChevronRight size={16}/>
- </button>)}
- {!filtered.length&&<div className="noData"><Inbox/>No matching runs</div>}
- {!more&&n<filtered.length&&<button className="secondary" onClick={()=>count(n+40)}>Show more</button>}</section>
+ return <RunGroups runs={runs} inspect={inspect} more={more} projects={projects}/>
 }
 export function Memory({s}:{s:Snapshot}){
  const [q,set]=useState(''),[m,modelSet]=useState('all')

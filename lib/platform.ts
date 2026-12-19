@@ -12,9 +12,15 @@ export const agy=process.env.HELIUM_AGY||locate('agy','.gemini/bin')
 export const claude=locate('claude','.local/bin')
 export const codex=process.env.ORK_CODEX||['/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'].find(p=>!windows&&existsSync(p))||locate('codex','.local/bin')
 export const python=locate(windows?'python':'python3','.local/bin')||locate('py','.local/bin')
+const SETTINGS_ROOTS=/^(library|appdata|application data|local settings|programdata|program files(?: \(x86\))?|windows|system32|system|applications)$/i
+const BLOCKED_SEG=/^(library|appdata)$/i
 export function allowed(home:string,path:string){
- const rel=relative(home,path),parts=rel.split(sep)
- return !isAbsolute(rel)&&parts.length>=2&&!parts.some(x=>x.startsWith('.')||/^(library|appdata)$/i.test(x))
+ if(!home||!path||!isAbsolute(home)||!isAbsolute(path))return false
+ const rel=relative(home,path)
+ if(!rel||rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel))return false
+ const parts=rel.split(sep)
+ if(parts.length<1||parts.some(x=>!x||x==='.'||x==='..'||x.startsWith('.')||BLOCKED_SEG.test(x)))return false
+ return !SETTINGS_ROOTS.test(parts[0])
 }
 export function overlaps(a:string,b:string){
  const rel=relative(a,b)

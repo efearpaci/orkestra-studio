@@ -1,10 +1,14 @@
 'use client'
-import {useEffect,useMemo,useRef,useState} from 'react'
-import {Plus,Pencil,Trash2,Send,Square,ChevronRight,ChevronDown,Check,X,MessageSquare,Loader2} from 'lucide-react'
+import {useEffect,useId,useMemo,useRef,useState} from 'react'
+import {Plus,Pencil,Trash2,Send,Square,ChevronRight,ChevronDown,Check,X,MessageSquare,Loader2,Terminal,Play} from 'lucide-react'
 import type {Access,Manager,Message,Provider as ProviderId,Session,SessionInfo,Snapshot} from './types'
 import {accessLabel,cap,clock,fmt,managerKind,session as loadSession} from './view'
 import {Dialog} from './Dialogs'
 import {Provider} from './Timeline'
+
+const DISPATCH_PREFIX='/dispatch '
+type DispatchProposal={name:string;brief:string;mode:'plan'|'edit';effort:'medium'|'high'|'xhigh'}
+type SessionWithProposal=Session&{proposal?:DispatchProposal;proposalMessageId?:string}
 
 const accessHelp:Record<Access,string>={
  read:'Can read the project and answer; no edits or workers.',
@@ -103,7 +107,35 @@ function NewSessionDialog({s,defaultProject,send,close,onCreated}:{
  const [access,setAccess]=useState<Access>(()=>manager?.access.includes('edit')?'edit':manager?.access[0]||'read')
  const [text,setText]=useState('')
  const [sending,setSending]=useState(false)
+ const [insertingHandoff,setInsertingHandoff]=useState(false)
  const [error,setError]=useState('')
+ const firstMsgId=useId()
+ const firstMsgRef=useRef<HTMLTextAreaElement>(null)
+ const mountedRef=useRef(true)
+ const projRef=useRef(proj)
+ projRef.current=proj
+ useEffect(()=>{mountedRef.current=true;return()=>{mountedRef.current=false}},[])
+
+ async function insertHandoff(){
+  if(!proj||insertingHandoff||sending)return
+  const targetProj=proj
+  setInsertingHandoff(true);setError('')
+  try{
+   const res=await send({action:'handoff',project:targetProj})
+   if(!mountedRef.current||projRef.current!==targetProj)return
+   const handoffText=typeof res?.text==='string'?res.text:''
+   if(!handoffText)throw Error('No project handoff returned.')
+   setText(prev=>{
+    const next=prev.trim()?`${prev.trimEnd()}\n\n${handoffText}`:handoffText
+    return next.slice(0,12000)
+   })
+   firstMsgRef.current?.focus()
+  }catch(err){
+   if(mountedRef.current&&projRef.current===targetProj)setError(errMsg(err))
+  }finally{
+   if(mountedRef.current)setInsertingHandoff(false)
+  }
+ }
 
  function handleProvider(next:ProviderId){
   setProvider(next)
@@ -168,9 +200,16 @@ function NewSessionDialog({s,defaultProject,send,close,onCreated}:{
     </div>
     <small className="chat-note">{accessHelp[access]}</small>
    </label>
-   <label>First message
-    <textarea autoFocus required rows={4} maxLength={12000} value={text} onChange={e=>setText(e.target.value)} placeholder="Ask the manager to review the codebase, plan a change, or start a task."/>
-   </label>
+   <div className="stack" style={{gap:5}}>
+    <div className="spread" style={{gap:8}}>
+     <label htmlFor={firstMsgId} style={{margin:0}}>First message</label>
+     <button type="button" className="textbtn" disabled={!proj||insertingHandoff||sending} onClick={()=>void insertHandoff()} title="Insert a sanitized summary of this project's tasks and recent runs">
+      {insertingHandoff?<Loader2 size={13} className="spin"/>:<Plus size={13}/>}
+      {insertingHandoff?'Inserting…':'Insert handoff'}
+     </button>
+    </div>
+    <textarea id={firstMsgId} ref={firstMsgRef} autoFocus required rows={4} maxLength={12000} value={text} onChange={e=>setText(e.target.value)} placeholder="Ask the manager to review the codebase, start with /dispatch <task>, or insert a project handoff."/>
+   </div>
    {error&&<p className="warn chat-inline-err">{error}</p>}
    <button type="submit" className="primary full" disabled={!canSubmit}>
     {sending?<><Loader2 size={16} className="spin"/>Starting…</>:'Start session'}
@@ -179,14 +218,28 @@ function NewSessionDialog({s,defaultProject,send,close,onCreated}:{
  </Dialog>
 }
 
-export default function Chat({s,project,send}:{s:Snapshot;project:string;send:(b:object)=>Promise<any>}){
+export default function Chat({
+ s,
+ project,
+ send,
+ initialSession,
+ onSessionChange,
+ startNewKey,
+}:{
+ s:Snapshot
+ project:string
+ send:(b:object)=>Promise<any>
+ initialSession?:string
+ onSessionChange?:(id:string)=>void
+ startNewKey?:number
+}){
  const filtered=useMemo(()=>{
   const base=project?s.sessions.filter(x=>x.project===project):s.sessions
   return [...base].sort((a,b)=>b.updated-a.updated)
  },[s.sessions,project])
 
- const [selected,setSelected]=useState('')
- const [full,setFull]=useState<Session|null>(null)
+ const [selected,setSelected]=useState(()=>initialSession||'')
+ const [full,setFull]=useState<SessionWithProposal|null>(null)
  const [loadError,setLoadError]=useState('')
  const [actionError,setActionError]=useState('')
  const [showNew,setShowNew]=useState(false)
@@ -198,30 +251,78 @@ export default function Chat({s,project,send}:{s:Snapshot;project:string;send:(b
  const [draft,setDraft]=useState('')
  const [sending,setSending]=useState(false)
  const [stopping,setStopping]=useState(false)
+ const [verifyEdit,setVerifyEdit]=useState(false)
+ const [approving,setApproving]=useState(false)
+ const [dispatchError,setDispatchError]=useState('')
+ const [dispatchNotice,setDispatchNotice]=useState('')
+ const [insertingHandoff,setInsertingHandoff]=useState(false)
+ const [handoffNotice,setHandoffNotice]=useState('')
  const [nextModel,setNextModel]=useState('')
  const [nextEffort,setNextEffort]=useState('')
 
  const transcriptRef=useRef<HTMLDivElement>(null)
+ const composerRef=useRef<HTMLTextAreaElement>(null)
  const nearBottomRef=useRef(true)
  const prevProjectRef=useRef(project)
  const prevSessionRef=useRef('')
+ const prevInitialRef=useRef(initialSession||'')
+ const prevStartNewRef=useRef(0)
+ const selectedRef=useRef(selected)
+ selectedRef.current=selected
+ const mountedRef=useRef(true)
+ useEffect(()=>{mountedRef.current=true;return()=>{mountedRef.current=false}},[])
+
+ function pickSession(id:string){
+  setSelected(id)
+  onSessionChange?.(id)
+ }
+
+ useEffect(()=>{
+  if(initialSession&&initialSession!==prevInitialRef.current){
+   prevInitialRef.current=initialSession
+   setSelected(initialSession)
+   setFull(null)
+   setEditingTitle(false)
+   setActionError('')
+   setLoadError('')
+   nearBottomRef.current=true
+  }
+ },[initialSession])
+
+ useEffect(()=>{
+  if(startNewKey&&startNewKey!==prevStartNewRef.current){
+   prevStartNewRef.current=startNewKey
+   setShowNew(true)
+  }
+ },[startNewKey])
 
  useEffect(()=>{
   if(prevProjectRef.current!==project){
    prevProjectRef.current=project
-   setSelected('')
+   if(initialSession&&s.sessions.some(x=>x.id===initialSession&&(!project||x.project===project))){
+    setSelected(initialSession)
+   }else{
+    setSelected('')
+    onSessionChange?.('')
+   }
    setFull(null)
    setEditingTitle(false)
    setActionError('')
    setLoadError('')
   }
- },[project])
+ },[project,initialSession,s.sessions,onSessionChange])
 
- const info:SessionInfo|undefined=selected?filtered.find(x=>x.id===selected):undefined
- const activeSession:Session|null=full&&full.id===selected?full:null
+ const info:SessionInfo|undefined=selected?(filtered.find(x=>x.id===selected)||s.sessions.find(x=>x.id===selected)):undefined
+ const activeSession:SessionWithProposal|null=full&&full.id===selected?full:null
  const headerData=info||activeSession
  const status=headerData?.status
  const updated=info?.updated
+ const activeProposal=useMemo(()=>{
+  if(!activeSession||!activeSession.proposal||!activeSession.proposalMessageId)return null
+  if(status!=='idle'||headerData?.access==='read')return null
+  return {proposal:activeSession.proposal,messageId:activeSession.proposalMessageId}
+ },[activeSession,status,headerData?.access])
+ const activeProposalId=activeProposal?.messageId||''
 
  useEffect(()=>{
   if(!selected){setFull(null);setLoadError('');return}
@@ -242,11 +343,20 @@ export default function Chat({s,project,send}:{s:Snapshot;project:string;send:(b
  useEffect(()=>{
   setEditingTitle(false)
   setActionError('')
+  setDispatchError('')
+  setDispatchNotice('')
+  setHandoffNotice('')
+  setVerifyEdit(false)
   if(selected&&prevSessionRef.current!==selected){
    nearBottomRef.current=true
    prevSessionRef.current=selected
   }
  },[selected])
+
+ useEffect(()=>{
+  setVerifyEdit(false)
+  setDispatchError('')
+ },[activeProposalId])
 
  const sessionManager=headerData?s.managers.find(m=>m.provider===headerData.provider):undefined
  const composerModels=sessionManager?.models||[]
@@ -282,14 +392,86 @@ export default function Chat({s,project,send}:{s:Snapshot;project:string;send:(b
   nearBottomRef.current=el.scrollHeight-el.scrollTop-el.clientHeight<96
  }
 
+ const isDispatchDraft=draft.startsWith(DISPATCH_PREFIX)
+ const emptyDispatch=isDispatchDraft&&!draft.slice(DISPATCH_PREFIX.length).trim()
+
+ function insertDispatchShortcut(){
+  if(!headerData||headerData.access==='read')return
+  setHandoffNotice('')
+  setDraft(prev=>{
+   if(prev.startsWith(DISPATCH_PREFIX))return prev
+   if(!prev.trim())return DISPATCH_PREFIX
+   if(prev.startsWith('/dispatch'))return `${DISPATCH_PREFIX}${prev.slice('/dispatch'.length).trimStart()}`.slice(0,12000)
+   return `${DISPATCH_PREFIX}${prev}`.slice(0,12000)
+  })
+  composerRef.current?.focus()
+ }
+
+ async function insertHandoff(){
+  if(!selected||!headerData||insertingHandoff)return
+  const targetSession=selected
+  const targetProject=headerData.project
+  setInsertingHandoff(true);setActionError('');setHandoffNotice('')
+  try{
+   const res=await send({action:'handoff',project:targetProject})
+   if(!mountedRef.current||selectedRef.current!==targetSession)return
+   const text=typeof res?.text==='string'?res.text:''
+   if(!text)throw Error('No project handoff returned.')
+   setDraft(prev=>{
+    const next=prev.trim()?`${prev.trimEnd()}\n\n${text}`:text
+    return next.slice(0,12000)
+   })
+   setHandoffNotice('Project handoff inserted into composer.')
+   composerRef.current?.focus()
+  }catch(err){
+   if(mountedRef.current&&selectedRef.current===targetSession)setActionError(errMsg(err))
+  }finally{
+   if(mountedRef.current)setInsertingHandoff(false)
+  }
+ }
+
+ async function approveProposal(){
+  if(!selected||!headerData||!activeProposal||approving||status!=='idle'||!s.helium)return
+  const targetSession=selected
+  const {proposal:prop,messageId}=activeProposal
+  const wantVerify=prop.mode==='edit'&&verifyEdit
+  setApproving(true);setDispatchError('');setDispatchNotice('')
+  try{
+   const res=await send({
+    action:'dispatchApprove',
+    id:targetSession,
+    project:headerData.project,
+    messageId,
+    verify:wantVerify,
+   })
+   if(!mountedRef.current||selectedRef.current!==targetSession)return
+   const data=await loadSession(targetSession)
+   if(!mountedRef.current||selectedRef.current!==targetSession)return
+   setFull(data)
+   setVerifyEdit(false)
+   nearBottomRef.current=true
+   setDispatchNotice(res?.id?`Queued Helium run "${prop.name}" (ID: ${String(res.id)}).`:`Queued Helium run "${prop.name}".`)
+  }catch(err){
+   if(!mountedRef.current||selectedRef.current!==targetSession)return
+   setDispatchError(errMsg(err))
+   try{
+    const data=await loadSession(targetSession)
+    if(mountedRef.current&&selectedRef.current===targetSession)setFull(data)
+   }catch{}
+  }finally{
+   if(mountedRef.current)setApproving(false)
+  }
+ }
+
  async function handleSend(){
   const text=draft.trim()
-  if(!selected||!text||sending||status==='running')return
+  if(!selected||!text||emptyDispatch||sending||status==='running')return
   setSending(true);setActionError('')
   nearBottomRef.current=true
   try{
    await send({action:'sessionSend',id:selected,text,model:nextModel||headerData?.model||'',effort:nextEffort||headerData?.effort||'medium'})
    setDraft('')
+   setHandoffNotice('')
    const data=await loadSession(selected)
    setFull(data)
   }catch(err){
@@ -336,7 +518,7 @@ export default function Chat({s,project,send}:{s:Snapshot;project:string;send:(b
   try{
    const id=selected
    await send({action:'sessionDelete',id})
-   setSelected('')
+   pickSession('')
    setFull(null)
   }catch(err){
    setActionError(errMsg(err))
@@ -367,7 +549,7 @@ export default function Chat({s,project,send}:{s:Snapshot;project:string;send:(b
       key={item.id}
       className={'chat-item'+(isActive?' chat-item-active':'')}
       aria-current={isActive?'true':undefined}
-      onClick={()=>setSelected(item.id)}
+      onClick={()=>pickSession(item.id)}
      >
       <div className="chat-item-top">
        <span className={'chat-dot chat-dot-'+item.status} aria-label={sessionStatusLabel[item.status]}/>
@@ -447,15 +629,141 @@ export default function Chat({s,project,send}:{s:Snapshot;project:string;send:(b
      </div>}
     </div>
 
+    {activeProposal&&<section
+     aria-label="Proposed Helium assignment"
+     style={{
+      margin:'0 16px 10px',
+      padding:'12px 14px',
+      border:'1px solid var(--purple)',
+      borderRadius:12,
+      background:'var(--lav)',
+      display:'flex',
+      flexDirection:'column',
+      gap:8,
+      flexShrink:0,
+     }}
+    >
+     <div className="spread" style={{gap:8,flexWrap:'wrap'}}>
+      <div className="row" style={{gap:6,flexWrap:'wrap',minWidth:0}}>
+       <strong style={{fontSize:13,color:'var(--ink)'}}>Proposed Helium assignment</strong>
+       <span className="pill">Helium</span>
+       <span className="pill">{cap(activeProposal.proposal.effort)}</span>
+       <span className="pill">{activeProposal.proposal.mode==='edit'?'Edit':'Read only'}</span>
+      </div>
+      <small style={{color:'var(--muted)',fontSize:11.5}}>Review before launching</small>
+     </div>
+     <div style={{fontSize:13.5,fontWeight:650,color:'var(--ink)',overflowWrap:'anywhere'}}>
+      {activeProposal.proposal.name}
+     </div>
+     <pre style={{
+      margin:0,
+      padding:'9px 11px',
+      maxHeight:150,
+      overflowY:'auto',
+      borderRadius:8,
+      border:'1px solid var(--line)',
+      background:'var(--panel)',
+      color:'var(--ink)',
+      font:'12px/1.5 var(--sans)',
+      whiteSpace:'pre-wrap',
+      overflowWrap:'anywhere',
+     }}>{activeProposal.proposal.brief}</pre>
+     {activeProposal.proposal.mode==='edit'&&<label className="check" style={{display:'flex',alignItems:'flex-start',gap:8,fontSize:12,fontWeight:500,color:'var(--ink)',cursor:'pointer'}}>
+      <input
+       type="checkbox"
+       checked={verifyEdit}
+       disabled={approving}
+       onChange={e=>setVerifyEdit(e.target.checked)}
+       style={{width:'auto',marginTop:2}}
+      />
+      <span>Validate changed JS/JSON syntax after edits (optional; may run one Helium correction using extra quota).</span>
+     </label>}
+     {!s.helium&&<p className="warn chat-inline-err">Gemini Helium is currently unavailable. Check your Antigravity setup before approving.</p>}
+     {dispatchError&&<p className="warn chat-inline-err" role="alert">{dispatchError}</p>}
+     <div className="row" style={{gap:10,flexWrap:'wrap',justifyContent:'space-between'}}>
+      <small style={{color:'var(--muted)',fontSize:11.5}}>
+       Nothing runs until you approve. Launches in {s.projects.find(p=>p.id===headerData.project)?.name||'this project'}.
+      </small>
+      <button
+       type="button"
+       className="primary"
+       disabled={approving||!s.helium||status!=='idle'}
+       onClick={()=>void approveProposal()}
+       style={{minHeight:32,padding:'6px 12px',fontSize:12.5}}
+      >
+       {approving?<Loader2 size={14} className="spin"/>:<Play size={14}/>}
+       {approving?'Launching…':'Approve & launch Helium'}
+      </button>
+     </div>
+    </section>}
+    {dispatchNotice&&<div
+     role="status"
+     aria-live="polite"
+     style={{
+      margin:'0 16px 10px',
+      padding:'8px 12px',
+      borderRadius:9,
+      background:'var(--ok-bg)',
+      color:'var(--ok)',
+      fontSize:12.5,
+      fontWeight:550,
+      display:'flex',
+      alignItems:'center',
+      justifyContent:'space-between',
+      gap:8,
+      flexShrink:0,
+     }}
+    >
+     <span>{dispatchNotice}</span>
+     <button type="button" className="icon" aria-label="Dismiss launch notice" onClick={()=>setDispatchNotice('')} style={{width:24,height:24,color:'inherit'}}>
+      <X size={13}/>
+     </button>
+    </div>}
+
     <div className="chat-composer">
      {actionError&&<p className="warn chat-inline-err">{actionError}</p>}
+     <div className="spread" style={{gap:8,flexWrap:'wrap'}}>
+      <div className="row" style={{gap:6,flexWrap:'wrap'}}>
+       <button
+        type="button"
+        className="secondary"
+        disabled={headerData.access==='read'||status==='running'}
+        onClick={insertDispatchShortcut}
+        title={headerData.access==='read'?'/dispatch requires Edit + workers or Full auto access':'Insert /dispatch to request a Helium job proposal for review before launching'}
+        style={{minHeight:26,padding:'3px 9px',fontSize:12,gap:5}}
+       >
+        <Terminal size={13}/>/dispatch
+       </button>
+       <button
+        type="button"
+        className="secondary"
+        disabled={insertingHandoff}
+        onClick={()=>void insertHandoff()}
+        title="Insert a sanitized summary of this project's tasks and recent runs into the composer"
+        style={{minHeight:26,padding:'3px 9px',fontSize:12,gap:5}}
+       >
+        {insertingHandoff?<Loader2 size={13} className="spin"/>:<Plus size={13}/>}
+        {insertingHandoff?'Inserting…':'Insert handoff'}
+       </button>
+      </div>
+      <small className="chat-note" style={{fontSize:11.5}}>
+       {headerData.access==='read'
+        ?'/dispatch needs Edit + workers or Full auto access.'
+        :emptyDispatch
+         ?'Add a task description after /dispatch.'
+         :isDispatchDraft
+          ?'Proposal mode: manager returns one Helium job for your approval.'
+          :handoffNotice||'Use /dispatch <task> to propose a Helium run before launching.'}
+      </small>
+     </div>
      <textarea
+      ref={composerRef}
       className="chat-composer-input"
       rows={2}
       maxLength={12000}
       value={draft}
-      placeholder="Message the manager… (Enter to send, Shift+Enter for newline)"
-      onChange={e=>setDraft(e.target.value)}
+      placeholder="Message the manager… (/dispatch <task> to propose a Helium job; Enter to send, Shift+Enter for newline)"
+      onChange={e=>{setDraft(e.target.value);if(handoffNotice)setHandoffNotice('')}}
       onKeyDown={e=>{
        if(e.key==='Enter'&&!e.shiftKey){
         e.preventDefault()
@@ -497,7 +805,7 @@ export default function Chat({s,project,send}:{s:Snapshot;project:string;send:(b
        ?<button type="button" className="secondary chat-stop-btn" disabled={stopping} onClick={()=>void handleStop()}>
         <Square size={14}/>{stopping?'Stopping…':'Stop'}
        </button>
-       :<button type="button" className="primary chat-send-btn" disabled={!draft.trim()||sending} onClick={()=>void handleSend()}>
+       :<button type="button" className="primary chat-send-btn" disabled={!draft.trim()||emptyDispatch||sending} onClick={()=>void handleSend()}>
         {sending?<Loader2 size={15} className="spin"/>:<Send size={15}/>}
         {sending?'Sending…':'Send'}
        </button>}
@@ -512,7 +820,7 @@ export default function Chat({s,project,send}:{s:Snapshot;project:string;send:(b
    send={send}
    close={()=>setShowNew(false)}
    onCreated={id=>{
-    setSelected(id)
+    pickSession(id)
     nearBottomRef.current=true
    }}
   />}

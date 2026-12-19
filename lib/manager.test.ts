@@ -83,3 +83,24 @@ test('prompts enforce management-only default on initial and follow-up turns',()
  assert.match(roFollow,/READ ONLY/)
  assert.doesNotMatch(roFollow,/Helium brief/)
 })
+
+test('/dispatch overrides initial and follow-up prompts for edit/auto only',()=>{
+ for(const access of ['edit','auto'] as const){
+  const s=newSession({project:'p',provider:'codex',model:'gpt-6.3-astra',effort:'medium',access},'/dispatch ship it')
+  for(const first of [true,false]){
+   const prompt=buildPrompt(s,'/proj','/briefs','/dispatch ship it',first)
+   assert.match(prompt,/DO NOT execute tools/i)
+   assert.match(prompt,/standalone raw JSON object/i)
+   assert.match(prompt,/"kind":"helium"/)
+   assert.match(prompt,/ship it/)
+   assert.doesNotMatch(prompt,/Write worker briefs as files/)
+  }
+  assert.match(buildPrompt(s,'/proj','/briefs','/dispatchship',true),/Write worker briefs as files/)
+  assert.match(buildPrompt(s,'/proj','/briefs','/dispatch   ',false),/management-only/i)
+ }
+ const ro=newSession({project:'p',provider:'claude',model:'claude-sonnet-5-5',effort:'medium',access:'read'},'/dispatch read')
+ assert.match(buildPrompt(ro,'/proj','/briefs','/dispatch read',true),/READ ONLY/)
+ assert.doesNotMatch(buildPrompt(ro,'/proj','/briefs','/dispatch read',true),/"kind":"helium"/)
+ assert.match(buildPrompt(ro,'/proj','/briefs','/dispatch read',false),/READ ONLY/)
+ assert.doesNotMatch(buildPrompt(ro,'/proj','/briefs','/dispatch read',false),/"kind":"helium"/)
+})
