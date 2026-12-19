@@ -1,7 +1,8 @@
+import {windows,agy,claude,python,allowed,overlaps} from './lib/platform'
 import next from 'next'
 import {createServer} from 'node:http'
 import {WebSocketServer} from 'ws'
-import {join,resolve,basename,sep} from 'node:path'
+import {join,resolve,basename,sep,isAbsolute} from 'node:path'
 import {homedir} from 'node:os'
 import {access,realpath,mkdir,stat} from 'node:fs/promises'
 import {execFile} from 'node:child_process'
@@ -65,16 +66,16 @@ async function quota(){
  if(checking||testing||Date.now()-lastCheck<15000)return
  lastCheck=Date.now();checking=true
  try{
-  snap.helium=await access(helium,1).then(()=>true,()=>false)
+  snap.helium=!!agy&&await access(helium,windows?0:1).then(()=>true,()=>false)
   const opts={timeout:18000,maxBuffer:64000}
   await Promise.all([
-   exec(join(home,'.gemini/bin/agy'),['usage'],opts).then(v=>{
+   exec(agy||join(home,'.gemini/bin/agy'),['usage'],opts).then(v=>{
     const report=parseGoogle(v.stdout)
     if(report){snap.google=report;snap.error=undefined}else snap.error='Google usage is currently unavailable.'
    }).catch(()=>{snap.error='Google usage unavailable. Check your Antigravity login.'}),
-   exec(join(home,'.local/bin/claude'),['--safe-mode','--setting-sources','','auth','status','--json'],opts).then(async v=>{
-    const a=JSON.parse(v.stdout);await access(opus,1)
-    snap.claude=!!(a.loggedIn&&a.authMethod==='claude.ai'&&a.apiProvider==='firstParty'&&a.subscriptionType&&!a.apiKeySource)
+   exec(claude||join(home,'.local/bin/claude'),['--safe-mode','--setting-sources','','auth','status','--json'],opts).then(async v=>{
+    const a=JSON.parse(v.stdout);await access(opus,windows?0:1)
+    snap.claude=!!(python&&a.loggedIn&&a.authMethod==='claude.ai'&&a.apiProvider==='firstParty'&&a.subscriptionType&&!a.apiKeySource)
    }).catch(()=>{snap.claude=false})
   ])
  }finally{checking=false;notify()}
@@ -110,10 +111,10 @@ async function change(b:any){
   let path=join(root,'projects',id)
   if(b.path){
    const pathInput=field(b.path,1500).replace(/^~\//,home+'/')
-   check(pathInput.startsWith('/'),'Use an absolute path.')
+   check(isAbsolute(pathInput)&&(!windows||/^[a-z]:[\\/]/i.test(pathInput)),'Use an absolute path.')
    path=await realpath(pathInput).catch(()=>{throw Error('Folder not found.')})
-   check(path.startsWith(home+sep)&&!path.slice(home.length+1).split(sep).some(x=>x.startsWith('.')||x==='Library')&&path.split(sep).length>=home.split(sep).length+2&&(await stat(path)).isDirectory(),'Choose a project folder inside your home directory, away from settings and Library.')
-   check(!state.projects.some(p=>p.path===path||p.path.startsWith(path+sep)||path.startsWith(p.path+sep)),'This folder overlaps an existing project.')
+   check(allowed(home,path)&&(await stat(path)).isDirectory(),'Choose a project folder inside your home directory, away from settings and Library.')
+   check(!state.projects.some(p=>overlaps(p.path,path)||overlaps(path,p.path)),'This folder overlaps an existing project.')
   }else await mkdir(path,{mode:0o700})
   const p={id,name,path};await save('projects',p);state.projects.push(p);notify();return p
  }

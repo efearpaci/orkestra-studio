@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Compact, local Orkestra experience. Only Astra supplies verified observations."""
-import argparse, datetime, fcntl, json, os, re, tempfile
+import argparse, contextlib, datetime, json, os, re, tempfile, time
 from pathlib import Path
 from statistics import median
 from collections import Counter
+
+if os.name=='nt':
+    import msvcrt
+else:
+    import fcntl
 
 root=Path(__file__).resolve().parent
 memory=root/'experience.json'
@@ -15,15 +20,41 @@ def number(s):
     return v
 def load():
     if not memory.exists():return []
-    data=json.loads(memory.read_text())
+    data=json.loads(memory.read_text(encoding='utf-8'))
     if not isinstance(data,list):raise ValueError('Invalid experience file')
     return data
+@contextlib.contextmanager
+def file_lock(path,timeout=30.0):
+    if os.name=='nt':
+        with path.open('a+b') as lock:
+            lock.seek(0,os.SEEK_END)
+            if lock.tell()==0:
+                lock.write(b'\0')
+                lock.flush()
+            deadline=time.monotonic()+timeout
+            while True:
+                lock.seek(0)
+                try:
+                    msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+                    break
+                except OSError:
+                    if time.monotonic()>=deadline:
+                        raise TimeoutError('Timed out acquiring experience lock')
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(),msvcrt.LK_UNLCK,1)
+    else:
+        with path.open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            yield
 def write(row):
-    os.umask(0o077)
-    with (root/'.learn.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+    if os.name!='nt': os.umask(0o077)
+    with file_lock(root/'.learn.lock'):
         rows=load()+[row]
-        with tempfile.NamedTemporaryFile('w',dir=root,delete=False) as tmp:
+        with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=root,delete=False) as tmp:
             json.dump(rows[-300:],tmp,ensure_ascii=False,indent=1)
             tmp.flush()
             os.fsync(tmp.fileno())

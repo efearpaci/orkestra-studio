@@ -1,0 +1,5 @@
+* text=auto
+*.bat text eol=crlf
+*.command text eol=lf
+setup/helium text eol=lf
+setup/orkestra/* text eol=lf

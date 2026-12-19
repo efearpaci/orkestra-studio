@@ -1,3 +1,4 @@
+import {windows,python,agy,claude} from './platform'
 import {spawn,type ChildProcess} from 'node:child_process'
 import {readFile,readdir,writeFile,rm,realpath} from 'node:fs/promises'
 import {homedir} from 'node:os'
@@ -5,7 +6,7 @@ import {join} from 'node:path'
 import {capture,compare} from './changes'
 import {parseHelium} from './history'
 import type { Run } from './types'
-export const helium=join(homedir(),'.local/bin/helium'), opus=join(homedir(),'.agents/skills/orkestra/opus-worker')
+export const helium=join(homedir(),windows?'.local/bin/helium.mjs':'.local/bin/helium'), opus=join(homedir(),'.agents/skills/orkestra/opus-worker')
 export const logDir=join(homedir(),'.claude/helium/runs')
 export const empty=()=>({input:0,output:0,thinking:0,cached:0,total:0})
 export const clean=(s:string)=>s.replace(/(?:sk-|ghp_|github_pat_|AIza)[\w-]{15,}/g,'[redacted]').replace(/((?:api[_-]?key|password|token|secret|authorization)\s*[:=]\s*)[^\n]+/gi,'$1[redacted]')
@@ -16,6 +17,12 @@ export async function execute(r:Run,dir:string,notify:()=>void){
   cancelled=true
   if(!child?.pid||child.exitCode!==null||child.signalCode)return
   const pid=child.pid
+  if(windows){
+   const killer=spawn(join(process.env.SystemRoot||'C:\\Windows','System32','taskkill.exe'),['/pid',String(pid),'/T','/F'],{windowsHide:true})
+   killer.on('error',()=>child?.kill())
+   killer.on('exit',code=>{if(code)child?.kill()})
+   return
+  }
   try{process.kill(-pid,'SIGTERM')}catch{}
   killTimer=setTimeout(()=>{try{process.kill(-pid,'SIGKILL')}catch{}},1600)
  }
@@ -33,7 +40,12 @@ export async function execute(r:Run,dir:string,notify:()=>void){
   await writeFile(file,'Work only inside the assigned project. Do not access secrets, credentials or other directories. No delegation. '+(r.mode==='plan'?'Read only. Do not edit. ':'')+'Report changes and limitations briefly.\n'+r.brief,{mode:0o600,flag:'wx'})
   if(cancelled)return
   const args=['-C',cwd,'-M',r.mode,'-f',file]
-  child=spawn(isH?helium:opus,isH?[...args,'-E',r.effort,'-n',tag]:['--authorized-for-task',...args],{cwd,detached:true,stdio:['ignore','pipe','pipe']})
+  const script=isH?helium:opus
+  const command=windows?(isH?process.execPath:python):script
+  if(!command)throw Error('Install Python 3 to launch this worker.')
+  const params=isH?[...args,'-E',r.effort,'-n',tag]:['--authorized-for-task',...args]
+  child=spawn(command,windows?[script,...params]:params,{cwd,detached:!windows,windowsHide:true,
+   env:{...process.env,HELIUM_AGY:agy,ORK_CLAUDE:claude,PYTHONUTF8:'1'},stdio:['ignore','pipe','pipe']})
   let stdout='',err='',polling=false
   child.stdout?.on('data',b=>stdout=(stdout+b).slice(-60000))
   child.stderr?.on('data',b=>err=(err+b).slice(-4000))

@@ -1,39 +1,52 @@
 # Orkestra Studio
 
-Orkestra Studio is a local macOS dashboard for managing Orkestra workflows, usage, and projects. No accounts or credentials are bundled.
+Orkestra Studio is a local dashboard for managing Orkestra workflows, usage, and projects. It runs natively on **macOS** and **Windows 10/11**. No accounts or credentials are bundled.
 
 ## Prerequisites
 
-- macOS
-- Node.js 24 and npm
-- Git
-- Python 3.11+
-- Perl
+| | macOS | Windows |
+|---|---|---|
+| [Node.js 24 LTS](https://nodejs.org/) (includes npm) | required | required |
+| [Git](https://git-scm.com/downloads) | required | required |
+| [Python 3.11+](https://www.python.org/downloads/) | optional (Opus workers, lessons) | optional (Opus workers, lessons) — tick **Add python.exe to PATH** |
 
 ## Install & Run
 
-Clone the repository over HTTPS, install dependencies, run setup, build, and start the dashboard:
+**1. Download the code**
 
 ```bash
 git clone https://github.com/efearpaci/orkestra-studio.git
-cd orkestra-studio
-npm ci
-npm run setup
-npm run build
-npm start
 ```
 
-Open [http://127.0.0.1:4317](http://127.0.0.1:4317) in your browser.
+(Or use **Code → Download ZIP** on GitHub and unzip it.)
 
-`npm run setup` installs only missing `~/.local/bin/helium` and `~/.agents/skills/orkestra` files. It does not overwrite existing files or modify `AGENTS.md`.
+**2. Start Studio**
+
+- **macOS:** open the `orkestra-studio` folder and double-click **`Start Studio.command`**. If macOS says it can't verify the file, right-click it → **Open** → **Open**.
+- **Windows:** open the `orkestra-studio` folder and double-click **`Start Studio.bat`**. If SmartScreen appears, click **More info** → **Run anyway**.
+
+The first start installs dependencies, installs the Orkestra helpers and builds the app, which takes a few minutes. Later starts are fast. Your browser opens [http://127.0.0.1:4317](http://127.0.0.1:4317) automatically. Keep the terminal window open while you use Studio, and close it to stop Studio.
+
+<details>
+<summary>Prefer the terminal?</summary>
+
+```bash
+cd orkestra-studio
+node setup/start.mjs
+```
+
+This works the same on macOS (Terminal) and Windows (PowerShell or cmd).
+</details>
+
+The launcher installs only missing helper files: the Helium worker (`~/.local/bin/helium` on macOS, `%USERPROFILE%\.local\bin\helium.mjs` on Windows) and the `orkestra` skill in `~/.agents/skills/orkestra`. It never overwrites existing files or modifies `AGENTS.md`.
 
 ## Provider Setup
 
 You can explore Studio without connecting any accounts. To launch workers, install and sign in to the relevant CLI with your own account.
 
-- **Google Antigravity CLI (workers):** Install Google Antigravity CLI at `~/.gemini/bin/agy`. Run `~/.gemini/bin/agy login`, then run `~/.gemini/bin/agy models` to confirm `gemini-helium-medium` is available.
+- **Google Antigravity CLI (workers):** Install Google Antigravity CLI so it lives at `~/.gemini/bin/agy` (Windows: `%USERPROFILE%\.gemini\bin\agy.exe`, or anywhere on your `PATH`). Run `agy login`, then `agy models` to confirm `gemini-helium-medium` is available.
 - **Codex (optional):** Open Codex desktop sessions to populate usage data, and invoke `$orkestra` in a new Codex chat.
-- **Claude Code (optional):** Run `claude auth login --claudeai` if your subscription includes Opus 5.5. Studio looks for `~/.local/bin/claude`. Each Opus launch requires confirmation.
+- **Claude Code (optional):** Run `claude auth login --claudeai` if your subscription includes Opus 5.5. Studio looks for `~/.local/bin/claude` (Windows: `%USERPROFILE%\.local\bin\claude.exe`) or `claude` on your `PATH`. Opus workers need Python. Each Opus launch requires confirmation.
 
 ## First Run & Security
 
@@ -48,9 +61,9 @@ Local `.studio` state and provider data may contain sensitive information. Keep 
 
 ## Restarting & Testing
 
-To restart the dashboard, stop the running process (`Ctrl+C`) and run `npm start` again (re-run `npm run build` after code changes).
+To restart Studio, press `Ctrl+C` in its terminal window (or close the window), then double-click the launcher again. The launcher rebuilds automatically when the code changes, for example after `git pull`.
 
-Run checks with:
+Run checks (macOS and Windows; GitHub Actions runs them on both for every push):
 
 ```bash
 npm test

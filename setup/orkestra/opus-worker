@@ -1,14 +1,27 @@
 #!/usr/bin/env python3
 """A single, explicitly authorized Claude Code worker. Never use a provider fallback."""
-import argparse, json, os, pathlib, subprocess, sys
+import argparse, json, os, pathlib, shutil, subprocess, sys
 Path = pathlib.Path
 MODEL = "claude-opus-5-5"
-CLI = Path.home()/".local/bin/claude"
+
+def find_cli():
+    names = ("claude.exe", "claude") if os.name == "nt" else ("claude",)
+    for name in names:
+        candidate = Path.home() / ".local" / "bin" / name
+        if candidate.is_file():
+            return candidate
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    return Path.home() / ".local" / "bin" / names[0]
+
+CLI = find_cli()
 BASE = [str(CLI), "--safe-mode", "--setting-sources", ""]
 
 def subscription(env):
     status = subprocess.run(BASE+["auth","status","--json"],env=env,
-        stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=20,check=True)
+        stdin=subprocess.DEVNULL,capture_output=True,text=True,encoding="utf-8",timeout=20,check=True)
     data = json.loads(status.stdout)
     if not (data.get("loggedIn") is True and data.get("authMethod")=="claude.ai"
             and data.get("apiProvider")=="firstParty" and data.get("subscriptionType")
@@ -24,18 +37,21 @@ def main():
     parser.add_argument("-f",type=Path,required=True)
     a=parser.parse_args()
     root=a.C.resolve(strict=True)
-    if root in (Path.home(),Path("/"),Path("/Users"),Path("/System"),Path("/Library")) or not root.is_dir():
+    bad_roots={Path.home().resolve(),Path("/"),Path("/Users"),Path("/System"),Path("/Library")}
+    if os.name=="nt":
+        bad_roots.add(Path(root.anchor))
+    if root in bad_roots or not root.is_dir():
         parser.error("Choose a narrow project directory.")
-    brief=a.f.read_text().strip()
+    brief=a.f.read_text(encoding="utf-8").strip()
     if not brief: parser.error("Empty brief")
-    env={k:v for k,v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_", "CLAUDECODE"))}
+    env={k:v for k,v in os.environ.items() if not k.upper().startswith(("ANTHROPIC_", "CLAUDE_", "CLAUDECODE"))}
     sub=subscription(env)
     tools="Read,Glob,Grep" + (",Edit,Write" if a.M=="edit" else "")
     cmd=BASE+["-p","--model",MODEL,"--effort","medium","--output-format","json",
         "--no-session-persistence","--disable-slash-commands","--strict-mcp-config",
         "--permission-mode","dontAsk","--tools",tools,"--allowedTools",tools,
         "--append-system-prompt","You are an Opus worker managed by Astra. Stay inside the project, only touch assigned files. Avoid secrets. No delegation. Report changes and blockers briefly."]
-    run=subprocess.run(cmd,cwd=root,env=env,input=brief,text=True,capture_output=True,timeout=1200)
+    run=subprocess.run(cmd,cwd=root,env=env,input=brief,text=True,encoding="utf-8",capture_output=True,timeout=1200)
     if run.returncode:
         sys.exit("Claude Code failed (exit %d). Check subscription access and limits. No fallback."%run.returncode)
     data=json.loads(run.stdout)
