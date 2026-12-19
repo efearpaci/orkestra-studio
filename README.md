@@ -1,31 +1,35 @@
 # Orkestra Studio
 
-Orkestra Studio is a local dashboard for managing Orkestra workflows, usage, and projects. It runs natively on **macOS** and **Windows 10/11**. No accounts or credentials are bundled.
+Orkestra Studio is a local workspace dashboard for managing Orkestra worker runs, manager sessions, projects, and usage on **macOS** and **Windows 10/11**. No accounts or credentials are bundled.
+
+![Overview showing recent worker runs and remaining provider quota](docs/screenshots/overview.jpg)
+
+All screenshots show the real Studio UI with illustrative fictional sample data.
 
 ## Prerequisites
 
-| | macOS | Windows |
+| Requirement | macOS | Windows |
 |---|---|---|
-| [Node.js 24 LTS](https://nodejs.org/) (includes npm) | required | required |
-| [Git](https://git-scm.com/downloads) | required | required |
-| [Python 3.11+](https://www.python.org/downloads/) | optional (Opus workers, lessons) | optional (Opus workers, lessons) — tick **Add python.exe to PATH** |
+| [Node.js 24 LTS](https://nodejs.org/) (includes npm) | Required | Required |
+| [Git](https://git-scm.com/downloads) | Required | Required |
+| [Python 3.11+](https://www.python.org/downloads/) | Optional (Opus workers and lessons) | Optional (tick **Add python.exe to PATH**) |
 
-## Install & Run
+## Install and Run
 
-**1. Download the code**
+**1. Download the repository**
 
 ```bash
 git clone https://github.com/efearpaci/orkestra-studio.git
 ```
 
-(Or use **Code → Download ZIP** on GitHub and unzip it.)
+You can also choose **Code** then **Download ZIP** on GitHub and unzip it.
 
 **2. Start Studio**
 
-- **macOS:** open the `orkestra-studio` folder and double-click **`Start Studio.command`**. If macOS says it can't verify the file, right-click it → **Open** → **Open**.
-- **Windows:** open the `orkestra-studio` folder and double-click **`Start Studio.bat`**. If SmartScreen appears, click **More info** → **Run anyway**.
+- **macOS** — open the `orkestra-studio` folder and double-click **`Start Studio.command`**. If macOS blocks it, right-click the file, select **Open**, and confirm **Open**.
+- **Windows** — open the `orkestra-studio` folder and double-click **`Start Studio.bat`**. If SmartScreen appears, select **More info** and then **Run anyway**.
 
-The first start installs dependencies, installs the Orkestra helpers and builds the app, which takes a few minutes. Later starts are fast. Your browser opens [http://127.0.0.1:4317](http://127.0.0.1:4317) automatically. Keep the terminal window open while you use Studio, and close it to stop Studio.
+The first launch installs dependencies, sets up missing Orkestra helpers, and builds the app. Later starts are much faster. Your browser opens [http://127.0.0.1:4317](http://127.0.0.1:4317) automatically. Keep the terminal window open while using Studio, and close it or press `Ctrl+C` to stop Studio.
 
 <details>
 <summary>Prefer the terminal?</summary>
@@ -35,118 +39,79 @@ cd orkestra-studio
 node setup/start.mjs
 ```
 
-This works the same on macOS (Terminal) and Windows (PowerShell or cmd).
+This command works the same way in macOS Terminal and Windows PowerShell or Command Prompt.
 </details>
 
-The launcher installs only missing helper files: the Helium worker (`~/.local/bin/helium` on macOS, `%USERPROFILE%\.local\bin\helium.mjs` on Windows) and the `orkestra` skill in `~/.agents/skills/orkestra`. It never overwrites existing files or modifies `AGENTS.md`.
+The launcher installs only missing helper files, including the Helium worker (`~/.local/bin/helium` on macOS or `%USERPROFILE%\.local\bin\helium.mjs` on Windows) and the `orkestra` skill in `~/.agents/skills/orkestra`. It never overwrites existing files or edits `AGENTS.md`.
 
 ## Provider Setup
 
-You can explore Studio without connecting any accounts. To launch workers, install and sign in to the relevant CLI with your own account.
+You can explore Studio without connecting any accounts. To run workers or managers, install and sign in to the matching CLI with your own account.
 
-- **Google Antigravity CLI (workers):** Install Google Antigravity CLI so it lives at `~/.gemini/bin/agy` (Windows: `%USERPROFILE%\.gemini\bin\agy.exe`, or anywhere on your `PATH`). Run `agy login`, then `agy models` to confirm `gemini-helium-medium` is available.
-- **Codex (optional):** Open Codex desktop sessions to populate usage data, and invoke `$orkestra` in a new Codex chat.
-- **Claude Code (optional):** Run `claude auth login --claudeai` if your subscription includes Opus 5.5. Studio looks for `~/.local/bin/claude` (Windows: `%USERPROFILE%\.local\bin\claude.exe`) or `claude` on your `PATH`. Opus workers need Python. Each Opus launch requires confirmation.
+- **Google Antigravity CLI** for Helium workers and Gemini managers. Place it at `~/.gemini/bin/agy` on macOS or `%USERPROFILE%\.gemini\bin\agy.exe` on Windows (or anywhere on `PATH`), run `agy login`, and run `agy models` to confirm `gemini-helium-medium` is available.
+- **Codex** (optional) populates local usage data and supports Astra manager sessions.
+- **Claude Code** (optional) supports Claude managers and Opus 5.5 Medium workers. Run `claude auth login --claudeai` if your subscription includes it. Opus workers require Python and per-run authorization in the launch dialog.
 
-## Configuring the AI
+## Core Workspace Features
 
-Orkestra has two roles:
+### Live Roster, Pause, and Stop
 
-- **The project manager** defaults to a management-only workflow to conserve GPT and Claude quota: it answers conversation and status directly, turns work requests into concise Helium briefs (scope, constraints, acceptance tests), reviews concise evidence, and sends specific feedback back to Helium for fixes and verification rather than taking over unless you explicitly ask.
-- **Workers** do all implementation, hard work, integration, tests, and corrections in your project folder. Gemini Helium is the default worker (minimum effort Medium). Opus 5.5 workers run only when you explicitly allow them.
+The Overview displays a live roster grouped by project, showing running workers, queued jobs, active managers, connection health (`Live`, `Reconnecting`, `Stale`, or `Disconnected`), elapsed time, and recent activity.
 
-All screenshots below are from a real Studio session.
+- **Pause dispatch** stops new and queued Studio workers from starting while letting currently running workers finish. Use **Resume dispatch** when you are ready for the queue to continue.
+- **Stop** cancels a single running Studio worker or active manager turn after an inline confirmation step. Imported CLI runs are read-only and cannot be stopped from Studio.
 
-### 1. Check which AIs are connected — Settings → Connections
+### Project Connection
 
-![Settings page: worker defaults and connected workers and managers](docs/screenshots/settings.jpg)
+Open **Projects** or click **Connect folder** on the Overview to register a trusted local directory. You can pick a folder with the native folder dialog, type an absolute path manually, or leave the path empty to create a fresh workspace inside Studio. Existing folders require explicit confirmation before they are added.
 
-Open **Settings** in the sidebar. **Connections** shows each AI Studio found on this computer:
+Use the project scope menu in the top bar to focus on **All projects**, a single managed folder, or read-only **Imported runs** grouped by project label.
 
-- **Workers:** Helium needs Google Antigravity CLI. Opus 5.5 needs Claude Code signed in with a Claude subscription.
-- **Managers:** each available manager lists its models. A missing one shows how to install or sign in to it (see [Provider Setup](#provider-setup)).
+### Grouped Runs
 
-**Worker defaults** on the same page:
+![Runs page showing runs grouped by project](docs/screenshots/runs.jpg)
 
-| Setting | What it does |
-|---|---|
-| Helium effort | Default effort for new worker runs: Medium, High or XHigh |
-| Concurrent Studio workers | How many workers Studio runs at once (one per project, so edits never collide) |
-| Daily worker token warning | Warns before a run that would cross this many tokens today. `0` turns the warning off |
+The **Runs** view groups worker history by managed project or imported CLI label, putting active groups first. You can search by task, project, model, or effort, filter by status, expand or collapse groups, and click any run to inspect its report, events, brief, observed file diff, and retry lineage.
 
-Click **Save settings** after changing them. **Quota left** on the right shows the remaining 5-hour and weekly limits for Codex and Google Gemini.
+### Linked Task Board
 
-### 2. Choose your project manager — Managers → New session
+![Task board showing tasks linked to worker runs across workflow stages](docs/screenshots/board.jpg)
 
-<img src="docs/screenshots/new-manager-session.jpg" alt="New manager session dialog with manager, model, effort and access options" width="440">
+The **Task board** organizes work for managed projects across **Backlog**, **Ready**, **Doing**, and **Done**. Link tasks directly to worker runs to track active, failed, or completed status alongside unlinked runs for that project. You can launch a worker straight from a task card, and edits are disabled for imported read-only scopes.
 
-Open **Managers** in the sidebar and click **New session**:
+### Worker Efficiency
 
-1. **Project:** the folder the manager works in. Add your own under **Projects → Add project**.
-2. **Manager:** which AI is the project manager.
-3. **Model** and **Effort:** see the table below. Higher effort thinks longer and uses more of your quota.
-4. **Access:** what the manager may do without asking you.
-5. **First message:** describe the task, then click **Start session**.
+Inside **More tools**, open **Analytics** to review token usage breakdowns, cohort metrics, and the **Worker efficiency** panel. Compare completed runs, success rate, median latency, and tokens per success across time windows and model effort cohorts, with sample-size indicators so small datasets are labeled clearly.
 
-| Manager | Models | Effort | Access options |
-|---|---|---|---|
-| Astra (Codex) | Astra 6.3 | Low – XHigh | Read only, Edit + workers, Full auto |
-| Claude (Claude Code) | Opus 5.5, Sonnet 5.5 | Low – Max | Read only, Edit + workers, Full auto |
-| Gemini (Antigravity) | Gemini Helium, Neon, Carbon | Low – XHigh (Carbon: Low – High) | Read only, Full auto |
+### Manager Chat, `/dispatch` Review, and Handoff
 
-| Access | The manager can… |
-|---|---|
-| **Read only** | Read the project and answer. No edits, no workers. |
-| **Edit + workers** | Launch Helium workers (Opus workers only if you allow them in the chat); edit project files only when you explicitly ask. Other shell commands are blocked. |
-| **Full auto** | Run any command without asking. Use only in trusted projects. |
+![Manager chat showing a conversation that delegates to a Helium worker and reports back](docs/screenshots/manager-chat.jpg)
 
-Gemini managers have no **Edit + workers** option, because Antigravity can't allow just the worker commands.
+Open **Managers** to start or continue sessions with Astra, Claude, or Gemini managers. Sessions keep their conversation history locally and let you switch model or effort for the next message.
 
-### 3. Chat with the manager and control the session
+- **Access levels** control what a manager may do. **Read only** answers without edits or workers. **Edit + workers** permits project edits and worker delegation where supported. **Full auto** runs commands without asking and should only be used in trusted folders.
+- **`/dispatch` review** turns a message starting with `/dispatch ` into a structured proposal card for one Helium run with scope, brief, mode, and effort. Nothing executes until you click **Approve & launch Helium**. This shortcut requires **Edit + workers** or **Full auto** access.
+- **Insert handoff** inserts a sanitized, fingerprinted summary of the current project's tasks and recent runs into the composer so a new or ongoing manager session has context without copying raw logs or paths. Validation evidence in a handoff is labeled as potentially stale.
 
-![A manager session: the manager delegated to a Helium worker, then verified the result](docs/screenshots/manager-chat.jpg)
+## Validation Limitations
 
-- **Session list (left):** every session with its model, effort and status. A green dot means idle, a pulsing purple dot means the manager is working, and a red dot means its last turn failed.
-- **Header:** the manager's model and effort, its access level, its status and the tokens used. Use the pencil to rename the session and the bin to delete it.
-- **Transcript:** your messages appear on the right and the manager's replies on the left. **N actions** folds up what the manager did, such as writing briefs, launching workers and reading files. Click it to expand.
-- **Composer (bottom):** type your next message (Enter sends, Shift+Enter adds a new line). The two menus change the **model** and **effort** for the next message only, for example Sonnet for quick questions and Opus for planning. While the manager works, **Send** becomes **Stop**.
+When launching a **Gemini Helium** run in **Allow edits** mode (directly or from an approved `/dispatch` proposal), you can opt in to post-edit JS/JSON syntax validation.
 
-In the example above, the manager (Gemini Helium, Full auto) wrote a brief, launched one Helium worker, checked the new file with a Python assertion, and reported the worker's model, tokens and time. Sessions keep their history and continue the same provider conversation, even after Studio restarts.
+- It checks changed `.js`, `.mjs`, `.cjs`, and standard `.json` files only, skipping JSONC configs such as `tsconfig.json` and `jsconfig.json`.
+- Checks are bounded to at most 64 files, 256 KB per file, 2 MB total, 5 seconds per file, and 25 seconds overall.
+- If a check fails with a non-ambiguous error and enough time remains, Studio may attempt at most one Helium auto-repair pass, which consumes extra quota.
+- Secret-named files and private key patterns are skipped or redacted during checks.
+- This is syntax checking only, not a test suite, type checker, linter, or security scan.
 
-### 4. Run a single worker yourself — Overview → New run
+## Local Data Privacy
 
-<img src="docs/screenshots/new-worker-run.jpg" alt="New run dialog with project, brief, worker, effort and edit permissions" width="440">
+Studio stores runs, briefs, sessions, tasks, and observed diffs locally in its `.studio` database and binds to `127.0.0.1` for local use only. Do not expose or host it on a public network.
 
-To skip the manager and give one worker a job directly, click **New run** on the Overview:
+When you start a worker or manager turn, the brief, conversation, and any accessed project files are sent to your chosen provider (Google Antigravity, Codex, or Claude Code) under your own account. Keep credentials and private secrets out of briefs and connected folders, and review file diffs after edit runs because scope restrictions are prompt-enforced.
 
-- **Assignment** and **Brief:** a short title, then the goal, the files in scope and how to check the result. The worker sees only this brief.
-- **Worker:** **Gemini Helium**, or **Opus 5.5** (asks for permission each time).
-- **Effort:** Medium, High or XHigh for Helium. Opus always runs at Medium.
-- **Read only** or **Allow edits:** whether the worker may change files.
-- **Typical usage:** shows the median tokens of comparable past runs, so you can pick an effort with cost in mind.
+## Restarting and Checks
 
-### 5. Watch workers and quota — Overview
-
-![Overview with recent worker runs and remaining quota](docs/screenshots/overview.jpg)
-
-**Recent runs** lists every worker, whether started by you, by a manager or from the command line, with its status, tokens and time. Click one to open its report, events and file changes. **Quota left** shows how much of each plan remains. **Execution map** shows runs on a timeline.
-
-## First Run & Security
-
-1. Select **New run** and choose **Playground**, a fresh folder inside Studio.
-2. Enter a title and a brief like “List the files here and explain what you find.” Leave **Read only** selected and click **Start worker**.
-3. Open the run to see its report. Use **Projects** to connect your own trusted folders. **Allow edits** lets the worker change files. Scope is prompt-enforced. Keep secrets out of briefs and folders, since workers send context to their provider.
-4. Use the moon or sun in the top bar to switch themes. Open **Execution map** for timing and token details. **More tools** includes comparisons, usage analytics and local lessons.
-
-If a provider is missing, verify its CLI path and login, then restart Studio. Model availability depends on your account. Imported CLI runs are read-only. Only jobs started here support cancellation and retry.
-
-Local `.studio` state and provider data may contain sensitive information. Keep Orkestra Studio local on `127.0.0.1` and do not expose or host it remotely.
-
-## Restarting & Testing
-
-To restart Studio, press `Ctrl+C` in its terminal window (or close the window), then double-click the launcher again. The launcher rebuilds automatically when the code changes, for example after `git pull`.
-
-Run checks (macOS and Windows; GitHub Actions runs them on both for every push):
+To restart Studio after pulling updates, stop the running terminal and launch `Start Studio.command` or `Start Studio.bat` again. The launcher rebuilds automatically when the source changes.
 
 ```bash
 npm test
