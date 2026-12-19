@@ -1,0 +1,34 @@
+{
+  "name": "orkestra-studio",
+  "version": "1.0.0",
+  "description": "Local agent dashboard for Orkestra",
+  "scripts": {
+    "test": "tsx --test lib/*.test.ts lib/*.test.tsx",
+    "build": "next build --webpack",
+    "start": "tsx server.ts",
+    "check": "tsc --noEmit",
+    "integration": "node --test integration.mjs",
+    "setup": "node setup/install.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "type": "module",
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "@fontsource-variable/inter": "^5.3.2",
+    "@fontsource-variable/manrope": "^5.3.2",
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@types/ws": "^8.18.2",
+    "diff": "^9.0.0",
+    "lucide-react": "^1.94.0",
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "ws": "^8.23.4"
+  },
+  "private": true
+}

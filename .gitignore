@@ -1,0 +1,12 @@
+node_modules
+.next
+.studio
+workspaces
+*.tsbuildinfo
+.env*
+
+.DS_Store
+.env
+*.log
+experience.json
+.learn.lock

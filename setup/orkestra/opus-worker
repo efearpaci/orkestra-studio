@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""A single, explicitly authorized Claude Code worker. Never use a provider fallback."""
+import argparse, json, os, pathlib, subprocess, sys
+Path = pathlib.Path
+MODEL = "claude-opus-5-5"
+CLI = Path.home()/".local/bin/claude"
+BASE = [str(CLI), "--safe-mode", "--setting-sources", ""]
+
+def subscription(env):
+    status = subprocess.run(BASE+["auth","status","--json"],env=env,
+        stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=20,check=True)
+    data = json.loads(status.stdout)
+    if not (data.get("loggedIn") is True and data.get("authMethod")=="claude.ai"
+            and data.get("apiProvider")=="firstParty" and data.get("subscriptionType")
+            and not data.get("apiKeySource")):
+        sys.exit("Opus stopped: Claude subscription login could not be verified.")
+    return data["subscriptionType"]
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
+    parser.add_argument("--authorized-for-task",action="store_true",required=True)
+    parser.add_argument("-C",type=Path,required=True)
+    parser.add_argument("-M",choices=("plan","edit"),default="plan")
+    parser.add_argument("-f",type=Path,required=True)
+    a=parser.parse_args()
+    root=a.C.resolve(strict=True)
+    if root in (Path.home(),Path("/"),Path("/Users"),Path("/System"),Path("/Library")) or not root.is_dir():
+        parser.error("Choose a narrow project directory.")
+    brief=a.f.read_text().strip()
+    if not brief: parser.error("Empty brief")
+    env={k:v for k,v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_", "CLAUDECODE"))}
+    sub=subscription(env)
+    tools="Read,Glob,Grep" + (",Edit,Write" if a.M=="edit" else "")
+    cmd=BASE+["-p","--model",MODEL,"--effort","medium","--output-format","json",
+        "--no-session-persistence","--disable-slash-commands","--strict-mcp-config",
+        "--permission-mode","dontAsk","--tools",tools,"--allowedTools",tools,
+        "--append-system-prompt","You are an Opus worker managed by Astra. Stay inside the project, only touch assigned files. Avoid secrets. No delegation. Report changes and blockers briefly."]
+    run=subprocess.run(cmd,cwd=root,env=env,input=brief,text=True,capture_output=True,timeout=1200)
+    if run.returncode:
+        sys.exit("Claude Code failed (exit %d). Check subscription access and limits. No fallback."%run.returncode)
+    data=json.loads(run.stdout)
+    usage=data.get("modelUsage") or {}
+    if set(usage)!={MODEL}:
+        sys.exit("Unexpected or missing model usage. Inspect any partial edits. Models: "+str(list(usage)))
+    if data.get("is_error") or data.get("subtype")!="success" or data.get("permission_denials"):
+        sys.exit("Opus reported an error or denied action. Inspect any partial edits.")
+    print(data.get("result",""))
+    print(json.dumps(dict(model=MODEL,effort="medium",subscription=sub,duration_ms=data.get("duration_ms"),usage=data.get("usage"))))
+if __name__=="__main__":
+    try: main()
+    except (OSError,ValueError,subprocess.SubprocessError) as err:
+        sys.exit("Opus stopped without fallback: "+str(err))

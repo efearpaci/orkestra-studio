@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# helium — run one Gemini Helium worker headlessly (via Google Antigravity CLI `agy`) and report its result.
+#
+# Usage:
+#   helium -C <workdir> [-M plan|edit] [-E medium|high|xhigh] [-n name] [-T seconds] [-f promptfile]
+#   (prompt is read from stdin if no -f)
+#
+# Modes:
+#   plan  read-only: worker can read/analyse, cannot change anything
+#   edit  (default) worker may read and edit files; other actions (shell commands) are not auto-approved
+# Effort: Helium reasoning level, default medium.
+#
+# Output: the worker's final answer on stdout, plus a footer with model, tokens and the full log path.
+# Exit code: 0 ok, 1 worker error, 2 usage error, 3 model mismatch (not Helium), 124 timeout.
+
+set -uo pipefail
+umask 077
+AGY="${HELIUM_AGY:-$HOME/.gemini/bin/agy}"
+MODE="edit"; EFFORT="medium"; WORKDIR=""; NAME="worker"; TIMEOUT=1800; PROMPTFILE=""
+LOGDIR="$HOME/.claude/helium/runs"
+
+usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+while getopts "C:M:E:n:T:f:h" opt; do
+  case $opt in
+    C) WORKDIR=$OPTARG ;; M) MODE=$OPTARG ;; E) EFFORT=$OPTARG ;; n) NAME=$OPTARG ;;
+    T) TIMEOUT=$OPTARG ;; f) PROMPTFILE=$OPTARG ;; *) usage ;;
+  esac
+done
+
+[[ -x "$AGY" ]] || { echo "helium: Antigravity CLI not found at $AGY" >&2; exit 2; }
+[[ -z "$WORKDIR" ]] && { echo "helium: -C <workdir> is required" >&2; exit 2; }
+WORKDIR=$(cd "$WORKDIR" 2>/dev/null && pwd -P) || { echo "helium: workdir not found" >&2; exit 2; }
+case "$WORKDIR" in
+  "/"|"$HOME"|"$(cd "$HOME" && pwd -P)"|/Users|/System*|/Library*|/usr*|/bin*|/etc*|/private/etc*)
+    echo "helium: refusing to run a worker in $WORKDIR — pass a project directory" >&2; exit 2 ;;
+esac
+case "$MODE" in
+  plan) MODEFLAGS=(--mode plan) ;;
+  edit) MODEFLAGS=(--mode accept-edits) ;;
+  *) echo "helium: -M must be plan or edit" >&2; exit 2 ;;
+esac
+case "$EFFORT" in medium|high|xhigh) ;; *) echo "helium: -E must be medium, high or xhigh" >&2; exit 2 ;; esac
+MODEL="gemini-helium-$EFFORT"
+
+if [[ -n "$PROMPTFILE" ]]; then PROMPT=$(cat "$PROMPTFILE") || exit 2; else PROMPT=$(cat); fi
+[[ -z "${PROMPT// }" ]] && { echo "helium: empty prompt" >&2; exit 2; }
+
+mkdir -p "$LOGDIR"
+STAMP=$(date +%Y%m%d-%H%M%S)
+SAFE_NAME=$(printf '%s' "$NAME" | tr -c 'A-Za-z0-9_-' '_')
+LOG="$LOGDIR/$STAMP-$SAFE_NAME-$$.jsonl"
+ERRLOG="${LOG%.jsonl}.stderr"
+
+FULL_PROMPT="You are a Helium worker agent taking orders from a project manager.
+Work only inside: $WORKDIR. Do exactly the task below — no unrelated changes. Do not spawn your own subagents.
+When finished, reply with a concise report: what you did, files changed, anything you could not do or are unsure about.
+
+TASK:
+$PROMPT"
+
+cd "$WORKDIR" || exit 2
+# perl alarm = hard timeout without GNU coreutils; --print-timeout is agy's own soft limit
+perl -e 'alarm shift; exec @ARGV' "$((TIMEOUT + 30))" \
+  "$AGY" -p "$FULL_PROMPT" --model "$MODEL" "${MODEFLAGS[@]}" \
+  --output-format stream-json --print-timeout "${TIMEOUT}s" </dev/null >"$LOG" 2>"$ERRLOG"
+RC=$?
+if [[ $RC -eq 142 ]]; then echo "helium[$NAME]: TIMEOUT after ${TIMEOUT}s (log: $LOG)" >&2; exit 124; fi
+
+python3 -I - "$LOG" "$ERRLOG" "$MODEL" "$NAME" "$RC" <<'PY'
+import json, sys
+log, errlog, want, name, rc = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+init_model, result, files, failed_tools = None, None, set(), []
+EDIT_TOOLS = {"edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file", "notebook_edit"}
+for line in open(log, encoding="utf-8", errors="replace"):
+    line = line.strip()
+    if not line.startswith("{"):
+        continue
+    try:
+        ev = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if ev.get("event") == "init":
+        init_model = (ev.get("init") or {}).get("model")
+    elif ev.get("event") == "step_update":
+        st = ev.get("step_update") or {}
+        if st.get("step_type") == "tool" and st.get("state") == "DONE":
+            ti = st.get("tool_info") or {}
+            path = (ti.get("parameters") or {}).get("Path") or (ti.get("parameters") or {}).get("TargetFile")
+            if path and st.get("tool_name") in EDIT_TOOLS:
+                files.add(path)
+        elif st.get("step_type") == "tool" and st.get("state") == "ERROR":
+            ti = st.get("tool_info") or {}
+            msg = ((ti.get("error") or {}).get("message") or "")[:150]
+            failed_tools.append(f"{st.get('tool_name')}: {msg}")
+    elif ev.get("event") == "result":
+        result = ev.get("result") or {}
+
+def fail(msg, code=1):
+    err = open(errlog, encoding="utf-8", errors="replace").read()[-2000:].strip()
+    print(f"helium[{name}]: {msg}" + (f"\n{err}" if err else "") + f"\nlog: {log}", file=sys.stderr)
+    sys.exit(code)
+
+if init_model is None:
+    fail(f"FAILED (exit {rc}) — worker did not start")
+if init_model != want:
+    fail(f"MODEL MISMATCH — expected {want}, Antigravity started {init_model}", 3)
+if result is None:
+    fail(f"FAILED (exit {rc}) — no result received")
+
+u = result.get("usage") or {}
+print((result.get("response") or "").strip() or "(worker gave no written report — check the actions below and the files)")
+print("\n---")
+if files:
+    print("files edited: " + ", ".join(sorted(files)))
+for d in result.get("denied_actions") or []:
+    print(f"DENIED: {d.get('display_name') or d.get('action')}")
+for f in failed_tools:
+    print(f"tool error: {f}")
+print(f"helium[{name}] model: {init_model} | status: {result.get('status')} | "
+      f"turns: {result.get('num_turns')} | tokens: {u.get('total_tokens')} | "
+      f"{result.get('duration_seconds', 0):.0f}s")
+print(f"log: {log}")
+if result.get("status") != "SUCCESS" or rc != 0:
+    err = str(result.get("error") or "")
+    print(f"helium[{name}]: worker ended with status {result.get('status')}: {err or 'agy exit ' + str(rc)}", file=sys.stderr)
+    sys.exit(124 if "timeout" in err.lower() else 1)
+PY

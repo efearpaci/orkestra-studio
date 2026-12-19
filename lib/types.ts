@@ -1,0 +1,13 @@
+export type Status='queued'|'running'|'success'|'failed'|'cancelled'|'interrupted';
+export type Model='helium'|'opus';
+export type Effort='low'|'medium'|'high'|'xhigh';
+export type Mode='plan'|'edit';
+export type Usage={input:number;output:number;thinking:number;cached:number;total:number}
+export type Run={id:string;name:string;project:string;model:Model;effort:Effort;mode:Mode;status:Status;start:number;end:number|null;usage:Usage;events:string[];report:string;files:string[];diff:string;source:'studio'|'external';parent?:string;brief?:string;cwd?:string;warn?:string}
+export type Project={id:string;name:string;path:string}
+export type Task={id:string;project:string;title:string;description:string;stage:'backlog'|'ready'|'doing'|'done';runId?:string}
+export type Lesson={area:string;model:string;effort:string;result:string;lesson:string;date:string;tokens?:number;seconds?:number}
+export type Meter={remaining:number;reset:number}
+export type Astra={at:number;model:string;effort:string;five?:Meter;week?:Meter;usage:Usage}
+export type Config={effort:Effort;limit:number;budget:number}
+export type Snapshot={runs:Run[];projects:Project[];tasks:Task[];lessons:Lesson[];config:Config;astra?:Astra;google?:{at:number;five:Meter;week:Meter};claude:boolean;helium:boolean;now:number;error?:string}

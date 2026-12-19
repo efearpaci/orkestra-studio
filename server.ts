@@ -1,0 +1,205 @@
+import next from 'next'
+import {createServer} from 'node:http'
+import {WebSocketServer} from 'ws'
+import {join,resolve,basename,sep} from 'node:path'
+import {homedir} from 'node:os'
+import {access,realpath,mkdir,stat} from 'node:fs/promises'
+import {execFile} from 'node:child_process'
+import {promisify} from 'node:util'
+import {connect} from './lib/database'
+import {active,execute,empty,helium,opus,logDir} from './lib/runner'
+import {scanHelium} from './lib/history'
+import {readLessons,readAstra,parseGoogle} from './lib/telemetry'
+import type {Snapshot,Run,Task} from './lib/types'
+
+const port=Number(process.env.PORT||4317),host='127.0.0.1',base=process.cwd(),home=homedir()
+const testing=process.env.STUDIO_TEST==='1'
+const root=resolve(process.env.STUDIO_DATA||'.studio')
+const temp=join(root,'briefs')
+const sandbox=join(root,'projects','Playground')
+await mkdir(temp,{recursive:true,mode:0o700}); await mkdir(sandbox,{recursive:true})
+const app=next({dev:process.env.STUDIO_DEV==='1',hostname:host,port})
+await app.prepare()
+const handler=app.getRequestHandler()
+const {state,db,save,remove}=await connect(join(root,'postgres'))
+const exec=promisify(execFile)
+const ws=new WebSocketServer({noServer:true,maxPayload:512})
+const uid=()=>crypto.randomUUID()
+const wait=(r:Run)=>r.status==='queued'||r.status==='running'
+if(!state.projects.length){
+ const p={id:uid(),name:'Playground',path:sandbox};await save('projects',p);state.projects.push(p)
+}
+for(const r of state.runs)if(r.source==='studio'&&wait(r)){
+ r.status='interrupted';r.warn='Studio restarted. Inspect the work folder before retrying.';r.end=Date.now();await save('runs',r)
+}
+const snap:Snapshot=Object.assign(state,{lessons:[],now:Date.now(),helium:false,claude:false}) as Snapshot
+let revision=0
+function notify(){
+ revision++
+ for(const c of ws.clients)if(c.readyState===1)c.send(String(revision))
+}
+function snapshot(){
+ return {...snap,now:Date.now(),runs:state.runs.map(({diff,brief,report,events,cwd,...r})=>({...r,events:[],report:'',diff:''})).sort((a,b)=>b.start-a.start)}
+}
+let reading=false
+async function sync(){
+ if(reading||testing)return
+ reading=true
+ try{
+  const [runs,astra,lessons]=await Promise.all([scanHelium(logDir),readAstra(join(home,'.codex/sessions')),readLessons(join(home,'.agents/skills/orkestra/experience.json'))])
+  let changed=JSON.stringify([astra,lessons])!==JSON.stringify([snap.astra,snap.lessons])
+  snap.astra=astra;snap.lessons=lessons
+  for(const r of runs){
+   const old=state.runs.find(x=>x.id===r.id)
+   if(!old||JSON.stringify(old)!==JSON.stringify(r)){
+    await save('runs',r)
+    if(old)Object.assign(old,r);else state.runs.push(r)
+    changed=true
+   }
+  }
+  if(changed)notify()
+ }catch(e){console.error('Telemetry unavailable',String(e))}finally{reading=false}
+}
+let checking=false,lastCheck=0
+async function quota(){
+ if(checking||testing||Date.now()-lastCheck<15000)return
+ lastCheck=Date.now();checking=true
+ try{
+  snap.helium=await access(helium,1).then(()=>true,()=>false)
+  const opts={timeout:18000,maxBuffer:64000}
+  await Promise.all([
+   exec(join(home,'.gemini/bin/agy'),['usage'],opts).then(v=>{
+    const report=parseGoogle(v.stdout)
+    if(report){snap.google=report;snap.error=undefined}else snap.error='Google usage is currently unavailable.'
+   }).catch(()=>{snap.error='Google usage unavailable. Check your Antigravity login.'}),
+   exec(join(home,'.local/bin/claude'),['--safe-mode','--setting-sources','','auth','status','--json'],opts).then(async v=>{
+    const a=JSON.parse(v.stdout);await access(opus,1)
+    snap.claude=!!(a.loggedIn&&a.authMethod==='claude.ai'&&a.apiProvider==='firstParty'&&a.subscriptionType&&!a.apiKeySource)
+   }).catch(()=>{snap.claude=false})
+  ])
+ }finally{checking=false;notify()}
+}
+function pump(){
+ const taken=new Set(state.runs.filter(r=>r.status==='running'&&r.source==='studio').map(r=>r.project))
+ for(const r of state.runs.filter(r=>r.status==='queued').sort((a,b)=>a.start-b.start)){
+  if(active.size>=state.config.limit)break
+  if(taken.has(r.project))continue
+  taken.add(r.project)
+  r.status='running';r.start=Date.now();r.events=['Worker starting']
+  void save('runs',r)
+  void execute(r,temp,notify).then(async()=>{
+   await save('runs',r)
+   const task=state.tasks.find(t=>t.runId===r.id)
+   if(task&&task.stage==='doing'&&r.status!=='success'){task.stage='ready';await save('tasks',task)}
+   notify();pump();void quota()
+  }).catch(e=>console.error('Worker persistence failed',String(e)))
+ }
+ notify()
+}
+function check(v:unknown,msg:string):asserts v{if(!v)throw Error(msg)}
+function field(s:unknown,max=100){check(typeof s==='string'&&s.trim()&&s.trim().length<=max&&!s.includes('\0'),'Enter a valid value up to '+max+' characters.');return s.trim()}
+const choices=['medium','high','xhigh']
+async function change(b:any){
+ check(b&&typeof b==='object','Invalid request')
+ const project=state.projects.find(p=>p.id===b.project)
+ switch(b.action){
+ case 'project':{
+  const name=field(b.name,60)
+  check(!state.projects.some(p=>p.name.toLowerCase()===name.toLowerCase()),'Choose a unique project name.')
+  const id=uid()
+  let path=join(root,'projects',id)
+  if(b.path){
+   const pathInput=field(b.path,1500).replace(/^~\//,home+'/')
+   check(pathInput.startsWith('/'),'Use an absolute path.')
+   path=await realpath(pathInput).catch(()=>{throw Error('Folder not found.')})
+   check(path.startsWith(home+sep)&&!path.slice(home.length+1).split(sep).some(x=>x.startsWith('.')||x==='Library')&&path.split(sep).length>=home.split(sep).length+2&&(await stat(path)).isDirectory(),'Choose a project folder inside your home directory, away from settings and Library.')
+   check(!state.projects.some(p=>p.path===path||p.path.startsWith(path+sep)||path.startsWith(p.path+sep)),'This folder overlaps an existing project.')
+  }else await mkdir(path,{mode:0o700})
+  const p={id,name,path};await save('projects',p);state.projects.push(p);notify();return p
+ }
+ case 'settings':{
+  check(choices.includes(b.effort)&&Number.isInteger(b.limit)&&b.limit>=1&&b.limit<=5&&Number.isInteger(b.budget)&&b.budget>=0&&b.budget<1e10,'Invalid settings.')
+  const c={effort:b.effort,limit:b.limit,budget:b.budget};await save('config',c);state.config=c;pump();break
+ }
+ case 'task':{
+  check(project&&/^[a-f0-9-]{36}$/.test(b.id)&&['backlog','ready','doing','done'].includes(b.stage),'Invalid task or project.')
+  const old=state.tasks.find(x=>x.id===b.id)
+  const t:Task={id:b.id,title:field(b.title),description:b.description?field(b.description,4000):'',project:b.project,stage:b.stage,runId:old&&old.project===b.project?old.runId:undefined}
+  await save('tasks',t)
+  if(old)Object.assign(old,t);else state.tasks.push(t)
+  notify();break
+ }
+ case 'deleteTask':{
+  const i=state.tasks.findIndex(t=>t.id===b.id);check(i>=0,'Task not found.')
+  await remove('tasks',b.id);state.tasks.splice(i,1);notify();break
+ }
+ case 'launch':{
+  check(!testing&&project,'Choose a managed project.')
+  check(b.model==='helium'?snap.helium&&choices.includes(b.effort):b.model==='opus'&&b.effort==='medium'&&snap.claude&&b.authorized===true,'Provider unavailable or permission missing.')
+  check(['plan','edit'].includes(b.mode),'Choose a worker mode.')
+  check(state.runs.filter(wait).length<35,'Queue full.')
+  const task=state.tasks.find(t=>t.id===b.taskId)
+  if(b.taskId)check(task&&task.project===project.id&&!state.runs.some(r=>r.id===task.runId&&wait(r)),'Task already running or project changed.')
+  const parent=state.runs.find(r=>r.id===b.parent&&r.source==='studio'&&!wait(r))
+  const r:Run={id:uid(),name:field(b.name),project:project.id,model:b.model,effort:b.effort,mode:b.mode,status:'queued',start:Date.now(),end:null,usage:empty(),events:[],files:[],report:'',diff:'',source:'studio',parent:parent?.id,brief:field(b.brief,8000),cwd:project.path}
+  await save('runs',r);state.runs.push(r)
+  if(task){task.runId=r.id;task.stage='doing';await save('tasks',task)}
+  pump();return {id:r.id}
+ }
+ case 'cancel':{
+  const run=state.runs.find(r=>r.id===b.id&&r.source==='studio'&&wait(r))
+  check(run,'Can only stop a Studio job that is still active.')
+  if(run.status==='queued'){run.status='cancelled';run.end=Date.now();await save('runs',run)
+   const card=state.tasks.find(t=>t.runId===run.id&&t.stage==='doing')
+   if(card){card.stage='ready';await save('tasks',card)}
+  }else active.get(run.id)?.cancel()
+  notify();break
+ }
+ case 'refresh':void quota();void sync();break
+ default:throw Error('Unknown command.')
+ }
+ return {ok:true}
+}
+const valid=(s?:string)=>[host+':'+port,'localhost:'+port].includes(s||'')
+let chain=Promise.resolve()
+const server=createServer(async(req,res)=>{
+ const url=new URL(req.url||'/','http://'+host)
+ const origin='http://'+req.headers.host
+ if(!valid(req.headers.host)||req.headers.origin&&req.headers.origin!==origin||req.headers['sec-fetch-site']==='cross-site'){res.writeHead(403);res.end();return}
+ res.setHeader('X-Frame-Options','DENY');res.setHeader('Referrer-Policy','no-referrer')
+ if(url.pathname!=='/api/studio'){
+  if(req.method!=='GET'&&req.method!=='HEAD'){res.writeHead(405);res.end();return}
+  return handler(req,res)
+ }
+ res.setHeader('Content-Type','application/json');res.setHeader('Cache-Control','no-store')
+ try{
+  check(req.headers['x-orkestra']==='1','Invalid client')
+  if(req.method==='GET'){
+   const id=url.searchParams.get('id')
+   const data=id?state.runs.find(r=>r.id===id):snapshot()
+   check(data,'Run not found.');res.end(JSON.stringify(data));return
+  }
+  check(req.method==='POST'&&req.headers.origin===origin&&req.headers['content-type']==='application/json','Invalid origin or method')
+  let raw='';req.setEncoding('utf8')
+  for await(const part of req){raw+=part;check(raw.length<36000,'Request too large')}
+  const b=JSON.parse(raw)
+  const result=chain.then(()=>change(b));chain=result.then(()=>{},()=>{})
+  res.end(JSON.stringify(await result))
+ }catch(e){res.statusCode=400;res.end(JSON.stringify({error:e instanceof Error?e.message:'Request failed.'}))}
+})
+server.on('upgrade',(req,socket,head)=>{
+ if(!valid(req.headers.host)||req.headers.origin!=='http://'+req.headers.host||req.url!=='/live')return socket.destroy()
+ ws.handleUpgrade(req,socket,head,c=>{c.on('error',()=>{});c.send(String(revision))})
+})
+await sync()
+server.listen(port,host,()=>console.log('Orkestra Studio • http://'+host+':'+port))
+void quota()
+setInterval(()=>void sync(),3500)
+setInterval(()=>{if(ws.clients.size)void quota()},180000)
+for(const signal of ['SIGINT','SIGTERM'])process.once(signal,async()=>{
+ for(const a of active.values())a.cancel()
+ server.close()
+ for(const c of ws.clients)c.terminate()
+ await new Promise(r=>setTimeout(r,2000))
+ await db.close();process.exit(0)
+})

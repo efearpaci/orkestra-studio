@@ -1,0 +1,4 @@
+interface:
+  display_name: "Orkestra"
+  short_description: "Manage workers and learn from verified outcomes"
+  default_prompt: "Use $orkestra to plan, delegate and verify this task."
