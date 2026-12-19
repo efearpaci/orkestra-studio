@@ -52,8 +52,8 @@ You can explore Studio without connecting any accounts. To launch workers, insta
 
 Orkestra has two roles:
 
-- **The project manager** plans the work, splits it up, briefs the workers, then checks and combines their results. You chat with it.
-- **Workers** do the hands-on work in your project folder. Gemini Helium is the default worker. Opus 5.5 workers run only when you allow them.
+- **The project manager** defaults to a management-only workflow to conserve GPT and Claude quota: it answers conversation and status directly, turns work requests into concise Helium briefs (scope, constraints, acceptance tests), reviews concise evidence, and sends specific feedback back to Helium for fixes and verification rather than taking over unless you explicitly ask.
+- **Workers** do all implementation, hard work, integration, tests, and corrections in your project folder. Gemini Helium is the default worker (minimum effort Medium). Opus 5.5 workers run only when you explicitly allow them.
 
 All screenshots below are from a real Studio session.
 
@@ -97,7 +97,7 @@ Open **Managers** in the sidebar and click **New session**:
 | Access | The manager can… |
 |---|---|
 | **Read only** | Read the project and answer. No edits, no workers. |
-| **Edit + workers** | Edit files in the project and launch Helium workers (Opus workers only if you allow them in the chat). Other shell commands are blocked. |
+| **Edit + workers** | Launch Helium workers (Opus workers only if you allow them in the chat); edit project files only when you explicitly ask. Other shell commands are blocked. |
 | **Full auto** | Run any command without asking. Use only in trusted projects. |
 
 Gemini managers have no **Edit + workers** option, because Antigravity can't allow just the worker commands.

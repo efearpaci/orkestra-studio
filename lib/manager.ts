@@ -35,17 +35,25 @@ export function validChoice(provider:Provider,model:string,effort:string,access?
 
 const accessText={
  read:'READ ONLY: you may read files and answer, but must not edit files or launch workers. Use only your built-in file read/search tools; shell commands are blocked and will end your turn.',
- edit:'EDIT + WORKERS: you may edit files inside the project and launch Orkestra workers with the commands below. Other shell commands may be denied.',
+ edit:'EDIT + WORKERS: you may launch Orkestra workers with the commands below and, only if the user explicitly asks, edit files inside the project. Other shell commands may be denied.',
  auto:'FULL AUTO: you may run commands without approval. Stay inside the project folder and the worker briefs folder.',
+}
+const followupPolicy='Reminder: management-only default to conserve GPT/Claude quota — answer conversation/status directly; for work or fixes send concise Helium briefs (scope, constraints, acceptance tests, -E medium|high|xhigh), review concise evidence only, send specific feedback to Helium and request verification instead of taking over even small fixes unless explicitly asked, avoid repeated context, stop unproductive retries and report blockers. Opus only if explicitly allowed.'
+export function buildPrompt(s:Session,dir:string,briefs:string,text:string,first:boolean){
+ if(!first){
+  const reminder=s.access==='read'?'Reminder: READ ONLY — no edits or workers. Keep replies direct and concise.':followupPolicy
+  return `${reminder}\n\nUser message:\n${text}`
+ }
+ return preamble(s,dir,briefs)+text
 }
 function preamble(s:Session,dir:string,briefs:string){
  return `You are the project manager in Orkestra Studio, chatting with the user in a side panel. Project folder: ${dir}
 Access for this session — ${accessText[s.access]}
-${s.access==='read'?'':`Follow the Orkestra skill (${join(skill,'SKILL.md')}): read it before your first delegation. Plan the work, split it into independent pieces with disjoint files, delegate hands-on work to Gemini Helium workers, run independent workers in parallel, then verify and integrate their results yourself. Do quick things directly. Only use Opus workers if the user explicitly allows it in this chat.
+${s.access==='read'?'':`Follow the Orkestra skill (${join(skill,'SKILL.md')}): read it before your first delegation. Default to management-only to conserve GPT and Claude quota: answer conversation and status questions directly; for work requests translate the user's intent into a concise, improved Helium brief with exact scope, constraints, and acceptance tests. Delegate all implementation, hard work, integration, tests, and corrections to Gemini Helium workers (parallel with disjoint files when independent). Review concise evidence and targeted findings only; send specific feedback to Helium and request verification — do not take over even small fixes unless the user explicitly asks. Avoid repeating context, stop unproductive retries, and report blockers. Only use Opus workers if the user explicitly allows it in this chat.
 Write worker briefs as files in ${briefs} and launch each worker with exactly this command form:
   ${heliumCmd} -C "${dir}" -M edit -E medium -n <name> -f "${join(briefs,'<name>.md')}"
-(-M plan for read-only work; -E medium|high|xhigh.) Workers can take minutes: start independent ones together in the background and wait for all of them.
-`}Keep replies concise and well structured; summarize what each worker did and what you verified.
+(-M plan for read-only work; -E medium|high|xhigh, minimum medium.) Workers can take minutes: start independent ones together in the background and wait for all of them.
+`}Keep replies concise and direct; summarize what each worker did and what you verified.
 
 User message:
 `}
@@ -64,7 +72,7 @@ function killTree(child:ChildProcess){
 }
 
 function command(s:Session,dir:string,briefs:string,text:string,first:boolean):{cmd:string;args:string[];stdin?:string;env?:Record<string,string>}{
- const prompt=first?preamble(s,dir,briefs)+text:text
+ const prompt=buildPrompt(s,dir,briefs,text,first)
  if(s.provider==='claude'){
   const allow=[heliumCmd,'"'+heliumCmd+'"',join(skill,'opus-worker'),`python3 ${join(skill,'learn.py')}`,'git status','git diff','git log','ls']
   const perm=s.access==='read'?['--permission-mode','plan']:s.access==='edit'?['--permission-mode','acceptEdits','--allowedTools',...allow.map(c=>`Bash(${c}:*)`)]:['--dangerously-skip-permissions']

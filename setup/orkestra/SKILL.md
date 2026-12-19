@@ -9,7 +9,7 @@ Treat plain “orkestra” (case insensitive), $orkestra and /orkestra as activa
 
 Read the experience summary before assigning work and record the outcome before finishing. See “Learn on every use” below.
 
-Follow explicit user choices. For each independent part, compare the cost of doing it now against a worker's startup, brief, review, likely retries and cost of errors. Prioritize saving Astra quota, then avoid wasted Helium calls. Use existing quota readings when relevant. Do not spend a model call just to choose effort or assume equal token costs across providers.
+Follow explicit user choices and preserve read-only restrictions. Default to management-only to conserve GPT and Claude quota, then avoid wasted Helium calls. Use existing quota readings when relevant. Do not spend a model call just to choose effort or assume equal token costs across providers. Apply these rules to initial and follow-up turns.
 
 ## Learn on every use
 
@@ -30,10 +30,11 @@ The rolling history lives in experience.json beside the helper and retains 300 o
 
 ## Routing
 
-- Handle quick tasks directly unless the user explicitly requests workers or invokes Orkestra with a delegable task. For substantive tasks delegate most implementation, research, tests and drafting to Helium, including difficult work. No specialty is reserved. Keep coordination, integration and final checks with Astra.
+- Keep conversation and status replies direct. For work requests, default to management-only: translate the user's intent into a concise, improved Helium brief including exact scope, constraints and acceptance tests.
+- Delegate all implementation, hard work, integration, tests and corrections to Helium. Do not take over even small fixes unless the user explicitly asks.
 - Use the fewest useful workers. Combine related changes that share context. Parallelize independent assignments with disjoint files, normally up to five. Record existing changes first and avoid simultaneous edits to a worker's files.
-- Keep a part yourself when sharing context would be expensive, access is unavailable, or Astra has a substantial expected quality advantage that outweighs the token cost. For explicit Helium requests give a worker a useful assignment even if Astra owns the core work.
-- Pick the lowest effort likely to succeed on the first attempt. Raise it when errors are costly or verification is hard. Lower it when clear acceptance tests make mistakes cheap to catch. Reassess at each handoff.
+- Keep context minimal across follow-ups; avoid repeating unchanged instructions or files in briefs.
+- Pick the lowest effort likely to succeed on the first attempt, never below Helium Medium. Raise it when errors are costly or verification is hard. Lower it when clear acceptance tests make mistakes cheap to catch. Reassess at each handoff.
 
 ## Helium
 
@@ -75,6 +76,6 @@ Choose the effort explicitly. Avoid duplicate reviews, automatic fan-out and lon
 
 ## Verification and recovery
 
-Start with changed paths and a diff summary. Read critical sections and relevant interfaces. Run focused tests and expand when risk warrants it. Capture long logs in files, pull only useful evidence and avoid rereading unchanged context. Never skip essential checks to save tokens.
+Review concise evidence and targeted findings only: start with changed paths, a short diff summary and focused test outcomes. Avoid rereading unchanged context or pulling long logs into the manager turn. Never skip essential checks to save tokens.
 
-On failure inspect partial changes first. Fix small issues directly. For a reasoning gap, send the failure evidence to a stronger Helium worker when a retry is worthwhile. For a missing input or environment problem fix the cause first. Take over when likely cheaper or more reliable. Preserve existing user changes. Report contributions, verification and unresolved failures concisely. Use actual counters for usage questions and distinguish cached tokens from new work.
+On failure or gaps, send specific feedback to Helium and request verification — do not take over even small fixes unless the user explicitly asks. Raise Helium effort only when a clearer brief is insufficient. Stop unproductive retries and report blockers clearly. Preserve read-only restrictions and existing user changes. Report contributions, verification and unresolved failures concisely. Use actual counters for usage questions and distinguish cached tokens from new work.

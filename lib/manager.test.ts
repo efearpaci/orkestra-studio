@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {parseEvent,newSession,info,validChoice} from './manager'
+import {parseEvent,newSession,info,validChoice,buildPrompt} from './manager'
 import type {Message,Usage,Provider} from './types'
 
 function run(provider:Provider,events:any[]){
@@ -58,4 +58,28 @@ test('session info hides messages and validates choices',()=>{
  assert.equal(i.title,'Plan the release');assert.equal(i.count,1);assert.equal('messages' in i,false)
  assert.equal(validChoice('agy','gemini-helium','medium','edit'),false)
  assert.equal(validChoice('claude','claude-opus-5-5','ultra'),false)
+})
+
+test('prompts enforce management-only default on initial and follow-up turns',()=>{
+ const edit=newSession({project:'p',provider:'codex',model:'gpt-6.3-astra',effort:'medium',access:'edit'},'fix bug')
+ const first=buildPrompt(edit,'/proj','/briefs','fix bug',true)
+ assert.match(first,/management-only/i)
+ assert.match(first,/scope, constraints, and acceptance tests/i)
+ assert.match(first,/do not take over even small fixes unless the user explicitly asks/i)
+ assert.match(first,/minimum medium/i)
+ assert.match(first,/Opus workers if the user explicitly allows/i)
+ assert.match(first,/stop unproductive retries/i)
+ const follow=buildPrompt(edit,'/proj','/briefs','also update docs',false)
+ assert.match(follow,/management-only/i)
+ assert.match(follow,/specific feedback to Helium/i)
+ assert.match(follow,/explicitly asked/i)
+ assert.match(follow,/also update docs/)
+ assert.doesNotMatch(follow,/Write worker briefs as files/)
+ const ro=newSession({project:'p',provider:'claude',model:'claude-sonnet-5-5',effort:'medium',access:'read'},'explain')
+ const roFirst=buildPrompt(ro,'/proj','/briefs','explain',true)
+ assert.match(roFirst,/READ ONLY/)
+ assert.doesNotMatch(roFirst,/Write worker briefs as files/)
+ const roFollow=buildPrompt(ro,'/proj','/briefs','more detail',false)
+ assert.match(roFollow,/READ ONLY/)
+ assert.doesNotMatch(roFollow,/Helium brief/)
 })
