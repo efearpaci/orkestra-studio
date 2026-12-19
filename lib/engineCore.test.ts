@@ -52,10 +52,14 @@ function makePlan(cwd: string, overrides: Record<string, unknown> = {}): EngineP
   });
 }
 
+const SAMPLE_EXAMPLE_ROOT = process.platform === 'win32' ? 'C:\\tmp\\example-project' : '/tmp/example-project';
+const SAMPLE_PROJ_ROOT = process.platform === 'win32' ? 'C:\\tmp\\proj' : '/tmp/proj';
+const SAMPLE_PROJ_TRAVERSAL = process.platform === 'win32' ? 'C:\\tmp\\..\\etc' : '/tmp/../etc';
+
 test('parsePlan normalizes defaults, generates strict UUID v4 jobId, and is idempotent', () => {
   const plan = parsePlan({
     version: 1,
-    workspaceRoot: '/tmp/example-project/',
+    workspaceRoot: process.platform === 'win32' ? `${SAMPLE_EXAMPLE_ROOT}\\` : `${SAMPLE_EXAMPLE_ROOT}/`,
     assignments: [
       {
         id: 'a1',
@@ -69,7 +73,7 @@ test('parsePlan normalizes defaults, generates strict UUID v4 jobId, and is idem
 
   assert.equal(plan.version, 1);
   assert.match(plan.jobId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-  assert.equal(plan.workspaceRoot, '/tmp/example-project');
+  assert.equal(plan.workspaceRoot, SAMPLE_EXAMPLE_ROOT);
   assert.equal(plan.wallMs, 1_200_000);
   assert.equal(plan.tokenBudget, 0);
   assert.deepEqual(plan.assignments, [
@@ -90,7 +94,7 @@ test('parsePlan normalizes defaults, generates strict UUID v4 jobId, and is idem
   const full = parsePlan({
     version: 1,
     jobId: explicitId,
-    workspaceRoot: '/tmp/example-project',
+    workspaceRoot: SAMPLE_EXAMPLE_ROOT,
     wallMs: 60_000,
     tokenBudget: 5000,
     assignments: [
@@ -115,7 +119,7 @@ test('parsePlan normalizes defaults, generates strict UUID v4 jobId, and is idem
 test('parsePlan rejects invalid schema, unknown fields, duplicate IDs, traversal paths, and verify on plan', () => {
   const base = {
     version: 1,
-    workspaceRoot: '/tmp/proj',
+    workspaceRoot: SAMPLE_PROJ_ROOT,
     assignments: [
       {
         id: 'a1',
@@ -134,14 +138,14 @@ test('parsePlan rejects invalid schema, unknown fields, duplicate IDs, traversal
   assert.throws(() => parsePlan({ ...base, jobId: '../escape' }));
   assert.throws(() => parsePlan({ ...base, jobId: randomUUID().toUpperCase() }));
   assert.throws(() => parsePlan({ ...base, workspaceRoot: 'relative/path' }));
-  assert.throws(() => parsePlan({ ...base, workspaceRoot: '/tmp/../etc' }));
+  assert.throws(() => parsePlan({ ...base, workspaceRoot: SAMPLE_PROJ_TRAVERSAL }));
   assert.throws(() => parsePlan({ ...base, wallMs: 0 }));
   assert.throws(() => parsePlan({ ...base, wallMs: 1.5 }));
   assert.throws(() => parsePlan({ ...base, tokenBudget: -1 }));
   assert.throws(() => parsePlan({ ...base, assignments: [] }));
 
   const withProto = JSON.parse(
-    '{"version":1,"workspaceRoot":"/tmp/proj","__proto__":{"polluted":true},"assignments":[{"id":"a1","name":"S","instructions":"I","mode":"plan","effort":"medium"}]}',
+    `{"version":1,"workspaceRoot":${JSON.stringify(SAMPLE_PROJ_ROOT)},"__proto__":{"polluted":true},"assignments":[{"id":"a1","name":"S","instructions":"I","mode":"plan","effort":"medium"}]}`,
   ) as unknown;
   assert.throws(() => parsePlan(withProto));
 

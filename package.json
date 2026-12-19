@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "description": "Local agent dashboard for Orkestra",
   "scripts": {
-    "test": "tsx --test lib/*.test.ts lib/*.test.tsx",
+    "test": "tsx --test --test-timeout=30000 lib/*.test.ts lib/*.test.tsx",
     "build": "next build --webpack",
     "start": "tsx server.ts",
     "check": "tsc --noEmit",

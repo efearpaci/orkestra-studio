@@ -163,6 +163,8 @@ function runCliProc(
     });
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
+      child.stdout?.destroy();
+      child.stderr?.destroy();
       rej(new Error(`CLI timed out: ${scriptPath} ${args.join(' ')}`));
     }, options.timeoutMs ?? 15_000);
     timer.unref?.();
@@ -512,9 +514,11 @@ test('cancel before start, cancel during execution, and cancel on terminal job',
       heartbeatIntervalMs: 50,
       runPlanImpl: async (_plan, _dir, onRun, signal) => {
         onRun(makeRunSnapshot(job2, { status: 'running', events: ['executing'] }));
-        await new Promise<void>((res) => {
-          signal.addEventListener('abort', () => res(), { once: true });
-        });
+        if (!signal.aborted) {
+          await new Promise<void>((res) => {
+            signal.addEventListener('abort', () => res(), { once: true });
+          });
+        }
         return {
           jobId: job2,
           status: 'cancelled',
