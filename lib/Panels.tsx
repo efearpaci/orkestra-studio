@@ -46,8 +46,10 @@ export function Settings({s,save}:{s:Snapshot;save:(v:any)=>Promise<void>}){
  <label>Concurrent Studio workers<select name="limit" defaultValue={s.config.limit}>{[1,2,3,4,5].map(n=><option key={n}>{n}</option>)}</select><small>Each project runs one Studio worker at a time to keep edits separate.</small></label>
  <label>Daily worker token warning<input name="budget" type="number" min={0} max={9999999999} defaultValue={s.config.budget}/><small>Zero disables warnings. Includes imported runs from today. This is a soft warning, not a spending limit.</small></label>
  <div className="row"><button className="primary">Save settings</button>{message}</div>
- <hr/><h2>Connections</h2><p>Helium · {s.helium?'Launcher installed':'Launcher unavailable'}</p><p>Claude Code · {s.claude?'Subscription connected':'Sign in with claude auth login --claudeai'}</p>
- <small>Studio uses Opus 5.5 Medium only with permission for each job. Your active Astra session controls its own effort.</small>
+ <hr/><h2>Connections</h2><p><b>Workers</b></p><p>Helium · {s.helium?'Launcher installed':'Launcher unavailable'}</p><p>Opus 5.5 · {s.claude?'Subscription connected':'Sign in with claude auth login --claudeai'}</p>
+ <small>Studio uses Opus 5.5 Medium workers only with permission for each job.</small>
+ <p><b>Managers</b></p>{s.managers.map(m=><p key={m.provider}>{m.label} · {m.available?m.models.map(x=>x.label).join(', '):m.note||'Unavailable'}</p>)}
+ <small>Pick the manager, model, effort and access for each chat under Managers → New session.</small>
  <small>Runs, briefs and previews stay in the local .studio database. Workers send task content to the selected provider. Only use trusted folders and avoid private credentials.</small>
  </form><div><Usage s={s} refresh={()=>void save({action:'refresh'})}/>{s.astra&&<div className="surface manager"><h2>Latest Codex session</h2><p>{s.astra.model} · {cap(s.astra.effort)}</p><p>{fmt(s.astra.usage.total)} total tokens</p><p>{fmt(s.astra.usage.cached)} cached input</p><p>{fmt(s.astra.usage.output)} output</p><small>Latest local session snapshot across projects.</small></div>}</div></div>
 }

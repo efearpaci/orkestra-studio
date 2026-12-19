@@ -48,23 +48,88 @@ You can explore Studio without connecting any accounts. To launch workers, insta
 - **Codex (optional):** Open Codex desktop sessions to populate usage data, and invoke `$orkestra` in a new Codex chat.
 - **Claude Code (optional):** Run `claude auth login --claudeai` if your subscription includes Opus 5.5. Studio looks for `~/.local/bin/claude` (Windows: `%USERPROFILE%\.local\bin\claude.exe`) or `claude` on your `PATH`. Opus workers need Python. Each Opus launch requires confirmation.
 
-## Manager chat
+## Configuring the AI
 
-Open **Managers** in the sidebar to chat with a project manager that plans the work and delegates it to Helium workers.
+Orkestra has two roles:
 
-1. Click **New session**, then pick the project, the manager and its model and effort:
-   - **Astra 6.3** through Codex
-   - **Opus 5.5** or **Sonnet 5.5** through Claude Code
-   - **Gemini Helium, Neon or Carbon** through Antigravity
-2. Choose what the manager may do on its own:
-   - **Read only:** reads and answers.
-   - **Edit + workers:** edits project files and launches Orkestra workers, but other shell commands are denied.
-   - **Full auto:** runs any command without asking. Use it only in trusted projects.
+- **The project manager** plans the work, splits it up, briefs the workers, then checks and combines their results. You chat with it.
+- **Workers** do the hands-on work in your project folder. Gemini Helium is the default worker. Opus 5.5 workers run only when you allow them.
 
-   Gemini managers offer only Read only and Full auto, because Antigravity can't allow just the worker commands.
-3. Chat as you would in the provider's own app. Each session keeps its history and resumes the same provider conversation, even after Studio restarts. You can change the model or effort for the next message, rename or delete sessions, and press **Stop** to end a running turn.
+All screenshots below are from a real Studio session.
 
-Workers that a manager launches appear under **Runs**. Managers use your own CLI sign-ins and count against your plan limits.
+### 1. Check which AIs are connected — Settings → Connections
+
+![Settings page: worker defaults and connected workers and managers](docs/screenshots/settings.jpg)
+
+Open **Settings** in the sidebar. **Connections** shows each AI Studio found on this computer:
+
+- **Workers:** Helium needs Google Antigravity CLI. Opus 5.5 needs Claude Code signed in with a Claude subscription.
+- **Managers:** each available manager lists its models. A missing one shows how to install or sign in to it (see [Provider Setup](#provider-setup)).
+
+**Worker defaults** on the same page:
+
+| Setting | What it does |
+|---|---|
+| Helium effort | Default effort for new worker runs: Medium, High or XHigh |
+| Concurrent Studio workers | How many workers Studio runs at once (one per project, so edits never collide) |
+| Daily worker token warning | Warns before a run that would cross this many tokens today. `0` turns the warning off |
+
+Click **Save settings** after changing them. **Quota left** on the right shows the remaining 5-hour and weekly limits for Codex and Google Gemini.
+
+### 2. Choose your project manager — Managers → New session
+
+<img src="docs/screenshots/new-manager-session.jpg" alt="New manager session dialog with manager, model, effort and access options" width="440">
+
+Open **Managers** in the sidebar and click **New session**:
+
+1. **Project:** the folder the manager works in. Add your own under **Projects → Add project**.
+2. **Manager:** which AI is the project manager.
+3. **Model** and **Effort:** see the table below. Higher effort thinks longer and uses more of your quota.
+4. **Access:** what the manager may do without asking you.
+5. **First message:** describe the task, then click **Start session**.
+
+| Manager | Models | Effort | Access options |
+|---|---|---|---|
+| Astra (Codex) | Astra 6.3 | Low – XHigh | Read only, Edit + workers, Full auto |
+| Claude (Claude Code) | Opus 5.5, Sonnet 5.5 | Low – Max | Read only, Edit + workers, Full auto |
+| Gemini (Antigravity) | Gemini Helium, Neon, Carbon | Low – XHigh (Carbon: Low – High) | Read only, Full auto |
+
+| Access | The manager can… |
+|---|---|
+| **Read only** | Read the project and answer. No edits, no workers. |
+| **Edit + workers** | Edit files in the project and launch Helium workers (Opus workers only if you allow them in the chat). Other shell commands are blocked. |
+| **Full auto** | Run any command without asking. Use only in trusted projects. |
+
+Gemini managers have no **Edit + workers** option, because Antigravity can't allow just the worker commands.
+
+### 3. Chat with the manager and control the session
+
+![A manager session: the manager delegated to a Helium worker, then verified the result](docs/screenshots/manager-chat.jpg)
+
+- **Session list (left):** every session with its model, effort and status. A green dot means idle, a pulsing purple dot means the manager is working, and a red dot means its last turn failed.
+- **Header:** the manager's model and effort, its access level, its status and the tokens used. Use the pencil to rename the session and the bin to delete it.
+- **Transcript:** your messages appear on the right and the manager's replies on the left. **N actions** folds up what the manager did, such as writing briefs, launching workers and reading files. Click it to expand.
+- **Composer (bottom):** type your next message (Enter sends, Shift+Enter adds a new line). The two menus change the **model** and **effort** for the next message only, for example Sonnet for quick questions and Opus for planning. While the manager works, **Send** becomes **Stop**.
+
+In the example above, the manager (Gemini Helium, Full auto) wrote a brief, launched one Helium worker, checked the new file with a Python assertion, and reported the worker's model, tokens and time. Sessions keep their history and continue the same provider conversation, even after Studio restarts.
+
+### 4. Run a single worker yourself — Overview → New run
+
+<img src="docs/screenshots/new-worker-run.jpg" alt="New run dialog with project, brief, worker, effort and edit permissions" width="440">
+
+To skip the manager and give one worker a job directly, click **New run** on the Overview:
+
+- **Assignment** and **Brief:** a short title, then the goal, the files in scope and how to check the result. The worker sees only this brief.
+- **Worker:** **Gemini Helium**, or **Opus 5.5** (asks for permission each time).
+- **Effort:** Medium, High or XHigh for Helium. Opus always runs at Medium.
+- **Read only** or **Allow edits:** whether the worker may change files.
+- **Typical usage:** shows the median tokens of comparable past runs, so you can pick an effort with cost in mind.
+
+### 5. Watch workers and quota — Overview
+
+![Overview with recent worker runs and remaining quota](docs/screenshots/overview.jpg)
+
+**Recent runs** lists every worker, whether started by you, by a manager or from the command line, with its status, tokens and time. Click one to open its report, events and file changes. **Quota left** shows how much of each plan remains. **Execution map** shows runs on a timeline.
 
 ## First Run & Security
 
