@@ -309,13 +309,23 @@ async function retryOnWinBusy<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 async function readFileNoFollow(filePath: string, maxBytes: number): Promise<string> {
+  const maxBytesBig = BigInt(maxBytes);
+  const lst = await lstat(filePath, { bigint: true });
+  if (lst.isSymbolicLink() || !lst.isFile() || lst.size > maxBytesBig) {
+    throw new Error('File is invalid or exceeds size limit.');
+  }
   const fh = await open(filePath, OPEN_READ_NOFOLLOW);
   try {
-    const fst = await fh.stat();
-    if (!fst.isFile() || fst.size > maxBytes) {
+    const fst = await fh.stat({ bigint: true });
+    if (
+      !fst.isFile() ||
+      fst.dev !== lst.dev ||
+      fst.ino !== lst.ino ||
+      fst.size > maxBytesBig
+    ) {
       throw new Error('File is invalid or exceeds size limit.');
     }
-    const buf = Buffer.allocUnsafe(Math.min(maxBytes + 1, Math.max(1, fst.size + 1)));
+    const buf = Buffer.allocUnsafe(Math.min(maxBytes + 1, Math.max(1, Number(fst.size) + 1)));
     let total = 0;
     while (total < buf.length) {
       const { bytesRead } = await fh.read(buf, total, buf.length - total, total);

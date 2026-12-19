@@ -6,6 +6,7 @@ import {homedir,tmpdir} from 'node:os'
 import {dirname,join} from 'node:path'
 import {createFolderPicker,FolderPickerError,MAC_SCRIPT,WIN_SCRIPT,pickerCommand,DEFAULT_TIMEOUT_MS} from './folder-picker'
 import {listDeviceFolders,listRoots,validateProjectDirectory} from './DeviceFolders'
+import {allowed,canBrowsePath,overlaps} from './platform'
 import {buildEnginePlan,createEngineStudio} from './engineStudio'
 import type {Run} from './types'
 
@@ -124,9 +125,43 @@ test('picker treats empty output or malformed newline output as cancelled',async
  assert.deepEqual(await newline.pick(),{cancelled:true})
 })
 
+async function createAllowedTempBase(prefix:string){
+ const realOsHome=await realpath(homedir())
+ const rawCandidates=[tmpdir(),process.env.RUNNER_TEMP,process.env.GITHUB_WORKSPACE,process.cwd()]
+ const seen=new Set<string>()
+ for(const dir of rawCandidates){
+  if(!dir)continue
+  let realDir:string
+  try{
+   realDir=await realpath(dir)
+  }catch{
+   continue
+  }
+  const key=process.platform==='win32'?realDir.toLowerCase():realDir
+  if(seen.has(key))continue
+  seen.add(key)
+  const probe=join(realDir,`${prefix}probe`,'external-projects','alpha-app')
+  if(
+   overlaps(realOsHome,probe)||
+   overlaps(probe,realOsHome)||
+   !allowed(realOsHome,probe)||
+   !canBrowsePath(realOsHome,dirname(probe))
+  ){
+   continue
+  }
+  let base:string
+  try{
+   base=await mkdtemp(join(process.platform==='darwin'?dir:realDir,prefix))
+  }catch{
+   continue
+  }
+  return {base,realBase:await realpath(base),realOsHome}
+ }
+ throw new Error(`No allowed external temp directory found outside home (${realOsHome})`)
+}
+
 test('device folder navigator browses real temp dirs outside home, filters entries, caps, and blocks traversal',async()=>{
- const base=await mkdtemp(join(tmpdir(),'orkestra-fp-'))
- const realBase=await realpath(base)
+ const {base,realBase,realOsHome}=await createAllowedTempBase('orkestra-fp-')
  const fakeHome=join(realBase,'fake-home')
  const otherUser=join(realBase,'other-user')
  const externalRoot=join(realBase,'external-projects')
@@ -139,6 +174,7 @@ test('device folder navigator browses real temp dirs outside home, filters entri
   mkdir(join(fakeHome,'MyProj'),{recursive:true}),
   mkdir(join(fakeHome,'.ssh'),{recursive:true}),
   mkdir(join(fakeHome,'Library'),{recursive:true}),
+  mkdir(join(fakeHome,'AppData'),{recursive:true}),
   mkdir(otherUser,{recursive:true}),
   mkdir(externalChild,{recursive:true}),
   mkdir(join(externalRoot,'beta-app'),{recursive:true}),
@@ -152,14 +188,24 @@ test('device folder navigator browses real temp dirs outside home, filters entri
  const linkOut=join(externalRoot,'symlink-out')
  const linkVol=join(volumesDir,'BootLink')
  try{
-  await symlink(otherUser,linkOut)
-  await symlink(realBase,linkVol)
+  await symlink(otherUser,linkOut,process.platform==='win32'?'dir':undefined)
+  await symlink(realBase,linkVol,process.platform==='win32'?'dir':undefined)
   symlinksOk=true
- }catch{}
+ }catch{
+  if(process.platform==='win32'){
+   try{
+    await symlink(otherUser,linkOut,'junction')
+    await symlink(realBase,linkVol,'junction')
+    symlinksOk=true
+   }catch{}
+  }
+ }
 
  try{
-  // Real temp directory is outside the OS user's home directory
-  assert.equal(externalApp.startsWith(await realpath(homedir())),false)
+  // Real temp directory is outside the OS user's home directory and allowed by policy
+  assert.equal(overlaps(realOsHome,externalApp),false)
+  assert.equal(overlaps(externalApp,realOsHome),false)
+  assert.equal(allowed(realOsHome,externalApp),true)
 
   // Default opens fakeHome and excludes hidden/settings dirs; home itself is not selectable
   const homeView=await listDeviceFolders(undefined,{home:fakeHome,volumesDir,nativePickerAvailable:false})
@@ -167,7 +213,9 @@ test('device folder navigator browses real temp dirs outside home, filters entri
   assert.equal(homeView.canSelect,false)
   assert.deepEqual(homeView.entries.map(e=>e.name),['MyProj'])
   assert.ok(homeView.roots.some(r=>r.kind==='home'&&r.path===fakeHome))
-  if(process.platform!=='win32'){
+  if(process.platform==='win32'){
+   assert.ok(homeView.roots.some(r=>r.kind==='drive'&&/^[a-zA-Z]:\\$/.test(r.path)),'Expected Windows drive root in roots')
+  }else{
    assert.ok(homeView.roots.some(r=>r.path===mountedVol),`Expected mounted volume ${mountedVol} in roots`)
    assert.equal(homeView.roots.some(r=>r.path===linkVol),false)
   }
@@ -217,7 +265,12 @@ test('device folder navigator browses real temp dirs outside home, filters entri
   await assert.rejects(()=>validateProjectDirectory(fakeHome,{home:fakeHome}))
   await assert.rejects(()=>validateProjectDirectory(dirname(fakeHome),{home:fakeHome}))
   await assert.rejects(()=>validateProjectDirectory(join(fakeHome,'.ssh'),{home:fakeHome}))
-  if(process.platform!=='win32'){
+  await assert.rejects(()=>validateProjectDirectory(join(fakeHome,'AppData'),{home:fakeHome}))
+  if(process.platform==='win32'){
+   await assert.rejects(()=>validateProjectDirectory('C:\\',{home:fakeHome}))
+   await assert.rejects(()=>validateProjectDirectory('C:\\Windows',{home:fakeHome}))
+   await assert.rejects(()=>listDeviceFolders('C:\\Windows',{home:fakeHome}))
+  }else{
    await assert.rejects(()=>validateProjectDirectory('/',{home:fakeHome}))
    await assert.rejects(()=>validateProjectDirectory('/etc',{home:fakeHome}))
   }
@@ -226,10 +279,15 @@ test('device folder navigator browses real temp dirs outside home, filters entri
    await assert.rejects(()=>listDeviceFolders(linkOut,{home:fakeHome}))
   }
 
-  // listRoots returns home cleanly
+  // listRoots returns home cleanly and filters invalid Windows drive specs
   const roots=await listRoots({home:fakeHome,volumesDir})
   assert.equal(roots[0]?.kind,'home')
   assert.equal(roots[0]?.path,fakeHome)
+  if(process.platform==='win32'){
+   assert.ok(roots.some(r=>r.kind==='drive'&&/^[a-zA-Z]:\\$/.test(r.path)))
+  }
+  const winRoots=await listRoots({home:fakeHome,platform:'win32',drives:['invalid','\\\\server\\share\\',externalRoot.slice(0,3)]})
+  assert.equal(winRoots.filter(r=>r.kind==='drive').length,process.platform==='win32'?1:0)
 
   // Verify job plan cwd routing targets the external project folder (never Playground)
   const runId=randomUUID()

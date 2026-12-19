@@ -53,29 +53,29 @@ const EFFICIENCY_LAB_CSS = `
 
 .wel-root {
   background: var(--panel,#ffffff);
-  border: 1px solid var(--edge,#e1e4eb);
+  border: 1px solid var(--edge,var(--line,#e4dff0));
   border-radius: 14px;
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
   font-size: 13px;
   line-height: 1.45;
   overflow: hidden;
-  --wel-good: #188566;
-  --wel-good-bg: #e9f6f1;
-  --wel-warn: #a16207;
-  --wel-warn-bg: #fef5e7;
-  --wel-bad: #b42318;
-  --wel-bad-bg: #fdeeed;
-  --wel-neutral-bg: #f1f3f7;
+  --wel-good: var(--ok,#127455);
+  --wel-good-bg: var(--ok-bg,#e5f6ef);
+  --wel-warn: var(--warn,#925410);
+  --wel-warn-bg: var(--warn-bg,#fff3dc);
+  --wel-bad: var(--err,#a93226);
+  --wel-bad-bg: var(--err-bg,#fdeceb);
+  --wel-neutral-bg: #edeaf4;
 }
 
 [data-theme='dark'] .wel-root {
-  --wel-good: #61d6ad;
-  --wel-good-bg: #173d35;
-  --wel-warn: #f0b85c;
-  --wel-warn-bg: #3b2d16;
-  --wel-bad: #f28b82;
-  --wel-bad-bg: #402022;
-  --wel-neutral-bg: #272b3d;
+  --wel-good: var(--ok,#5dd9ad);
+  --wel-good-bg: var(--ok-bg,#102a24);
+  --wel-warn: var(--warn,#f2ba5c);
+  --wel-warn-bg: var(--warn-bg,#2c2010);
+  --wel-bad: var(--err,#f58a8a);
+  --wel-bad-bg: var(--err-bg,#33181e);
+  --wel-neutral-bg: #201c34;
 }
 
 .wel-root button {
@@ -91,7 +91,7 @@ const EFFICIENCY_LAB_CSS = `
 
 .wel-root button:focus-visible,
 .wel-root select:focus-visible {
-  outline: 2px solid var(--purple,#5854df);
+  outline: 2px solid var(--purple-solid,#a334fc);
   outline-offset: 2px;
 }
 
@@ -107,7 +107,7 @@ const EFFICIENCY_LAB_CSS = `
 }
 
 .wel-root .wel-toggle:hover {
-  background: var(--base,#f7f8fc);
+  background: color-mix(in srgb,var(--lav,#f2e7ff) 32%,transparent);
 }
 
 .wel-toggle-left {
@@ -122,8 +122,8 @@ const EFFICIENCY_LAB_CSS = `
   width: 28px;
   height: 28px;
   border-radius: 8px;
-  background: var(--lav,#edecfd);
-  color: var(--purple,#5854df);
+  background: var(--lav,#f2e7ff);
+  color: var(--purple,#7214be);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -135,13 +135,13 @@ const EFFICIENCY_LAB_CSS = `
   font-family: 'Manrope Variable', 'Manrope', sans-serif;
   font-size: 14px;
   font-weight: 700;
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
   white-space: nowrap;
 }
 
 .wel-summary-chip {
   font-size: 12px;
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
@@ -169,7 +169,7 @@ const EFFICIENCY_LAB_CSS = `
 }
 
 .wel-chevron {
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
   transition: transform 150ms ease;
 }
 
@@ -178,7 +178,7 @@ const EFFICIENCY_LAB_CSS = `
 }
 
 .wel-body {
-  border-top: 1px solid var(--edge,#e1e4eb);
+  border-top: 1px solid var(--edge,var(--line,#e4dff0));
   padding: 16px;
   display: flex;
   flex-direction: column;
@@ -206,8 +206,8 @@ const EFFICIENCY_LAB_CSS = `
   gap: 2px;
   padding: 3px;
   border-radius: 10px;
-  border: 1px solid var(--edge,#e1e4eb);
-  background: var(--base,#f4f5f9);
+  border: 1px solid var(--edge,var(--line,#e4dff0));
+  background: var(--bg,#f7f5fc);
 }
 
 .wel-root .wel-seg-btn {
@@ -215,20 +215,20 @@ const EFFICIENCY_LAB_CSS = `
   border-radius: 7px;
   font-size: 12px;
   font-weight: 500;
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
   white-space: nowrap;
   transition: background-color 120ms ease, color 120ms ease;
 }
 
 .wel-root .wel-seg-btn:hover {
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
 }
 
 .wel-root .wel-seg-btn[aria-pressed='true'] {
   background: var(--panel,#ffffff);
-  color: var(--purple,#5854df);
+  color: var(--purple,#7214be);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(20, 22, 45, 0.08);
+  box-shadow: 0 1px 2px rgba(12, 12, 26, 0.14);
 }
 
 .wel-select-wrap {
@@ -240,7 +240,7 @@ const EFFICIENCY_LAB_CSS = `
 .wel-select-label {
   font-size: 12px;
   font-weight: 600;
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
 }
 
 .wel-select {
@@ -248,9 +248,9 @@ const EFFICIENCY_LAB_CSS = `
   max-width: 220px;
   padding: 0 10px;
   border-radius: 9px;
-  border: 1px solid var(--edge,#e1e4eb);
+  border: 1px solid var(--edge,var(--line,#e4dff0));
   background: var(--panel,#ffffff);
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
   font: inherit;
   font-size: 12px;
   cursor: pointer;
@@ -258,7 +258,7 @@ const EFFICIENCY_LAB_CSS = `
 
 .wel-meta {
   font-size: 12px;
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
   font-variant-numeric: tabular-nums;
   display: flex;
   align-items: center;
@@ -291,7 +291,7 @@ const EFFICIENCY_LAB_CSS = `
 }
 
 .wel-kpi {
-  border: 1px solid var(--edge,#e1e4eb);
+  border: 1px solid var(--edge,var(--line,#e4dff0));
   border-radius: 11px;
   padding: 11px 13px;
   background: var(--panel,#ffffff);
@@ -301,7 +301,7 @@ const EFFICIENCY_LAB_CSS = `
 .wel-kpi-label {
   font-size: 11px;
   font-weight: 600;
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
   text-transform: uppercase;
   letter-spacing: 0.03em;
   margin-bottom: 3px;
@@ -312,14 +312,14 @@ const EFFICIENCY_LAB_CSS = `
   font-size: 19px;
   font-weight: 700;
   line-height: 1.25;
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
   font-variant-numeric: tabular-nums;
 }
 
 .wel-kpi-sub {
   margin-top: 3px;
   font-size: 11px;
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
   font-variant-numeric: tabular-nums;
   display: flex;
   align-items: center;
@@ -341,14 +341,14 @@ const EFFICIENCY_LAB_CSS = `
 }
 
 .wel-delta-neutral {
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
 }
 
 .wel-insights {
-  border: 1px solid var(--edge,#e1e4eb);
+  border: 1px solid var(--edge,var(--line,#e4dff0));
   border-radius: 11px;
   padding: 10px 13px;
-  background: var(--base,#f7f8fc);
+  background: var(--bg,#f7f5fc);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -359,7 +359,7 @@ const EFFICIENCY_LAB_CSS = `
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.03em;
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
 }
 
 .wel-insight-row {
@@ -374,11 +374,11 @@ const EFFICIENCY_LAB_CSS = `
 
 .wel-insight-pair {
   font-weight: 600;
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
 }
 
 .wel-insight-metrics {
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
   display: flex;
   align-items: center;
   gap: 8px;
@@ -410,14 +410,14 @@ const EFFICIENCY_LAB_CSS = `
 
 .wel-verdict-neutral {
   background: var(--wel-neutral-bg);
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
 }
 
 .wel-table-wrap {
   width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  border: 1px solid var(--edge,#e1e4eb);
+  border: 1px solid var(--edge,var(--line,#e4dff0));
   border-radius: 11px;
 }
 
@@ -434,10 +434,10 @@ const EFFICIENCY_LAB_CSS = `
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.03em;
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
   padding: 9px 11px;
-  border-bottom: 1px solid var(--edge,#e1e4eb);
-  background: var(--base,#f7f8fc);
+  border-bottom: 1px solid var(--edge,var(--line,#e4dff0));
+  background: var(--bg,#f7f5fc);
   white-space: nowrap;
 }
 
@@ -448,7 +448,7 @@ const EFFICIENCY_LAB_CSS = `
 
 .wel-table td {
   padding: 10px 11px;
-  border-bottom: 1px solid var(--edge,#eff1f5);
+  border-bottom: 1px solid color-mix(in srgb,var(--edge,var(--line,#e4dff0)) 70%,transparent);
   vertical-align: top;
   white-space: nowrap;
 }
@@ -462,11 +462,11 @@ const EFFICIENCY_LAB_CSS = `
 }
 
 .wel-table tbody tr.wel-row:hover td {
-  background: var(--base,#f7f8fc);
+  background: color-mix(in srgb,var(--lav,#f2e7ff) 32%,transparent);
 }
 
 .wel-table tbody tr[data-selected='true'] td {
-  background: var(--lav,#edecfd);
+  background: var(--lav,#f2e7ff);
 }
 
 .wel-root .wel-cohort-btn {
@@ -486,12 +486,12 @@ const EFFICIENCY_LAB_CSS = `
   font-size: 11px;
   font-weight: 600;
   background: var(--wel-neutral-bg);
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
 }
 
 .wel-model-helium {
-  background: var(--lav,#edecfd);
-  color: var(--purple,#5854df);
+  background: var(--lav,#f2e7ff);
+  color: var(--purple,#7214be);
 }
 
 .wel-model-opus {
@@ -501,19 +501,19 @@ const EFFICIENCY_LAB_CSS = `
 
 .wel-effort {
   font-weight: 600;
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
 }
 
 .wel-cell-main {
   font-weight: 600;
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
 }
 
 .wel-cell-sub {
   display: block;
   margin-top: 2px;
   font-size: 11px;
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
   font-weight: 400;
 }
 
@@ -523,17 +523,17 @@ const EFFICIENCY_LAB_CSS = `
   padding: 2px 6px;
   border-radius: 6px;
   background: var(--wel-neutral-bg);
-  border: 1px solid var(--edge,#e1e4eb);
-  color: var(--soft,#687085);
+  border: 1px solid var(--edge,var(--line,#e4dff0));
+  color: var(--soft,var(--muted,#5f5a75));
   font-size: 11px;
   font-weight: 500;
 }
 
 .wel-runs-panel {
-  border: 1px solid var(--edge,#e1e4eb);
+  border: 1px solid var(--edge,var(--line,#e4dff0));
   border-radius: 11px;
   padding: 12px 14px;
-  background: var(--base,#f7f8fc);
+  background: var(--bg,#f7f5fc);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -552,7 +552,7 @@ const EFFICIENCY_LAB_CSS = `
   font-family: 'Manrope Variable', 'Manrope', sans-serif;
   font-size: 13px;
   font-weight: 700;
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
 }
 
 .wel-runs-actions {
@@ -568,23 +568,23 @@ const EFFICIENCY_LAB_CSS = `
   gap: 4px;
   padding: 4px 8px;
   border-radius: 7px;
-  border: 1px solid var(--edge,#e1e4eb);
+  border: 1px solid var(--edge,var(--line,#e4dff0));
   background: var(--panel,#ffffff);
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
   font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
 }
 
 .wel-root .wel-chip-btn:hover {
-  border-color: var(--purple,#5854df);
-  color: var(--purple,#5854df);
+  border-color: var(--purple-solid,#a334fc);
+  color: var(--purple,#7214be);
 }
 
 .wel-run-list {
   display: flex;
   flex-direction: column;
-  border-top: 1px solid var(--edge,#e1e4eb);
+  border-top: 1px solid var(--edge,var(--line,#e4dff0));
 }
 
 .wel-run-row {
@@ -593,7 +593,7 @@ const EFFICIENCY_LAB_CSS = `
   align-items: center;
   gap: 10px;
   padding: 9px 2px;
-  border-bottom: 1px solid var(--edge,#e6e8f0);
+  border-bottom: 1px solid color-mix(in srgb,var(--edge,var(--line,#e4dff0)) 70%,transparent);
   font-size: 12px;
 }
 
@@ -608,15 +608,15 @@ const EFFICIENCY_LAB_CSS = `
   font-size: 11px;
   font-weight: 600;
   background: var(--panel,#ffffff);
-  border: 1px solid var(--edge,#e1e4eb);
-  color: var(--soft,#687085);
+  border: 1px solid var(--edge,var(--line,#e4dff0));
+  color: var(--soft,var(--muted,#5f5a75));
   white-space: nowrap;
 }
 
 .wel-period-current {
-  background: var(--lav,#edecfd);
+  background: var(--lav,#f2e7ff);
   border-color: transparent;
-  color: var(--purple,#5854df);
+  color: var(--purple,#7214be);
 }
 
 .wel-status-pill {
@@ -647,7 +647,7 @@ const EFFICIENCY_LAB_CSS = `
 
 .wel-status-cancelled {
   background: var(--wel-neutral-bg);
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
 }
 
 .wel-run-main {
@@ -656,7 +656,7 @@ const EFFICIENCY_LAB_CSS = `
 
 .wel-run-name {
   font-weight: 600;
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -664,7 +664,7 @@ const EFFICIENCY_LAB_CSS = `
 
 .wel-run-time {
   font-size: 11px;
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
   font-variant-numeric: tabular-nums;
 }
 
@@ -672,7 +672,7 @@ const EFFICIENCY_LAB_CSS = `
   text-align: right;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
 }
 
 .wel-root .wel-inspect-btn {
@@ -681,30 +681,30 @@ const EFFICIENCY_LAB_CSS = `
   gap: 3px;
   padding: 4px 8px;
   border-radius: 7px;
-  border: 1px solid var(--edge,#e1e4eb);
+  border: 1px solid var(--edge,var(--line,#e4dff0));
   background: var(--panel,#ffffff);
-  color: var(--purple,#5854df);
+  color: var(--purple,#7214be);
   font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
 }
 
 .wel-root .wel-inspect-btn:hover {
-  background: var(--lav,#edecfd);
+  background: var(--lav,#f2e7ff);
 }
 
 .wel-empty {
   padding: 24px 14px;
   text-align: center;
-  color: var(--soft,#687085);
-  border: 1px dashed var(--edge,#e1e4eb);
+  color: var(--soft,var(--muted,#5f5a75));
+  border: 1px dashed var(--edge,var(--line,#e4dff0));
   border-radius: 11px;
 }
 
 .wel-empty-title {
   margin: 0 0 4px;
   font-weight: 700;
-  color: var(--copy,#171928);
+  color: var(--copy,var(--ink,#110e1f));
   font-size: 13px;
 }
 
@@ -718,7 +718,7 @@ const EFFICIENCY_LAB_CSS = `
   align-items: flex-start;
   gap: 7px;
   font-size: 11.5px;
-  color: var(--soft,#687085);
+  color: var(--soft,var(--muted,#5f5a75));
   line-height: 1.45;
 }
 

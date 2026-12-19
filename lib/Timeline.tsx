@@ -4,7 +4,7 @@ import {ChevronLeft,ChevronRight,Clock3,Layers3,Waypoints,Orbit,GitFork,Network,
 import {fmt,compact,cap,clock,date,time,duration,label,model,groups,active} from './view'
 import type {Run} from './types'
 export function Provider({kind}:{kind:string}){return <span className={'provider '+kind}>{kind==='opus'?<span>✳</span>:kind==='astra'?<Orbit size={17}/>:<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden><path fill="currentColor" d="M8 0Q9 7 16 8Q9 9 8 16Q7 9 0 8Q7 7 8 0"/></svg>}</span>}
-const hues=['#a998ff','#62dac2','#7ebdff','#ffba81','#ec93cd','#99daf4','#d4e186']
+const hues=['#c683ff','#5dd9ad','#a36bff','#ffba81','#ec93cd','#df9dff','#d4e186']
 export default function Timeline({runs,inspect,launch,manager}:{runs:Run[],inspect:(id:string)=>void,launch:()=>void,manager:()=>void}){
  const [pinned,pin]=useState(()=>runs.some(active)?'':groups(runs).find(g=>g.length>1)?.[0].id||''),[mode,set]=useState('Time'),[now,tick]=useState(Date.now)
  useEffect(()=>{const t=setInterval(()=>tick(Date.now()),1000);return()=>clearInterval(t)},[])

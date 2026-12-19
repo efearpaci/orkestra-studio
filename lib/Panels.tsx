@@ -7,7 +7,7 @@ import {cap,clock,fmt} from './view'
 import type {Snapshot,Run,Meter} from './types'
 export function Limit({title,kind,five,week,at}:{title:string;kind:string;five?:Meter;week?:Meter;at?:number}){
  return <article className="limit"><div className="row"><Provider kind={kind}/><b>{title}</b></div>
- {([['5 hours',five],['Weekly',week]] as const).map(([k,v])=><div key={k} className="gauge" title={v?'Resets '+new Date(v.reset).toLocaleString():undefined}><div className="spread"><span>{k}</span><b>{v?v.remaining+'%':'—'}</b></div><div className="bar"><span style={{width:(v?.remaining||0)+'%',background:kind==='helium'?'#19a58d':'#7562ea'}}/></div></div>)}
+ {([['5 hours',five],['Weekly',week]] as const).map(([k,v])=><div key={k} className="gauge" title={v?'Resets '+new Date(v.reset).toLocaleString():undefined}><div className="spread"><span>{k}</span><b>{v?v.remaining+'%':'—'}</b></div><div className="bar"><span style={{width:(v?.remaining||0)+'%',background:kind==='helium'?'#a334fc':'#8d47ff'}}/></div></div>)}
  <small>{at?'Updated '+clock(at):'Waiting for usage data'}</small></article>
 }
 export function Usage({s,refresh}:{s:Snapshot;refresh:()=>void}){

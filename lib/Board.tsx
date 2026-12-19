@@ -96,35 +96,35 @@ const BOARD_CSS = `
 
 .okb-root {
   --okb-surface: var(--panel, #ffffff);
-  --okb-surface-subtle: var(--bg, #f6f7fb);
-  --okb-col-bg: #f1f2f9;
-  --okb-col-over: #eae6ff;
+  --okb-surface-subtle: var(--bg, #f7f5fc);
+  --okb-col-bg: #f1edf8;
+  --okb-col-over: #ebd8ff;
   --okb-card: var(--panel, #ffffff);
-  --okb-card-hover: #fbfaff;
-  --okb-ink: var(--ink, #191a2d);
-  --okb-muted: var(--muted, #6d7288);
-  --okb-line: var(--line, #e4e6ee);
-  --okb-line-strong: #cdd1e2;
-  --okb-accent: var(--purple, #5546d9);
-  --okb-accent-solid: #5546d9;
-  --okb-accent-hover: #4435c7;
-  --okb-accent-soft: var(--lav, #eeecff);
-  --okb-accent-line: #d4cdfd;
+  --okb-card-hover: #faf7ff;
+  --okb-ink: var(--ink, #110e1f);
+  --okb-muted: var(--muted, #5f5a75);
+  --okb-line: var(--line, #e4dff0);
+  --okb-line-strong: #cec4e3;
+  --okb-accent: var(--purple, #7214be);
+  --okb-accent-solid: var(--purple-solid, #a334fc);
+  --okb-accent-hover: var(--purple-hover, #841bdb);
+  --okb-accent-soft: var(--lav, #f2e7ff);
+  --okb-accent-line: var(--lav-border, #d7b4fa);
   --okb-accent-ink: #ffffff;
-  --okb-ok: #0f7657;
-  --okb-ok-soft: #e6f7f0;
+  --okb-ok: var(--ok, #127455);
+  --okb-ok-soft: var(--ok-bg, #e5f6ef);
   --okb-ok-line: #b7e6d5;
-  --okb-fail: #b42318;
-  --okb-fail-soft: #fef1ef;
-  --okb-fail-line: #f8c6c2;
-  --okb-warn: #9a5213;
-  --okb-warn-soft: #fff4e3;
-  --okb-warn-line: #f2cf9a;
-  --okb-neutral: #586077;
-  --okb-neutral-soft: #eef0f6;
-  --okb-neutral-line: #d8dcea;
-  --okb-shadow: 0 1px 2px rgba(25, 26, 45, 0.05);
-  --okb-shadow-hover: 0 4px 12px rgba(85, 70, 217, 0.1);
+  --okb-fail: var(--err, #a93226);
+  --okb-fail-soft: var(--err-bg, #fdeceb);
+  --okb-fail-line: #f2c2be;
+  --okb-warn: var(--warn, #925410);
+  --okb-warn-soft: var(--warn-bg, #fff3dc);
+  --okb-warn-line: #f0cd96;
+  --okb-neutral: #564f6e;
+  --okb-neutral-soft: #edeaf4;
+  --okb-neutral-line: #d6cee5;
+  --okb-shadow: 0 1px 2px rgba(17, 14, 31, 0.05);
+  --okb-shadow-hover: 0 4px 12px rgba(163, 52, 252, 0.14);
   --okb-display: var(--display, "Manrope Variable", "Manrope", sans-serif);
   --okb-sans: var(--sans, "Inter Variable", "Inter", system-ui, sans-serif);
 
@@ -141,36 +141,36 @@ const BOARD_CSS = `
 }
 
 [data-theme='dark'] .okb-root {
-  --okb-surface: var(--panel, #1b1e2b);
-  --okb-surface-subtle: var(--base, #11131d);
-  --okb-col-bg: #151824;
-  --okb-col-over: #292347;
-  --okb-card: #212536;
-  --okb-card-hover: #272c40;
-  --okb-ink: var(--copy, #eef0fc);
-  --okb-muted: var(--soft, #aab1c8);
-  --okb-line: var(--edge, #333747);
-  --okb-line-strong: #464c64;
-  --okb-accent: var(--purple, #b7acff);
-  --okb-accent-solid: #6854e8;
-  --okb-accent-hover: #7a68f0;
-  --okb-accent-soft: var(--lav, #342d59);
-  --okb-accent-line: #54478e;
+  --okb-surface: var(--panel, #131222);
+  --okb-surface-subtle: var(--base, #0c0c1a);
+  --okb-col-bg: #100f1e;
+  --okb-col-over: #24143a;
+  --okb-card: #181629;
+  --okb-card-hover: #211d36;
+  --okb-ink: var(--copy, #f2effa);
+  --okb-muted: var(--soft, #a8a2be);
+  --okb-line: var(--edge, #28233f);
+  --okb-line-strong: #3b315d;
+  --okb-accent: var(--purple, #cb8cff);
+  --okb-accent-solid: var(--purple-solid, #a334fc);
+  --okb-accent-hover: var(--purple-hover, #821ad9);
+  --okb-accent-soft: var(--lav, #24143a);
+  --okb-accent-line: var(--lav-border, #4d287a);
   --okb-accent-ink: #ffffff;
-  --okb-ok: #7de2c1;
-  --okb-ok-soft: #173830;
-  --okb-ok-line: #285f50;
-  --okb-fail: #ff9c95;
-  --okb-fail-soft: #3d1f24;
-  --okb-fail-line: #6d3139;
-  --okb-warn: #f7c27c;
-  --okb-warn-soft: #3a2b18;
-  --okb-warn-line: #6a4d26;
-  --okb-neutral: #c0c6da;
-  --okb-neutral-soft: #282d3f;
-  --okb-neutral-line: #3d435a;
-  --okb-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --okb-shadow-hover: 0 6px 16px rgba(0, 0, 0, 0.36);
+  --okb-ok: var(--ok, #5dd9ad);
+  --okb-ok-soft: var(--ok-bg, #102a24);
+  --okb-ok-line: #1f5446;
+  --okb-fail: var(--err, #f58a8a);
+  --okb-fail-soft: var(--err-bg, #33181e);
+  --okb-fail-line: #612b38;
+  --okb-warn: var(--warn, #f2ba5c);
+  --okb-warn-soft: var(--warn-bg, #2c2010);
+  --okb-warn-line: #5c421d;
+  --okb-neutral: #bdb6d4;
+  --okb-neutral-soft: #201c34;
+  --okb-neutral-line: #342c50;
+  --okb-shadow: 0 1px 2px rgba(0, 0, 0, 0.34);
+  --okb-shadow-hover: 0 6px 16px rgba(7, 6, 17, 0.48);
 }
 
 .okb-root button {
@@ -1222,11 +1222,11 @@ const BOARD_CSS = `
   border-radius: 15px;
   background: var(--okb-surface);
   color: var(--okb-ink);
-  box-shadow: 0 22px 58px rgba(15, 16, 36, 0.28);
+  box-shadow: 0 22px 58px rgba(7, 6, 17, 0.42);
 }
 
 .okb-root .okb-dialog::backdrop {
-  background: rgba(15, 16, 36, 0.45);
+  background: rgba(12, 12, 26, 0.58);
   backdrop-filter: blur(2px);
 }
 

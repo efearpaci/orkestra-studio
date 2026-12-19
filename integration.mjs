@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
@@ -128,8 +128,75 @@ function assertRejected(status) {
   assert.ok(status === 400 || status === 403, `Expected 400 or 403, got ${status}`);
 }
 
+const WIN_SYSTEM_ROOTS = /^(windows|system32|syswow64|program files(?: \(x86\))?|programdata|system volume information|\$recycle\.bin|\$winreagent|recovery|boot|efi|perflogs|config\.msi|msocache|onedrivetemp|windows\.old|users|documents and settings|application data|local settings|appdata|library|system|applications)$/i;
+const BLOCKED_SEG = /^(library|appdata|application data|local settings|\$recycle\.bin|system volume information|msocache|config\.msi)$/i;
+const POSIX_SYSTEM_ROOTS = /^(system|library|applications|bin|sbin|usr|etc|dev|proc|sys|boot|root|run|lib|lib32|lib64|libx32|snap|cores|network|lost\+found|users|home|windows|programdata|program files(?: \(x86\))?|system32|syswow64)$/i;
+const MOUNT_BLOCKED_ROOTS = /^(system|library|applications|windows|system32|syswow64|programdata|program files(?: \(x86\))?|users|home|etc|usr|bin|sbin|dev|proc|sys|boot|root|run|var|private|tmp|lib|lib64|cores|network|recovery|efi|perflogs|documents and settings|application data|local settings|appdata|\$recycle\.bin|system volume information|msocache|config\.msi)$/i;
+const OPT_BLOCKED = /^(homebrew|local|x11)$/i;
+
+function isOutsideHome(realHome, target) {
+  const norm = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+  const h = norm(realHome);
+  const t = norm(target);
+  const overlaps = (rel) => !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
+  return !overlaps(relative(h, t)) && !overlaps(relative(t, h));
+}
+
+function isAllowedExternalPath(realHome, target) {
+  const abs = resolve(target);
+  if (!isOutsideHome(realHome, abs)) return false;
+  const parts = (process.platform === 'win32' ? abs.slice(3).split('\\') : abs.slice(1).split('/')).filter(Boolean);
+  if (parts.length === 0) return false;
+  if (parts.some((x) => !x || x === '.' || x === '..' || x.startsWith('.') || BLOCKED_SEG.test(x))) return false;
+  const lower = parts.map((x) => x.toLowerCase());
+  if (process.platform === 'win32') return !WIN_SYSTEM_ROOTS.test(lower[0]);
+  if (lower[0] === 'private') {
+    return (
+      (lower.length >= 3 && lower[1] === 'tmp') ||
+      (lower.length >= 4 && lower[1] === 'var' && lower[2] === 'tmp') ||
+      (lower.length >= 7 && lower[1] === 'var' && lower[2] === 'folders')
+    );
+  }
+  if (lower[0] === 'var') {
+    return (lower.length >= 3 && lower[1] === 'tmp') || (lower.length >= 6 && lower[1] === 'folders');
+  }
+  if (lower[0] === 'tmp') return lower.length >= 2;
+  if (lower[0] === 'volumes' || lower[0] === 'mnt' || lower[0] === 'media') {
+    return lower.length >= 3 && !MOUNT_BLOCKED_ROOTS.test(lower[2]);
+  }
+  if (lower[0] === 'opt') return lower.length >= 2 && !OPT_BLOCKED.test(lower[1]);
+  return !POSIX_SYSTEM_ROOTS.test(lower[0]);
+}
+
+async function createAllowedTempBase(prefix) {
+  const realHome = await realpath(homedir());
+  const rawCandidates = [tmpdir(), process.env.RUNNER_TEMP, process.env.GITHUB_WORKSPACE, process.cwd()];
+  const seen = new Set();
+  for (const dir of rawCandidates) {
+    if (!dir) continue;
+    let realDir;
+    try {
+      realDir = await realpath(dir);
+    } catch {
+      continue;
+    }
+    const key = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const probe = join(realDir, `${prefix}probe`, 'ext-browse', 'alpha-app');
+    if (!isAllowedExternalPath(realHome, probe)) continue;
+    try {
+      const created = await mkdtemp(join(realDir, prefix));
+      return await realpath(created);
+    } catch {
+      continue;
+    }
+  }
+  throw new Error(`No allowed external temp directory found outside home (${realHome})`);
+}
+
 test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
-  const baseTmp = await mkdtemp(join(tmpdir(), 'orkestra-studio-'));
+  const baseTmp = await createAllowedTempBase('orkestra-studio-');
   const dataDir = resolve(baseTmp, 'data');
   let port = await getFreePort();
   let base = `http://127.0.0.1:${port}`;
@@ -267,14 +334,10 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     assertRejected((await post(base, { action: 'project', name: 'OverlapBase', path: baseTmp })).status);
     // Exact match on an existing managed project reuses it instead of duplicating
     const exactReuseRes = await post(base, { action: 'project', name: 'OverlapExact', path: project.path });
-    if (process.platform === 'win32') {
-      assertRejected(exactReuseRes.status);
-    } else {
-      assert.equal(exactReuseRes.status, 200);
-      const exactReuse = await exactReuseRes.json();
-      assert.equal(exactReuse.id, project.id);
-      assert.equal(exactReuse.reused, true);
-    }
+    assert.equal(exactReuseRes.status, 200);
+    const exactReuse = await exactReuseRes.json();
+    assert.equal(exactReuse.id, project.id);
+    assert.equal(exactReuse.reused, true);
 
     // Guarded listDirs rejects missing header, cross-origin, UNC, symlinks, and system paths
     const listNoHeader = await fetch(`${base}/api/studio`, {
@@ -286,7 +349,10 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     assertRejected((await post(base, { action: 'listDirs' }, { origin: 'https://evil.example' })).status);
     assertRejected((await post(base, { action: 'listDirs', path: '\\\\server\\share\\proj' })).status);
     assertRejected((await post(base, { action: 'listDirs', path: '//server/share/proj' })).status);
-    if (process.platform !== 'win32') {
+    if (process.platform === 'win32') {
+      assertRejected((await post(base, { action: 'listDirs', path: 'C:\\Windows' })).status);
+      assertRejected((await post(base, { action: 'project', name: 'WinDir', path: 'C:\\Windows' })).status);
+    } else {
       assertRejected((await post(base, { action: 'listDirs', path: '/etc' })).status);
     }
 
@@ -312,9 +378,16 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     let symlinkCreated = false;
     const extLink = resolve(extParent, 'link-out');
     try {
-      await symlink(extOther, extLink);
+      await symlink(extOther, extLink, process.platform === 'win32' ? 'dir' : undefined);
       symlinkCreated = true;
-    } catch {}
+    } catch {
+      if (process.platform === 'win32') {
+        try {
+          await symlink(extOther, extLink, 'junction');
+          symlinkCreated = true;
+        } catch {}
+      }
+    }
 
     const listExtRes = await post(base, { action: 'listDirs', path: extParent });
     assert.equal(listExtRes.status, 200);
@@ -330,7 +403,7 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     assert.equal(createExtRes.status, 200);
     const extProject = await createExtRes.json();
     assert.equal(extProject.path, realExtProj);
-    assert.equal(extProject.path.startsWith(realHome + sep), false, 'External test project should be outside home');
+    assert.equal(isOutsideHome(realHome, extProject.path), true, 'External test project should be outside home');
 
     // Exact folder reuse returns existing project without duplicating
     const reuseRes = await post(base, { action: 'project', name: 'IgnoredDuplicateName', path: extProj });

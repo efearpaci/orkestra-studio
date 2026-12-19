@@ -89,17 +89,14 @@ export default function Studio(){
  const [error,fail]=useState('')
  const [pair,compare]=useState('')
  const [ack,read]=useState<string[]>([])
- const [dark,theme]=useState(false)
+ const [dark,theme]=useState(true)
  const [expanded,expand]=useState(false)
  const [more,tools]=useState(false)
  const [targetSession,setTargetSession]=useState('')
  const [startNewKey,setStartNewKey]=useState(0)
 
  useEffect(()=>{
-  theme(
-   localStorage.getItem('theme')==='dark'||
-   (!localStorage.getItem('theme')&&matchMedia('(prefers-color-scheme: dark)').matches),
-  )
+  theme(localStorage.getItem('theme')!=='light')
  },[])
  useEffect(()=>{document.documentElement.dataset.theme=dark?'dark':'light'},[dark])
 
