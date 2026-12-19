@@ -12,7 +12,9 @@ import {
   Folder,
   Inbox,
   Search,
+  Star,
   Terminal,
+  Trash2,
   X,
 } from 'lucide-react'
 import { Provider } from './Timeline'
@@ -40,6 +42,7 @@ const GROUP_PAGE_SIZE = 12
 const OVERVIEW_MAX_RUNS = 5
 const OVERVIEW_MAX_GROUPS = 3
 const DEFAULT_OPEN_GROUPS = 2
+const PINNED_GROUP_KEY = '__pinned__'
 
 export interface RunGroup {
   key: string
@@ -59,6 +62,13 @@ export interface RunGroup {
 function runRecency(r: Run): number {
   const act = activityTime(r)
   return act > r.start ? act : r.start
+}
+
+export function selectPinnedRuns(runs: Run[], pinned?: ReadonlySet<string>): Run[] {
+  if (!pinned || pinned.size === 0) return []
+  return runs
+    .filter((r) => pinned.has(r.id))
+    .sort((a, b) => (b.start !== a.start ? b.start - a.start : b.id.localeCompare(a.id)))
 }
 
 export function sortRunsActiveFirst(runs: Run[]): Run[] {
@@ -231,18 +241,28 @@ export default function RunGroups({
   inspect,
   more,
   projects,
+  pinned,
+  onPin,
+  onRemove,
 }: {
   runs: Run[]
   inspect: (id: string) => void
   more?: () => void
   projects: Snapshot['projects']
+  pinned?: ReadonlySet<string>
+  onPin?: (id: string, pinned: boolean) => void
+  onRemove?: (id: string) => Promise<void> | void
 }) {
   const uid = useId()
   const isOverview = Boolean(more)
+  const showActions = Boolean(onPin || onRemove)
   const [status, setStatus] = useState('all')
   const [query, setQuery] = useState('')
   const [toggles, setToggles] = useState<Record<string, boolean>>({})
   const [limits, setLimits] = useState<Record<string, number>>({})
+  const [confirmKey, setConfirmKey] = useState('')
+  const [removingId, setRemovingId] = useState('')
+  const [removeError, setRemoveError] = useState('')
   const [now, setNow] = useState(() => Date.now())
 
   const hasLive = useMemo(() => runs.some(active), [runs])
@@ -256,6 +276,20 @@ export default function RunGroups({
     () => (isOverview ? runs : filterRuns(runs, projects, query, status)),
     [isOverview, runs, projects, query, status],
   )
+  const pinnedRuns = useMemo(
+    () => selectPinnedRuns(filtered, pinned),
+    [filtered, pinned],
+  )
+  const pinnedStats = useMemo(() => {
+    let tokens = 0
+    let latest = 0
+    for (const r of pinnedRuns) {
+      tokens += r.usage.total
+      const rec = runRecency(r)
+      if (rec > latest) latest = rec
+    }
+    return { tokens, latest }
+  }, [pinnedRuns])
   const grouped = useMemo(
     () => groupRunsByProject(filtered, projects),
     [filtered, projects],
@@ -273,6 +307,13 @@ export default function RunGroups({
     [filtered],
   )
 
+  function isPinnedExpanded(): boolean {
+    if (Object.prototype.hasOwnProperty.call(toggles, PINNED_GROUP_KEY)) {
+      return Boolean(toggles[PINNED_GROUP_KEY])
+    }
+    return true
+  }
+
   function isExpanded(group: RunGroup, index: number): boolean {
     if (Object.prototype.hasOwnProperty.call(toggles, group.key)) {
       return Boolean(toggles[group.key])
@@ -286,12 +327,18 @@ export default function RunGroups({
     setToggles((prev) => ({ ...prev, [key]: !current }))
   }
 
+  const allGroupKeys = useMemo(
+    () => (pinnedRuns.length > 0 ? [PINNED_GROUP_KEY, ...grouped.map((g) => g.key)] : grouped.map((g) => g.key)),
+    [pinnedRuns.length, grouped],
+  )
   const allExpanded =
-    grouped.length > 0 && grouped.every((g, i) => isExpanded(g, i))
+    allGroupKeys.length > 0 &&
+    (pinnedRuns.length === 0 || isPinnedExpanded()) &&
+    grouped.every((g, i) => isExpanded(g, i))
 
   function setAllGroups(open: boolean) {
     const next: Record<string, boolean> = {}
-    for (const g of grouped) next[g.key] = open
+    for (const k of allGroupKeys) next[k] = open
     setToggles(next)
   }
 
@@ -301,7 +348,7 @@ export default function RunGroups({
     setToggles({})
   }
 
-  function renderRunRow(r: Run, compactRow: boolean) {
+  function renderRunRow(r: Run, compactRow: boolean, scopeKey: string) {
     const title = label(r)
     const ts = runRecency(r)
     const fullTime = ts > 0 ? `${date(ts)} at ${clock(ts)}` : ''
@@ -311,79 +358,262 @@ export default function RunGroups({
     const tokText = r.usage.total > 0 ? compact(r.usage.total) : '—'
     const tokTitle = r.usage.total > 0 ? `${fmt(r.usage.total)} tokens` : undefined
     const isRunActive = active(r)
+    const isPinned = Boolean(pinned?.has(r.id))
+    const canRemove = Boolean(onRemove) && !isRunActive
+    const rowKey = `${scopeKey}:${r.id}`
+    const confirming = confirmKey === rowKey && canRemove
+    const isRemoving = removingId === r.id
 
     return (
-      <button
+      <div
         key={r.id}
-        type="button"
-        className={compactRow ? 'rg-row rg-row-compact' : 'rg-row'}
-        onClick={() => inspect(r.id)}
-        title={fullTime || undefined}
+        className={[
+          'rg-row',
+          compactRow ? 'rg-row-compact' : '',
+          confirming ? 'is-confirming' : '',
+        ].filter(Boolean).join(' ')}
       >
-        <span className="rg-main">
-          <span className="rg-prov">
-            <Provider kind={r.model} />
-          </span>
-          <span className="rg-text">
-            <span className="rg-title-line">
-              <span className="rg-title">{title}</span>
+        <button
+          type="button"
+          className="rg-row-btn"
+          onClick={() => inspect(r.id)}
+          title={fullTime || undefined}
+        >
+          <span className="rg-main">
+            <span className="rg-prov">
+              <Provider kind={r.model} />
             </span>
-            <span className="rg-meta">
-              <span>
-                {model(r)} {cap(r.effort)}
+            <span className="rg-text">
+              <span className="rg-title-line">
+                <span className="rg-title">{title}</span>
               </span>
-              <span className={compactRow ? 'rg-dot' : 'rg-dot rg-meta-time-sep'} aria-hidden="true">
-                ·
+              <span className="rg-meta">
+                <span>
+                  {model(r)} {cap(r.effort)}
+                </span>
+                <span className={compactRow ? 'rg-dot' : 'rg-dot rg-meta-time-sep'} aria-hidden="true">
+                  ·
+                </span>
+                <span
+                  className={compactRow ? 'rg-stamp' : 'rg-stamp rg-meta-time'}
+                  title={fullTime || undefined}
+                >
+                  {relTime}
+                </span>
+                {!compactRow && (
+                  <span className="rg-mobile-stats">
+                    <span className="rg-dot" aria-hidden="true">
+                      ·
+                    </span>
+                    <span>{tokText === '—' ? durText : `${tokText} tok`}</span>
+                  </span>
+                )}
               </span>
-              <span
-                className={compactRow ? 'rg-stamp' : 'rg-stamp rg-meta-time'}
-                title={fullTime || undefined}
-              >
+            </span>
+          </span>
+
+          <span className={`pill rg-pill ${r.status}`}>
+            {isRunActive ? (
+              <CircleDashed className={r.status === 'running' ? 'rg-spin' : undefined} aria-hidden="true" />
+            ) : r.status === 'success' ? (
+              <Check aria-hidden="true" />
+            ) : (
+              <AlertCircle aria-hidden="true" />
+            )}
+            {statuses[r.status]}
+          </span>
+
+          {!compactRow && (
+            <>
+              <span className="rg-num rg-col-tok" title={tokTitle}>
+                {tokText}
+              </span>
+              <span className="rg-num rg-col-dur">{durText}</span>
+              <span className="rg-num rg-col-time" title={fullTime || undefined}>
                 {relTime}
               </span>
-              {!compactRow && (
-                <span className="rg-mobile-stats">
-                  <span className="rg-dot" aria-hidden="true">
-                    ·
-                  </span>
-                  <span>{tokText === '—' ? durText : `${tokText} tok`}</span>
-                </span>
-              )}
-            </span>
-          </span>
-        </span>
-
-        <span className={`pill rg-pill ${r.status}`}>
-          {isRunActive ? (
-            <CircleDashed className={r.status === 'running' ? 'rg-spin' : undefined} aria-hidden="true" />
-          ) : r.status === 'success' ? (
-            <Check aria-hidden="true" />
-          ) : (
-            <AlertCircle aria-hidden="true" />
+            </>
           )}
-          {statuses[r.status]}
-        </span>
 
-        {!compactRow && (
-          <>
-            <span className="rg-num rg-col-tok" title={tokTitle}>
-              {tokText}
-            </span>
-            <span className="rg-num rg-col-dur">{durText}</span>
-            <span className="rg-num rg-col-time" title={fullTime || undefined}>
-              {relTime}
-            </span>
-          </>
+          <ChevronRight className="rg-chev-right" size={15} aria-hidden="true" />
+        </button>
+
+        {showActions && (
+          <div className="run-actions">
+            {confirming ? (
+              <div
+                className="run-remove-confirm"
+                role="group"
+                aria-label="Confirm remove run"
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setConfirmKey('')
+                    setRemoveError('')
+                  }
+                }}
+              >
+                <span>Remove?</span>
+                <button
+                  type="button"
+                  className="run-confirm-yes"
+                  disabled={isRemoving}
+                  onClick={async () => {
+                    if (!onRemove) return
+                    setRemovingId(r.id)
+                    setRemoveError('')
+                    try {
+                      await onRemove(r.id)
+                      setConfirmKey('')
+                    } catch (err) {
+                      setRemoveError(err instanceof Error ? err.message : 'Could not remove run.')
+                    } finally {
+                      setRemovingId('')
+                    }
+                  }}
+                >
+                  {isRemoving ? 'Removing…' : 'Confirm'}
+                </button>
+                <button
+                  type="button"
+                  className="run-confirm-no"
+                  disabled={isRemoving}
+                  onClick={() => {
+                    setConfirmKey('')
+                    setRemoveError('')
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <>
+                {onPin && (
+                  <button
+                    type="button"
+                    className={isPinned ? 'run-pin is-pinned' : 'run-pin'}
+                    aria-pressed={isPinned}
+                    aria-label={isPinned ? 'Unpin run' : 'Pin run'}
+                    title={isPinned ? 'Unpin run' : 'Pin run'}
+                    onClick={() => onPin(r.id, !isPinned)}
+                  >
+                    <Star size={14} fill={isPinned ? 'currentColor' : 'none'} aria-hidden="true" />
+                  </button>
+                )}
+                {canRemove && (
+                  <button
+                    type="button"
+                    className="run-remove"
+                    aria-label="Remove run"
+                    title="Remove run"
+                    onClick={() => {
+                      setRemoveError('')
+                      setConfirmKey(rowKey)
+                    }}
+                  >
+                    <Trash2 size={14} aria-hidden="true" />
+                  </button>
+                )}
+              </>
+            )}
+          </div>
         )}
 
-        <ChevronRight className="rg-chev-right" size={15} aria-hidden="true" />
-      </button>
+        {confirming && removeError && (
+          <p className="run-remove-error" role="alert">
+            {removeError}
+          </p>
+        )}
+      </div>
+    )
+  }
+
+  function renderPinnedGroup(compactGroup: boolean) {
+    if (pinnedRuns.length === 0) return null
+    const open = isPinnedExpanded()
+    const headId = safeDomId(`${uid}-${compactGroup ? 'ov-' : ''}h`, PINNED_GROUP_KEY)
+    const panelId = safeDomId(`${uid}-${compactGroup ? 'ov-' : ''}p`, PINNED_GROUP_KEY)
+    const limit = compactGroup ? pinnedRuns.length : (limits[PINNED_GROUP_KEY] ?? GROUP_PAGE_SIZE)
+    const visibleRuns = pinnedRuns.slice(0, limit)
+    const remaining = pinnedRuns.length - visibleRuns.length
+
+    return (
+      <div key={PINNED_GROUP_KEY} className="rg-group rg-group-pinned">
+        <button
+          type="button"
+          id={headId}
+          className={compactGroup ? 'rg-group-btn rg-group-btn-compact' : 'rg-group-btn'}
+          aria-expanded={open}
+          aria-controls={panelId}
+          onClick={() => toggleGroup(PINNED_GROUP_KEY, open)}
+        >
+          <ChevronDown
+            className={open ? 'rg-arrow rg-arrow-open' : 'rg-arrow'}
+            size={compactGroup ? 14 : 15}
+            aria-hidden="true"
+          />
+          <span className="rg-folder rg-folder-pinned" aria-hidden="true">
+            <Star size={compactGroup ? 13 : 14} fill="currentColor" />
+          </span>
+          <span className="rg-group-name">Pinned</span>
+          <span className="rg-count" aria-label={`${pinnedRuns.length} pinned runs`}>
+            {pinnedRuns.length}
+          </span>
+          <span className="rg-group-right">
+            {!compactGroup && pinnedStats.tokens > 0 && (
+              <span className="rg-group-tok" title={`${fmt(pinnedStats.tokens)} total tokens`}>
+                {compact(pinnedStats.tokens)} tok
+              </span>
+            )}
+            <span
+              className="rg-group-time"
+              title={pinnedStats.latest > 0 ? `${date(pinnedStats.latest)} at ${clock(pinnedStats.latest)}` : undefined}
+            >
+              {!compactGroup && <Clock3 size={12} aria-hidden="true" />}
+              {relativeStamp(pinnedStats.latest, now)}
+            </span>
+          </span>
+        </button>
+        {open && (
+          <div id={panelId} role="region" aria-labelledby={headId} className="rg-list">
+            {!compactGroup && (
+              <div className="rg-cols-head" aria-hidden="true">
+                <span>Task</span>
+                <span>Status</span>
+                <span className="rg-num">Tokens</span>
+                <span className="rg-num">Duration</span>
+                <span className="rg-num">Activity</span>
+                <span />
+              </div>
+            )}
+            {visibleRuns.map((r) => renderRunRow(r, compactGroup, PINNED_GROUP_KEY))}
+            {!compactGroup && remaining > 0 && (
+              <button
+                type="button"
+                className="rg-show-more"
+                onClick={() =>
+                  setLimits((prev) => ({
+                    ...prev,
+                    [PINNED_GROUP_KEY]: limit + GROUP_PAGE_SIZE,
+                  }))
+                }
+              >
+                Show {Math.min(remaining, GROUP_PAGE_SIZE)} more in Pinned ({remaining} remaining)
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     )
   }
 
   return (
     <section
-      className={isOverview ? 'surface rg-root rg-overview' : 'surface rg-root'}
+      className={[
+        'surface',
+        'rg-root',
+        isOverview ? 'rg-overview' : '',
+        showActions ? 'rg-has-actions' : '',
+      ].filter(Boolean).join(' ')}
       aria-label={isOverview ? 'Recent runs summary' : 'Grouped run history'}
     >
       <style>{RUN_GROUPS_CSS}</style>
@@ -412,7 +642,7 @@ export default function RunGroups({
             View all <ArrowUpRight size={15} aria-hidden="true" />
           </button>
         ) : (
-          grouped.length > 1 && (
+          allGroupKeys.length > 1 && (
             <button
               type="button"
               className="rg-link-btn"
@@ -465,6 +695,7 @@ export default function RunGroups({
       {isOverview ? (
         overview && overview.items.length > 0 ? (
           <div className="rg-groups rg-groups-compact">
+            {renderPinnedGroup(true)}
             {overview.items.map(({ group, shown }, index) => {
               const open = isExpanded(group, index)
               const headId = safeDomId(`${uid}-ov-h`, group.key)
@@ -502,7 +733,7 @@ export default function RunGroups({
                   </button>
                   {open && (
                     <div id={panelId} role="region" aria-labelledby={headId} className="rg-list">
-                      {shown.map((r) => renderRunRow(r, true))}
+                      {shown.map((r) => renderRunRow(r, true, group.key))}
                     </div>
                   )}
                 </div>
@@ -522,6 +753,7 @@ export default function RunGroups({
         )
       ) : grouped.length > 0 ? (
         <div className="rg-groups">
+          {renderPinnedGroup(false)}
           {grouped.map((group, index) => {
             const open = isExpanded(group, index)
             const headId = safeDomId(`${uid}-h`, group.key)
@@ -590,7 +822,7 @@ export default function RunGroups({
                       <span className="rg-num">Activity</span>
                       <span />
                     </div>
-                    {visibleRuns.map((r) => renderRunRow(r, false))}
+                    {visibleRuns.map((r) => renderRunRow(r, false, group.key))}
                     {remaining > 0 && (
                       <button
                         type="button"
@@ -771,6 +1003,12 @@ const RUN_GROUPS_CSS = `
 .rg-group-active {
   border-color: color-mix(in srgb, var(--purple) 36%, var(--line));
 }
+.rg-group-pinned {
+  border-color: var(--lav-border, color-mix(in srgb, var(--purple) 36%, var(--line)));
+}
+.rg-group-pinned > .rg-group-btn {
+  background: color-mix(in srgb, var(--lav) 45%, var(--panel, #fff));
+}
 .rg-group-btn {
   width: 100%;
   display: flex;
@@ -809,6 +1047,10 @@ const RUN_GROUPS_CSS = `
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  background: var(--lav);
+  color: var(--purple);
+}
+.rg-folder-pinned {
   background: var(--lav);
   color: var(--purple);
 }
@@ -883,18 +1125,36 @@ const RUN_GROUPS_CSS = `
   background: color-mix(in srgb, var(--bg) 42%, transparent);
   border-bottom: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
 }
+.rg-has-actions .rg-cols-head {
+  padding-right: 76px;
+}
 .rg-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 68%, transparent);
+  transition: background 0.12s ease;
+  min-width: 0;
+}
+.rg-row.is-confirming {
+  flex-wrap: wrap;
+}
+.rg-row-btn {
+  flex: 1 1 0;
+  min-width: 0;
   display: grid;
   grid-template-columns: minmax(180px, 1fr) 104px 74px 72px 92px 16px;
   gap: 10px;
   align-items: center;
-  width: 100%;
-  padding: 9px 12px;
+  padding: 0;
   text-align: left;
   font-size: 13px;
-  border-top: 1px solid color-mix(in srgb, var(--line) 68%, transparent);
-  transition: background 0.12s ease;
-  min-width: 0;
+  border-radius: 6px;
+}
+.rg-row.is-confirming > .rg-row-btn {
+  flex: 1 1 180px;
 }
 .rg-cols-head + .rg-row,
 .rg-list > .rg-row:first-child {
@@ -904,8 +1164,11 @@ const RUN_GROUPS_CSS = `
   background: color-mix(in srgb, var(--lav) 45%, transparent);
 }
 .rg-row-compact {
-  grid-template-columns: minmax(120px, 1fr) auto 14px;
   padding: 7px 10px;
+  gap: 6px;
+}
+.rg-row-compact > .rg-row-btn {
+  grid-template-columns: minmax(120px, 1fr) auto 14px;
   gap: 8px;
 }
 .rg-main {
@@ -1047,7 +1310,8 @@ const RUN_GROUPS_CSS = `
   background: var(--panel, #131222);
   border-color: var(--line, #28233f);
 }
-[data-theme='dark'] .rg-group-active {
+[data-theme='dark'] .rg-group-active,
+[data-theme='dark'] .rg-group-pinned {
   border-color: var(--lav-border, #4d287a);
 }
 [data-theme='dark'] .rg-group-btn {
@@ -1056,10 +1320,15 @@ const RUN_GROUPS_CSS = `
 [data-theme='dark'] .rg-group-btn:hover {
   background: #211d36;
 }
-[data-theme='dark'] .rg-group-active > .rg-group-btn {
+[data-theme='dark'] .rg-group-active > .rg-group-btn,
+[data-theme='dark'] .rg-group-pinned > .rg-group-btn {
   background: var(--lav, #24143a);
 }
-[data-theme='dark'] .rg-folder-folder,
+[data-theme='dark'] .rg-folder-pinned {
+  background: var(--lav);
+  color: var(--purple);
+}
+.rg-folder-folder,
 [data-theme='dark'] .rg-folder-external {
   background: #221d36;
   color: var(--muted);
@@ -1113,7 +1382,7 @@ const RUN_GROUPS_CSS = `
 
 @media (max-width: 860px) {
   .rg-cols-head,
-  .rg-row:not(.rg-row-compact) {
+  .rg-row:not(.rg-row-compact) > .rg-row-btn {
     grid-template-columns: minmax(150px, 1fr) 98px 70px 68px 14px;
   }
   .rg-cols-head > span:nth-child(5),
@@ -1159,8 +1428,11 @@ const RUN_GROUPS_CSS = `
     display: none;
   }
   .rg-row:not(.rg-row-compact) {
-    grid-template-columns: minmax(0, 1fr) auto 14px;
     padding: 9px 10px;
+    gap: 6px;
+  }
+  .rg-row:not(.rg-row-compact) > .rg-row-btn {
+    grid-template-columns: minmax(0, 1fr) auto 14px;
     gap: 7px;
   }
   .rg-col-tok,

@@ -30,7 +30,8 @@ import type {Snapshot} from '../lib/types'
 import {active,api,cap,label,model} from '../lib/view'
 import Timeline,{Provider} from '../lib/Timeline'
 import {Dialog,Inspector,Launch,ProjectForm,type Draft} from '../lib/Dialogs'
-import {Memory,Runs,Settings,Usage} from '../lib/Panels'
+import {Memory,Settings,Usage} from '../lib/Panels'
+import RunGroups from '../lib/RunGroups'
 import Analytics from '../lib/Analytics'
 import Board from '../lib/Board'
 import Compare from '../lib/Compare'
@@ -201,6 +202,9 @@ export default function Studio(){
  const allWorking=s.sessions.filter(x=>x.status==='running').length
  const paused=isPausedConfig(s.config)
  const conn=computeConnectionState({live,error,lastSync,now})
+ const pinnedRuns=new Set(s.config.pinnedRuns||[])
+ const pinRun=(id:string,pinned:boolean)=>{void send({action:'runPin',id,pinned}).catch(e=>fail(e instanceof Error?e.message:'Could not update pinned run.'))}
+ const removeRun=async(id:string)=>{await send({action:'runRemove',id});inspect(cur=>cur===id?'':cur)}
  const matched=allRuns.filter(r=>[r.name,label(r),model(r),r.effort,r.status,projectLabelForRun(r,s.projects)].join(' ').toLowerCase().includes(q.toLowerCase()))
 
  const add=()=>launch({project:target})
@@ -324,12 +328,12 @@ export default function Studio(){
     </button>
     {expanded&&<Timeline key={project} runs={runs} inspect={inspect} launch={add} manager={manage}/>}
     <div className="lower">
-     <Runs runs={runs} inspect={inspect} projects={s.projects} more={()=>go(1)}/>
+     <RunGroups runs={runs} inspect={inspect} projects={s.projects} pinned={pinnedRuns} onPin={pinRun} onRemove={removeRun} more={()=>go(1)}/>
      <Usage s={s} refresh={()=>void send({action:'refresh'})}/>
     </div>
    </>}
 
-   {page===1&&<Runs projects={s.projects} runs={runs} inspect={inspect}/>}
+   {page===1&&<RunGroups projects={s.projects} runs={runs} inspect={inspect} pinned={pinnedRuns} onPin={pinRun} onRemove={removeRun}/>}
 
    {page===2&&<>
     <div className="spread sub">
@@ -340,7 +344,7 @@ export default function Studio(){
       localStorage.setItem('ack',JSON.stringify(ids))
      }}><CheckCheck/>{attention.length?'Acknowledge all':'Show acknowledged'}</button>
     </div>
-    <Runs projects={s.projects} runs={attention} inspect={inspect}/>
+    <RunGroups projects={s.projects} runs={attention} inspect={inspect} pinned={pinnedRuns} onPin={pinRun} onRemove={removeRun}/>
    </>}
 
    {page===3&&<Compare runs={runs} initial={pair}/>}

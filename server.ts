@@ -150,7 +150,9 @@ async function sync(){
   ])
   let changed=JSON.stringify([astra,lessons])!==JSON.stringify([snap.astra,snap.lessons])
   snap.astra=astra;snap.lessons=lessons
+  const hiddenRunIds=new Set(state.config.hiddenRuns||[])
   for(const r of runs){
+   if(hiddenRunIds.has(r.id))continue
    const old=state.runs.find(x=>x.id===r.id)
    if(old&&old.source!=='external')continue
    const mapped=mapExternalRun(r)
@@ -162,6 +164,7 @@ async function sync(){
    }
   }
   for(const r of engineRuns){
+   if(hiddenRunIds.has(r.id))continue
    const old=state.runs.find(x=>x.id===r.id)
    if(old&&old.source!=='external')continue
    if(!old||JSON.stringify(old)!==JSON.stringify(r)){
@@ -477,11 +480,37 @@ async function change(b:any):Promise<any>{
   startTurn(s,p.path,field(b.text,12000));break
  }
  case 'sessionStop':{const s=state.sessions.find(x=>x.id===b.id);check(s&&running.has(s.id),'This manager is not working.');running.get(s.id)!.cancel();break}
+ case 'runPin':{
+  check(typeof b.id==='string'&&b.id.trim()&&typeof b.pinned==='boolean','Invalid pin request.')
+  const run=state.runs.find(r=>r.id===b.id);check(run,'Run not found.')
+  const prev=[...new Set((state.config.pinnedRuns||[]).filter(id=>typeof id==='string'&&id!==b.id))]
+  const pinnedRuns=b.pinned?[...prev,b.id].slice(-500):prev.slice(-500)
+  const c={...state.config,pinnedRuns};await save('config',c);state.config=c;notify();break
+ }
+ case 'runRemove':{
+  check(typeof b.id==='string'&&b.id.trim(),'Invalid run ID.')
+  const run=state.runs.find(r=>r.id===b.id);check(run,'Run not found.')
+  check(!wait(run),'Stop the run before removing it.')
+  const pinnedRuns=(state.config.pinnedRuns||[]).filter(id=>id!==run.id)
+  const hiddenPrev=(state.config.hiddenRuns||[]).filter(id=>id!==run.id)
+  const hiddenRuns=run.source==='external'?[...hiddenPrev,run.id].slice(-5000):hiddenPrev.slice(-5000)
+  const c={...state.config,pinnedRuns,hiddenRuns}
+  await save('config',c);state.config=c
+  await remove('runs',run.id)
+  const idx=state.runs.findIndex(r=>r.id===run.id)
+  if(idx>=0)state.runs.splice(idx,1)
+  for(const t of state.tasks)if(t.runId===run.id){t.runId=undefined;await save('tasks',t)}
+  notify();break
+ }
  case 'sessionUpdate':{
   const s=state.sessions.find(x=>x.id===b.id);check(s,'Session not found.')
-  if(b.title)s.title=field(b.title,60)
-  if(b.access){check(s.status!=='running'&&validChoice(s.provider,s.model,s.effort,b.access),'Invalid access level.');s.access=b.access}
-  s.updated=Date.now();await save('sessions',s);notify();break
+  let touched=false
+  if(b.title){s.title=field(b.title,60);touched=true}
+  if(b.access){check(s.status!=='running'&&validChoice(s.provider,s.model,s.effort,b.access),'Invalid access level.');s.access=b.access;touched=true}
+  if(b.pinned!==undefined)check(typeof b.pinned==='boolean','Invalid pin state.')
+  if(typeof b.pinned==='boolean')s.pinned=b.pinned
+  if(touched)s.updated=Date.now()
+  await save('sessions',s);notify();break
  }
  case 'handoff':{
   check(project,'Choose a managed project.')

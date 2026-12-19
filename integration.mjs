@@ -7,6 +7,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { PGlite } from '@electric-sql/pglite';
 import WebSocket from 'ws';
 
 const root = dirname(fileURLToPath(import.meta.url));
@@ -467,6 +468,14 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     assertRejected((await post(base, { action: 'project', name: '' })).status);
     assertRejected((await post(base, { action: 'unknown' })).status);
 
+    // runPin / runRemove rejection paths and config shape
+    assert.ok(afterSettings.config.pinnedRuns === undefined || Array.isArray(afterSettings.config.pinnedRuns));
+    assert.ok(afterSettings.config.hiddenRuns === undefined || Array.isArray(afterSettings.config.hiddenRuns));
+    assertRejected((await post(base, { action: 'runPin', id: randomUUID(), pinned: true })).status);
+    assertRejected((await post(base, { action: 'runPin', id: randomUUID(), pinned: 'yes' })).status);
+    assertRejected((await post(base, { action: 'runRemove', id: randomUUID() })).status);
+    assertRejected((await post(base, { action: 'sessionUpdate', id: randomUUID(), pinned: true })).status);
+
     // Delete task
     const delRes = await post(base, { action: 'deleteTask', id: taskId });
     assert.equal(delRes.status, 200);
@@ -483,10 +492,36 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
       handoff1.text.match(/sha256:[a-f0-9]{16}/)?.[0],
     );
 
-    // Restart and verify persistence
+    // Restart and verify persistence (seed an idle session to test sessionUpdate pinning)
     ws.close();
     ws = undefined;
     await srv.stop();
+
+    const seededSessionId = randomUUID();
+    const seededUpdated = 1_700_000_000_000;
+    const seededSession = {
+      id: seededSessionId,
+      title: 'Pin test session',
+      project: project.id,
+      provider: 'codex',
+      model: 'gpt-6.3-astra',
+      effort: 'medium',
+      access: 'read',
+      status: 'idle',
+      created: seededUpdated,
+      updated: seededUpdated,
+      usage: { input: 0, output: 0, thinking: 0, cached: 0, total: 0 },
+      messages: [],
+    };
+    const seedDb = new PGlite(join(dataDir, 'postgres'));
+    try {
+      await seedDb.query(
+        'INSERT INTO objects VALUES ($1,$2,$3::jsonb) ON CONFLICT(kind,id) DO UPDATE SET body=EXCLUDED.body',
+        ['sessions', seededSessionId, JSON.stringify(seededSession)],
+      );
+    } finally {
+      await seedDb.close();
+    }
 
     port = await getFreePort();
     base = `http://127.0.0.1:${port}`;
@@ -500,12 +535,37 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     assert.equal(persisted.config.effort, 'high');
     assert.equal(persisted.config.paused, true);
 
+    const seededBefore = persisted.sessions.find((s) => s.id === seededSessionId);
+    assert.ok(seededBefore, 'Seeded session missing from snapshot');
+    assert.equal(seededBefore.updated, seededUpdated);
+    assert.equal(Boolean(seededBefore.pinned), false);
+
+    // Pin session without bumping updated
+    assertRejected((await post(base, { action: 'sessionUpdate', id: seededSessionId, pinned: 'yes' })).status);
+    const pinSessRes = await post(base, { action: 'sessionUpdate', id: seededSessionId, pinned: true });
+    assert.equal(pinSessRes.status, 200);
+    const pinnedSnap = await (await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } })).json();
+    const seededAfter = pinnedSnap.sessions.find((s) => s.id === seededSessionId);
+    assert.equal(seededAfter?.pinned, true);
+    assert.equal(seededAfter?.updated, seededUpdated);
+
     // Unpause queue and confirm state updates
     const resumeRes = await post(base, { action: 'queuePause', paused: false });
     assert.equal(resumeRes.status, 200);
     assert.equal((await resumeRes.json()).paused, false);
     const resumedSnap = await (await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } })).json();
     assert.equal(resumedSnap.config.paused, false);
+
+    // Confirm pinned session persists across restart
+    await srv.stop();
+    port = await getFreePort();
+    base = `http://127.0.0.1:${port}`;
+    srv = startServer(port, dataDir);
+    const repersisted = await waitForReady(base);
+    const seededReloaded = repersisted.sessions.find((s) => s.id === seededSessionId);
+    assert.equal(seededReloaded?.pinned, true);
+    assert.equal(seededReloaded?.updated, seededUpdated);
+    assert.equal(repersisted.config.paused, false);
   } finally {
     ws?.terminate();
     await srv?.stop();

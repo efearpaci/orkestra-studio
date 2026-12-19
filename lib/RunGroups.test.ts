@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { filterRuns, groupRunsByProject, sortRunsActiveFirst } from './RunGroups';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import RunGroups, { filterRuns, groupRunsByProject, selectPinnedRuns, sortRunsActiveFirst } from './RunGroups';
 import type { Project } from './types';
 import { label, projectKey, projectKind, projectTitle, safeBasename, type ExternalRun } from './view';
 
@@ -169,5 +171,72 @@ describe('project grouping and sorting helpers', () => {
     assert.deepEqual(filterRuns([done, queued, running], projects, '', 'running').map((r) => r.id), ['r1']);
     assert.deepEqual(filterRuns([done, queued, running], projects, 'delegation policy', 'all').map((r) => r.id), ['q1']);
     assert.deepEqual(filterRuns([done, queued, running], projects, 'tooling', 'all').map((r) => r.id), ['r1']);
+  });
+
+  it('selects pinned runs sorted by start desc without mutating input', () => {
+    const a = makeRun({ id: 'a', start: 100 });
+    const b = makeRun({ id: 'b', start: 300 });
+    const c = makeRun({ id: 'c', start: 200 });
+    const d = makeRun({ id: 'd', start: 300 });
+    const input = [a, b, c, d];
+
+    assert.deepEqual(selectPinnedRuns(input, undefined), []);
+    assert.deepEqual(selectPinnedRuns(input, new Set()), []);
+    assert.deepEqual(selectPinnedRuns(input, new Set(['missing'])), []);
+    assert.deepEqual(
+      selectPinnedRuns(input, new Set(['a', 'b', 'd', 'missing'])).map((r) => r.id),
+      ['d', 'b', 'a'],
+    );
+    assert.deepEqual(input.map((r) => r.id), ['a', 'b', 'c', 'd']);
+  });
+
+  it('renders Pinned group first with pin/remove actions and no nested buttons', () => {
+    const pinnedDone = makeRun({ id: 'p1', project: 'proj-1', source: 'studio', name: 'Pinned finished', status: 'success', start: 500 });
+    const activeRun = makeRun({ id: 'a1', project: 'proj-1', source: 'studio', name: 'Live task', status: 'running', end: null, start: 600 });
+    const otherRun = makeRun({ id: 'u1', project: 'proj-2', source: 'studio', name: 'Other finished', status: 'success', start: 400 });
+
+    const html = renderToStaticMarkup(
+      createElement(RunGroups, {
+        runs: [pinnedDone, activeRun, otherRun],
+        projects,
+        inspect: () => {},
+        pinned: new Set(['p1']),
+        onPin: () => {},
+        onRemove: () => {},
+      }),
+    );
+
+    const pinnedIdx = html.indexOf('>Pinned<');
+    const projIdx = html.indexOf('>Orkestra Studio<');
+    assert.ok(pinnedIdx >= 0, 'Pinned group missing');
+    assert.ok(projIdx > pinnedIdx, 'Pinned group should render before project groups');
+    assert.ok(html.includes('aria-pressed="true"'));
+    assert.ok(html.includes('aria-label="Unpin run"'));
+    assert.ok(html.includes('aria-label="Pin run"'));
+    assert.equal((html.match(/aria-label="Remove run"/g) || []).length, 3);
+    assert.equal((html.match(/aria-label="Unpin run"/g) || []).length, 2);
+
+    // Ensure no nested <button> inside <button>
+    let depth = 0;
+    for (const token of html.matchAll(/<\/?button\b/g)) {
+      if (token[0] === '<button') {
+        depth++;
+        assert.equal(depth, 1, 'Found nested <button> inside <button>');
+      } else {
+        depth--;
+      }
+    }
+    assert.equal(depth, 0);
+
+    const noMatchHtml = renderToStaticMarkup(
+      createElement(RunGroups, {
+        runs: [otherRun],
+        projects,
+        inspect: () => {},
+        pinned: new Set(['p1']),
+        onPin: () => {},
+      }),
+    );
+    assert.equal(noMatchHtml.includes('>Pinned<'), false);
   });
 });

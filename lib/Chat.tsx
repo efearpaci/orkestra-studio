@@ -1,6 +1,6 @@
 'use client'
-import {useEffect,useId,useMemo,useRef,useState} from 'react'
-import {Plus,Pencil,Trash2,Send,Square,ChevronRight,ChevronDown,Check,X,MessageSquare,Loader2,Terminal,Play,FolderOpen} from 'lucide-react'
+import {useEffect,useId,useMemo,useRef,useState,type KeyboardEvent as ReactKeyboardEvent} from 'react'
+import {Plus,Pencil,Trash2,Send,Square,ChevronRight,ChevronDown,Check,X,MessageSquare,Loader2,Terminal,Play,FolderOpen,Search,Pin,PinOff,MoreHorizontal} from 'lucide-react'
 import type {Access,Manager,Message,Project,Provider as ProviderId,Session,SessionInfo,Snapshot} from './types'
 import {accessLabel,cap,clock,fmt,managerKind,session as loadSession} from './view'
 import {Dialog} from './Dialogs'
@@ -10,6 +10,56 @@ import {Provider} from './Timeline'
 const DISPATCH_PREFIX='/dispatch '
 type DispatchProposal={name:string;brief:string;mode:'plan'|'edit';effort:'medium'|'high'|'xhigh'}
 type SessionWithProposal=Session&{proposal?:DispatchProposal;proposalMessageId?:string}
+
+export type SessionGroup={project:string;label:string;sessions:SessionInfo[];latest:number}
+
+export function groupSessions(sessions:SessionInfo[],projects:Project[]):SessionGroup[]{
+ const names=new Map(projects.map(p=>[p.id,p.name]))
+ const byProject=new Map<string,SessionInfo[]>()
+ for(const item of sessions){
+  const list=byProject.get(item.project)
+  if(list)list.push(item)
+  else byProject.set(item.project,[item])
+ }
+ const out:SessionGroup[]=[]
+ for(const [project,items] of byProject){
+  items.sort((a,b)=>b.updated-a.updated)
+  out.push({project,label:names.get(project)||'Unknown project',sessions:items,latest:items[0].updated})
+ }
+ return out.sort((a,b)=>b.latest-a.latest)
+}
+
+export function filterSessions(sessions:SessionInfo[],projects:Project[],managers:Manager[],query:string):SessionInfo[]{
+ const q=query.trim().toLowerCase()
+ if(!q)return sessions
+ const names=new Map(projects.map(p=>[p.id,p.name.toLowerCase()]))
+ return sessions.filter(item=>{
+  if((item.title||'').toLowerCase().includes(q))return true
+  if((item.preview||'').toLowerCase().includes(q))return true
+  if((names.get(item.project)||'').includes(q))return true
+  if(modelLabel(managers,item.provider,item.model).toLowerCase().includes(q))return true
+  return false
+ })
+}
+
+export function splitPinned(sessions:SessionInfo[]):{pinned:SessionInfo[];rest:SessionInfo[]}{
+ const pinned:SessionInfo[]=[]
+ const rest:SessionInfo[]=[]
+ for(const item of sessions){
+  if(item.pinned===true)pinned.push(item)
+  else rest.push(item)
+ }
+ pinned.sort((a,b)=>b.updated-a.updated)
+ return {pinned,rest}
+}
+
+const TITLE_MAX=60
+function validateTitle(raw:string):{value:string;error:string}{
+ const value=raw.trim()
+ if(!value)return {value,error:'Title cannot be empty.'}
+ if(value.length>TITLE_MAX)return {value,error:`Title must be ${TITLE_MAX} characters or fewer.`}
+ return {value,error:''}
+}
 
 const accessHelp:Record<Access,string>={
  read:'Can read the project and answer; no edits or workers.',
@@ -264,16 +314,34 @@ export default function Chat({
  startNewKey?:number
  onSelectProject?:(projectId:string)=>void
 }){
- const filtered=useMemo(()=>{
+ const projectScoped=useMemo(()=>{
   const base=project?s.sessions.filter(x=>x.project===project):s.sessions
   return [...base].sort((a,b)=>b.updated-a.updated)
  },[s.sessions,project])
+ const [query,setQuery]=useState('')
+ const trimmedQuery=query.trim()
+ const isSearching=trimmedQuery.length>0
+ const filtered=useMemo(()=>filterSessions(projectScoped,s.projects,s.managers,trimmedQuery),[projectScoped,s.projects,s.managers,trimmedQuery])
+ const {pinned:pinnedSessions,rest:unpinnedSessions}=useMemo(()=>splitPinned(filtered),[filtered])
+ const sessionGroups=useMemo(()=>groupSessions(unpinnedSessions,s.projects),[unpinnedSessions,s.projects])
 
  const [selected,setSelected]=useState(()=>initialSession||'')
+ const [collapsed,setCollapsed]=useState<Record<string,boolean>>({})
  const [full,setFull]=useState<SessionWithProposal|null>(null)
  const [loadError,setLoadError]=useState('')
  const [actionError,setActionError]=useState('')
+ const [sideError,setSideError]=useState('')
  const [showNew,setShowNew]=useState(false)
+
+ const [menuId,setMenuId]=useState('')
+ const [renamingId,setRenamingId]=useState('')
+ const [renameDraft,setRenameDraft]=useState('')
+ const [renameSaving,setRenameSaving]=useState(false)
+ const [renameError,setRenameError]=useState('')
+ const [confirmDeleteId,setConfirmDeleteId]=useState('')
+ const [deletingId,setDeletingId]=useState('')
+ const [deleteError,setDeleteError]=useState('')
+ const [pinningId,setPinningId]=useState('')
 
  const [editingTitle,setEditingTitle]=useState(false)
  const [titleDraft,setTitleDraft]=useState('')
@@ -293,6 +361,10 @@ export default function Chat({
 
  const transcriptRef=useRef<HTMLDivElement>(null)
  const composerRef=useRef<HTMLTextAreaElement>(null)
+ const menuWrapRef=useRef<HTMLDivElement>(null)
+ const menuBtnRef=useRef<HTMLButtonElement>(null)
+ const renameCancelledRef=useRef(false)
+ const renameInFlightRef=useRef(false)
  const nearBottomRef=useRef(true)
  const prevProjectRef=useRef(project)
  const prevSessionRef=useRef('')
@@ -302,6 +374,26 @@ export default function Chat({
  selectedRef.current=selected
  const mountedRef=useRef(true)
  useEffect(()=>{mountedRef.current=true;return()=>{mountedRef.current=false}},[])
+
+ useEffect(()=>{
+  if(!menuId)return
+  function onPointerDown(e:PointerEvent){
+   if(!menuWrapRef.current?.contains(e.target as Node))setMenuId('')
+  }
+  function onKeyDown(e:KeyboardEvent){
+   if(e.key==='Escape'){
+    e.preventDefault()
+    setMenuId('')
+    menuBtnRef.current?.focus()
+   }
+  }
+  document.addEventListener('pointerdown',onPointerDown)
+  document.addEventListener('keydown',onKeyDown)
+  return()=>{
+   document.removeEventListener('pointerdown',onPointerDown)
+   document.removeEventListener('keydown',onKeyDown)
+  }
+ },[menuId])
 
  function pickSession(id:string){
   setSelected(id)
@@ -314,6 +406,7 @@ export default function Chat({
    setSelected(initialSession)
    setFull(null)
    setEditingTitle(false)
+   setMenuId('')
    setActionError('')
    setLoadError('')
    nearBottomRef.current=true
@@ -331,19 +424,35 @@ export default function Chat({
   if(prevProjectRef.current!==project){
    prevProjectRef.current=project
    if(initialSession&&s.sessions.some(x=>x.id===initialSession&&(!project||x.project===project))){
+    // Keep the loaded conversation: the session is unchanged, so nothing would reload it.
     setSelected(initialSession)
    }else{
     setSelected('')
     onSessionChange?.('')
+    setFull(null)
    }
-   setFull(null)
    setEditingTitle(false)
+   setMenuId('')
+   setRenamingId('')
+   setRenameError('')
+   setConfirmDeleteId('')
+   setDeleteError('')
+   setSideError('')
    setActionError('')
    setLoadError('')
   }
  },[project,initialSession,s.sessions,onSessionChange])
 
- const info:SessionInfo|undefined=selected?(filtered.find(x=>x.id===selected)||s.sessions.find(x=>x.id===selected)):undefined
+ const info:SessionInfo|undefined=selected?(projectScoped.find(x=>x.id===selected)||s.sessions.find(x=>x.id===selected)):undefined
+ const selectedGroup=info?.project
+ useEffect(()=>{
+  if(!selectedGroup)return
+  setCollapsed(prev=>prev[selectedGroup]?{...prev,[selectedGroup]:false}:prev)
+ },[selected,selectedGroup])
+
+ function toggleGroup(proj:string){
+  setCollapsed(prev=>({...prev,[proj]:!prev[proj]}))
+ }
  const activeSession:SessionWithProposal|null=full&&full.id===selected?full:null
  const headerData=info||activeSession
  const status=headerData?.status
@@ -526,14 +635,102 @@ export default function Chat({
   }
  }
 
+ async function renameSession(id:string,title:string){
+  await send({action:'sessionUpdate',id,title})
+  setFull(prev=>prev&&prev.id===id?{...prev,title}:prev)
+ }
+
+ async function deleteSession(id:string){
+  await send({action:'sessionDelete',id})
+  if(selectedRef.current===id){
+   pickSession('')
+   setFull(null)
+  }
+ }
+
+ async function handlePinToggle(item:SessionInfo){
+  if(pinningId===item.id)return
+  setMenuId('')
+  setPinningId(item.id)
+  setSideError('')
+  try{
+   await send({action:'sessionUpdate',id:item.id,pinned:!item.pinned})
+  }catch(err){
+   if(mountedRef.current)setSideError(errMsg(err))
+  }finally{
+   if(mountedRef.current)setPinningId(prev=>prev===item.id?'':prev)
+  }
+ }
+
+ function startRowRename(item:SessionInfo){
+  renameCancelledRef.current=false
+  renameInFlightRef.current=false
+  setMenuId('')
+  setConfirmDeleteId('')
+  setDeleteError('')
+  setSideError('')
+  setRenameError('')
+  setRenameDraft(item.title||'')
+  setRenamingId(item.id)
+ }
+
+ function cancelRowRename(){
+  renameCancelledRef.current=true
+  setRenamingId('')
+  setRenameError('')
+ }
+
+ async function saveRowRename(item:SessionInfo){
+  if(renameCancelledRef.current||renameInFlightRef.current||renamingId!==item.id)return
+  const raw=renameDraft.trim()
+  if(raw===(item.title||'')){setRenamingId('');setRenameError('');return}
+  const {value,error}=validateTitle(renameDraft)
+  if(error){setRenameError(error);return}
+  renameInFlightRef.current=true
+  setRenameSaving(true);setRenameError('')
+  try{
+   await renameSession(item.id,value)
+   if(mountedRef.current){setRenamingId('');setRenameDraft('')}
+  }catch(err){
+   if(mountedRef.current)setRenameError(errMsg(err))
+  }finally{
+   renameInFlightRef.current=false
+   if(mountedRef.current)setRenameSaving(false)
+  }
+ }
+
+ function startRowDelete(item:SessionInfo){
+  if(item.status==='running')return
+  setMenuId('')
+  setRenamingId('')
+  setRenameError('')
+  setSideError('')
+  setDeleteError('')
+  setConfirmDeleteId(item.id)
+ }
+
+ async function confirmRowDelete(id:string){
+  if(deletingId===id)return
+  setDeletingId(id);setDeleteError('')
+  try{
+   await deleteSession(id)
+   if(mountedRef.current){setConfirmDeleteId('');setDeleteError('')}
+  }catch(err){
+   if(mountedRef.current)setDeleteError(errMsg(err))
+  }finally{
+   if(mountedRef.current)setDeletingId(prev=>prev===id?'':prev)
+  }
+ }
+
  async function saveTitle(){
   if(!selected||savingTitle)return
-  const next=titleDraft.trim()
-  if(!next||next===headerData?.title){setEditingTitle(false);return}
+  const raw=titleDraft.trim()
+  if(!raw||raw===headerData?.title){setEditingTitle(false);return}
+  const {value,error}=validateTitle(titleDraft)
+  if(error){setActionError(error);return}
   setSavingTitle(true);setActionError('')
   try{
-   await send({action:'sessionUpdate',id:selected,title:next})
-   setFull(prev=>prev&&prev.id===selected?{...prev,title:next}:prev)
+   await renameSession(selected,value)
    setEditingTitle(false)
   }catch(err){
    setActionError(errMsg(err))
@@ -547,13 +744,131 @@ export default function Chat({
   if(!window.confirm(`Delete session "${headerData.title}"? This cannot be undone.`))return
   setActionError('')
   try{
-   const id=selected
-   await send({action:'sessionDelete',id})
-   pickSession('')
-   setFull(null)
+   await deleteSession(selected)
   }catch(err){
    setActionError(errMsg(err))
   }
+ }
+
+ function onMenuKeyDown(e:ReactKeyboardEvent<HTMLDivElement>){
+  if(e.key!=='ArrowDown'&&e.key!=='ArrowUp'&&e.key!=='Home'&&e.key!=='End')return
+  const items=Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'))
+  if(!items.length)return
+  e.preventDefault()
+  const idx=items.indexOf(document.activeElement as HTMLButtonElement)
+  let next=0
+  if(e.key==='ArrowDown')next=idx<0?0:(idx+1)%items.length
+  else if(e.key==='ArrowUp')next=idx<=0?items.length-1:idx-1
+  else if(e.key==='End')next=items.length-1
+  items[next].focus()
+ }
+
+ function renderSessionRow(item:SessionInfo){
+  const isActive=item.id===selected
+  const isMenuOpen=menuId===item.id
+  const isRenaming=renamingId===item.id
+  const isConfirming=confirmDeleteId===item.id
+  const isRunning=item.status==='running'
+  const mLabel=modelLabel(s.managers,item.provider,item.model)
+  const label=item.title||'Untitled session'
+  return <div
+   key={item.id}
+   className={'chat-item-row'+(isActive?' chat-item-row-active':'')+(isMenuOpen?' chat-item-row-open':'')}
+  >
+   {isRenaming?<div className="chat-item-rename">
+    <div className="chat-item-top">
+     <span className={'chat-dot chat-dot-'+item.status} aria-label={sessionStatusLabel[item.status]}/>
+     <input
+      autoFocus
+      onFocus={e=>e.currentTarget.select()}
+      type="text"
+      className="chat-item-rename-input"
+      aria-label="Rename chat"
+      value={renameDraft}
+      disabled={renameSaving}
+      onChange={e=>{setRenameDraft(e.target.value);if(renameError)setRenameError('')}}
+      onKeyDown={e=>{
+       if(e.key==='Enter'){e.preventDefault();void saveRowRename(item)}
+       else if(e.key==='Escape'){e.preventDefault();e.stopPropagation();cancelRowRename()}
+      }}
+      onBlur={()=>{void saveRowRename(item)}}
+     />
+    </div>
+    {renameError&&<p className="warn chat-row-err" role="alert">{renameError}</p>}
+   </div>:isConfirming?<div className="chat-item-confirm" role="alertdialog" aria-label={`Delete ${label}`}>
+    <span className="chat-item-confirm-text">Delete this chat?</span>
+    {deleteError&&<p className="warn chat-row-err" role="alert">{deleteError}</p>}
+    <div className="chat-item-confirm-actions">
+     <button
+      type="button"
+      className="chat-confirm-btn chat-confirm-danger"
+      disabled={deletingId===item.id}
+      onClick={()=>void confirmRowDelete(item.id)}
+     >
+      {deletingId===item.id?'Deleting…':'Confirm'}
+     </button>
+     <button
+      type="button"
+      className="chat-confirm-btn"
+      disabled={deletingId===item.id}
+      onClick={()=>{setConfirmDeleteId('');setDeleteError('')}}
+     >
+      Cancel
+     </button>
+    </div>
+   </div>:<>
+    <button
+     type="button"
+     className="chat-item"
+     aria-current={isActive?'true':undefined}
+     onClick={()=>pickSession(item.id)}
+    >
+     <div className="chat-item-top">
+      <span className={'chat-dot chat-dot-'+item.status} aria-label={sessionStatusLabel[item.status]}/>
+      <span className="chat-item-title">{label}</span>
+     </div>
+     <div className="chat-item-meta">{mLabel}{item.effort?' · '+cap(item.effort):''}</div>
+     <div className="chat-item-preview">{item.preview||'No messages yet'}</div>
+    </button>
+    <div className="chat-item-menu" ref={isMenuOpen?menuWrapRef:undefined}>
+     <button
+      type="button"
+      ref={isMenuOpen?menuBtnRef:undefined}
+      className="chat-item-menu-btn"
+      aria-label={`Chat actions for ${label}`}
+      aria-haspopup="menu"
+      aria-expanded={isMenuOpen}
+      onClick={e=>{
+       e.stopPropagation()
+       setMenuId(prev=>prev===item.id?'':item.id)
+      }}
+     >
+      <MoreHorizontal size={15}/>
+     </button>
+     {isMenuOpen&&<div className="chat-menu-popover" role="menu" aria-label={`Actions for ${label}`} onKeyDown={onMenuKeyDown}>
+      <button type="button" role="menuitem" disabled={pinningId===item.id} onClick={()=>void handlePinToggle(item)}>
+       {item.pinned?<PinOff size={13}/>:<Pin size={13}/>}
+       <span>{item.pinned?'Unpin':'Pin'}</span>
+      </button>
+      <button type="button" role="menuitem" onClick={()=>startRowRename(item)}>
+       <Pencil size={13}/>
+       <span>Rename</span>
+      </button>
+      <button
+       type="button"
+       role="menuitem"
+       className="chat-menu-danger"
+       disabled={isRunning}
+       title={isRunning?'Stop the manager before deleting this session.':undefined}
+       onClick={()=>startRowDelete(item)}
+      >
+       <Trash2 size={13}/>
+       <span>Delete</span>
+      </button>
+     </div>}
+    </div>
+   </>}
+  </div>
  }
 
  const sessionErr=activeSession?.error||info?.error
@@ -565,30 +880,64 @@ export default function Chat({
     <button type="button" className="primary full" onClick={()=>setShowNew(true)}>
      <Plus size={16}/>New session
     </button>
+    <div className="chat-search">
+     <Search size={14} className="chat-search-icon" aria-hidden="true"/>
+     <input
+      type="text"
+      className="chat-search-input"
+      placeholder="Search chats"
+      aria-label="Search chats"
+      value={query}
+      onChange={e=>setQuery(e.target.value)}
+      onKeyDown={e=>{if(e.key==='Escape'&&query){e.preventDefault();setQuery('')}}}
+     />
+     {query&&<button type="button" className="chat-search-clear" aria-label="Clear search" title="Clear search" onClick={()=>setQuery('')}>
+      <X size={13}/>
+     </button>}
+    </div>
+    {sideError&&<p className="warn chat-side-err" role="alert">{sideError}</p>}
    </div>
-   {!filtered.length?<div className="chat-empty">
+   {!projectScoped.length?<div className="chat-empty">
     <MessageSquare size={26}/>
     <p>No manager sessions yet.</p>
     <button type="button" className="secondary" onClick={()=>setShowNew(true)}>New session</button>
-   </div>:<div className="chat-list" role="list">
-    {filtered.map(item=>{
-     const isActive=item.id===selected
-     const mLabel=modelLabel(s.managers,item.provider,item.model)
-     return <button
-      type="button"
-      role="listitem"
-      key={item.id}
-      className={'chat-item'+(isActive?' chat-item-active':'')}
-      aria-current={isActive?'true':undefined}
-      onClick={()=>pickSession(item.id)}
-     >
-      <div className="chat-item-top">
-       <span className={'chat-dot chat-dot-'+item.status} aria-label={sessionStatusLabel[item.status]}/>
-       <span className="chat-item-title">{item.title||'Untitled session'}</span>
+   </div>:!filtered.length?<div className="chat-empty">
+    <Search size={24}/>
+    <p>No chats match</p>
+    <button type="button" className="secondary" onClick={()=>setQuery('')}>Clear search</button>
+   </div>:<div className="chat-list">
+    {pinnedSessions.length>0&&<div className="chat-group chat-group-pinned" role="group" aria-label="Pinned">
+     <div className="chat-group-head">
+      <span className="chat-group-label chat-group-pin"><Pin size={12} aria-hidden="true"/><span>Pinned</span></span>
+      <span className="chat-group-actions">
+       <span className="chat-group-count" aria-label={`${pinnedSessions.length} ${pinnedSessions.length===1?'session':'sessions'}`}>{pinnedSessions.length}</span>
+      </span>
+     </div>
+     {pinnedSessions.map(renderSessionRow)}
+    </div>}
+    {sessionGroups.map(group=>{
+     const hasSelected=!!selected&&group.sessions.some(item=>item.id===selected)
+     const isCollapsed=!isSearching&&!!collapsed[group.project]&&!hasSelected
+     return <div className="chat-group" role="group" aria-label={group.label} key={group.project}>
+      <div className="chat-group-head">
+       <span className="chat-group-label" title={group.label}>{group.label}</span>
+       <span className="chat-group-actions">
+        <span className="chat-group-count" aria-label={`${group.sessions.length} ${group.sessions.length===1?'session':'sessions'}`}>{group.sessions.length}</span>
+        <button
+         type="button"
+         className="chat-group-toggle"
+         aria-expanded={!isCollapsed}
+         aria-label={`${isCollapsed?'Expand':'Collapse'} ${group.label} sessions`}
+         title={isSearching?'Expanded while searching':hasSelected?'Contains active session':isCollapsed?'Expand project':'Collapse project'}
+         disabled={hasSelected||isSearching}
+         onClick={()=>toggleGroup(group.project)}
+        >
+         {isCollapsed?<ChevronRight size={14}/>:<ChevronDown size={14}/>}
+        </button>
+       </span>
       </div>
-      <div className="chat-item-meta">{mLabel}{item.effort?' · '+cap(item.effort):''}</div>
-      <div className="chat-item-preview">{item.preview||'No messages yet'}</div>
-     </button>
+      {!isCollapsed&&group.sessions.map(renderSessionRow)}
+     </div>
     })}
    </div>}
   </aside>
@@ -596,8 +945,8 @@ export default function Chat({
   <section className="chat-main" aria-label="Session conversation">
    {!selected?<div className="chat-empty">
     <MessageSquare size={30}/>
-    <p>{filtered.length?'Select a session or start a new one':'Start a manager session to chat with Astra, Claude, or Gemini.'}</p>
-    {!filtered.length&&<button type="button" className="primary" onClick={()=>setShowNew(true)}><Plus size={16}/>New session</button>}
+    <p>{projectScoped.length?'Select a session or start a new one':'Start a manager session to chat with Astra, Claude, or Gemini.'}</p>
+    {!projectScoped.length&&<button type="button" className="primary" onClick={()=>setShowNew(true)}><Plus size={16}/>New session</button>}
    </div>:!headerData?<div className="chat-empty">
     {loadError?<p className="warn chat-inline-err">{loadError}</p>:<><Loader2 size={22} className="spin"/><p>Loading session…</p></>}
    </div>:<>
