@@ -17,6 +17,7 @@ import {readLessons,readAstra,parseGoogle} from './lib/telemetry'
 import {createFolderPicker,pickerCommand} from './lib/folder-picker'
 import {listDeviceFolders,validateProjectDirectory} from './lib/DeviceFolders'
 import {createEngineStudio} from './lib/engineStudio'
+import {previewGitPush,executeGitPush,DEFAULT_PUSH_LOCKS} from './lib/gitPush'
 import type {Snapshot,Run,Task,Session} from './lib/types'
 
 const port=Number(process.env.PORT||4317),host='127.0.0.1',base=process.cwd(),home=homedir()
@@ -310,6 +311,44 @@ async function handlePickFolder(){
   ...(validated.existingProject?{existingProject:validated.existingProject}:{}),
  }
 }
+function hasActiveManagedWork(projectId:string){
+ return state.runs.some(r=>r.source==='studio'&&r.project===projectId&&wait(r))
+  ||state.sessions.some(s=>s.project===projectId&&(s.status==='running'||running.has(s.id)))
+}
+function resolveManagedProject(b:any){
+ check(b&&typeof b==='object','Invalid request')
+ check(b.path===undefined&&b.url===undefined&&b.remote===undefined&&b.remoteUrl===undefined,'Custom paths and remote URLs are not allowed.')
+ const projectId=typeof b.project==='string'?b.project.trim():''
+ check(projectId,'Choose a connected project.')
+ const project=state.projects.find(p=>p.id===projectId)
+ check(project,'Choose a connected project.')
+ return project
+}
+async function handleGitPushPreview(b:any){
+ const project=resolveManagedProject(b)
+ return previewGitPush(project.id,project.path,{
+  isManagedWorkActive:hasActiveManagedWork,
+  locks:DEFAULT_PUSH_LOCKS,
+ })
+}
+async function handleGitPush(b:any){
+ const project=resolveManagedProject(b)
+ check(b.confirmed===true,'Explicit confirmation is required before pushing to GitHub.')
+ return executeGitPush(
+  {
+   project:project.id,
+   expectedRepo:typeof b.expectedRepo==='string'?b.expectedRepo:'',
+   expectedBranch:typeof b.expectedBranch==='string'?b.expectedBranch:'',
+   expectedSha:typeof b.expectedSha==='string'?b.expectedSha:'',
+   confirmed:b.confirmed===true,
+  },
+  project.path,
+  {
+   isManagedWorkActive:hasActiveManagedWork,
+   locks:DEFAULT_PUSH_LOCKS,
+  },
+ )
+}
 const choices=['medium','high','xhigh']
 async function change(b:any):Promise<any>{
  check(b&&typeof b==='object','Invalid request')
@@ -520,6 +559,12 @@ const server=createServer(async(req,res)=>{
   }
   if(b&&typeof b==='object'&&b.action==='pickFolder'){
    res.end(JSON.stringify(await handlePickFolder()));return
+  }
+  if(b&&typeof b==='object'&&b.action==='gitPushPreview'){
+   res.end(JSON.stringify(await handleGitPushPreview(b)));return
+  }
+  if(b&&typeof b==='object'&&b.action==='gitPush'){
+   res.end(JSON.stringify(await handleGitPush(b)));return
   }
   const result=chain.then(()=>change(b));chain=result.then(()=>{},()=>{})
   res.end(JSON.stringify(await result))

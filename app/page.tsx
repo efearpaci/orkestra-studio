@@ -24,6 +24,7 @@ import {
  CheckCheck,
  MessagesSquare,
  Pause,
+ Upload,
 } from 'lucide-react'
 import type {Snapshot} from '../lib/types'
 import {active,api,cap,label,model} from '../lib/view'
@@ -34,6 +35,7 @@ import Analytics from '../lib/Analytics'
 import Board from '../lib/Board'
 import Compare from '../lib/Compare'
 import Chat from '../lib/Chat'
+import {GitHubPushDialog} from '../lib/GitHubPush'
 import LiveRoster,{
  EXTERNAL_SCOPE,
  EXT_GROUP_PREFIX,
@@ -94,6 +96,7 @@ export default function Studio(){
  const [more,tools]=useState(false)
  const [targetSession,setTargetSession]=useState('')
  const [startNewKey,setStartNewKey]=useState(0)
+ const [pushTarget,setPushTarget]=useState<{project:string;locked:boolean}|null>(null)
 
  useEffect(()=>{
   theme(localStorage.getItem('theme')!=='light')
@@ -290,6 +293,7 @@ export default function Studio(){
     <div className="headline-actions">
      {page===0&&<>
       <button className="secondary" onClick={()=>create(true)}><FolderOpen size={15}/><span>Choose folder</span></button>
+      {!isExternalScope&&s.projects.length>0&&<button className="secondary" onClick={()=>setPushTarget({project:target,locked:false})}><Upload size={15}/><span>Push to GitHub</span></button>}
       <button className="secondary" onClick={()=>startManager(target)}><MessagesSquare size={15}/><span>Start manager</span></button>
       <button className="primary" onClick={add}><Plus size={15}/><span>New run</span></button>
      </>}
@@ -357,6 +361,7 @@ export default function Studio(){
       <small className="path">{p.path}</small>
       <small>{s.tasks.filter(t=>t.project===p.id).length} tasks · {s.runs.filter(t=>!isExternalRun(t as LiveRun)&&t.project===p.id).length} runs</small>
      </div>
+     <button className="secondary" onClick={()=>setPushTarget({project:p.id,locked:true})}><Upload size={14}/><span>Push to GitHub</span></button>
      <button className="secondary" onClick={()=>{scope(p.id);go(5)}}>Board</button>
      <button className="textbtn" onClick={()=>{scope(p.id);go(0)}}>Open <ArrowRight/></button>
     </article>)}
@@ -390,5 +395,13 @@ export default function Studio(){
  }}/>}
 
  {detail&&<Inspector key={detail} id={detail} s={s} close={()=>inspect('')} retry={run=>{inspect('');launch({run})}} stop={id=>send({action:'cancel',id})} inspect={inspect} compare={()=>{scope('');go(3);compare(detail)}}/>}
+ {pushTarget&&<GitHubPushDialog
+  key={pushTarget.project||'all'}
+  projects={s.projects}
+  initialProject={pushTarget.project}
+  locked={pushTarget.locked}
+  send={api}
+  close={()=>setPushTarget(null)}
+ />}
  </div>
 }

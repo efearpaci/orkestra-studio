@@ -99,6 +99,14 @@ Open **Projects** or click **Choose folder** on the Overview to register a trust
 
 You can also select or connect a project directly when launching a worker run or starting a manager session. Use the project scope menu in the top bar to focus on **All projects**, a single managed folder, or read-only **Imported runs** grouped by project label.
 
+### Push to GitHub
+
+Use **Push to GitHub** on the **Overview** (which asks you to choose a connected project when scoped to **All projects**) or per project on **Projects**. Studio previews the `origin` GitHub `owner/repo`, current branch, HEAD short SHA, recent commits to push, and uncommitted change count, then requires fresh confirmation before running a non-force push with your local Git credentials (non-interactive HTTPS or SSH).
+
+- **Commit-first:** Only committed `HEAD` is pushed to the same remote branch (first push supported). Studio never stages, commits, creates repositories, force-pushes, runs Git hooks, or pushes untracked files, tags, or other refs.
+- **Preview & hooks:** Preview compares against your local `origin` tracking ref; run `git fetch` first for the latest remote state. Pushes omit local Git hooks—if pre-push checks or Git LFS are required, use `git push` directly.
+- **Safety checks:** Pushing requires the exact repository root, a single GitHub HTTPS or SSH `origin` push URL (no embedded credentials, mirror configs, or multiple push URLs), a non-detached branch, unchanged preview state, and no active Studio runs or manager sessions in that project.
+
 ### Grouped Runs
 
 ![Runs page showing runs grouped by project](docs/screenshots/runs.jpg)

@@ -1,0 +1,391 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {execFile} from 'node:child_process'
+import {mkdtemp,rm,writeFile} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {pathToFileURL} from 'node:url'
+import {
+ buildGitEnv,
+ buildPushArgs,
+ canonicalPathsEqual,
+ defaultGitRunner,
+ executeGitPush,
+ parseGitHubRemoteUrl,
+ parsePushPorcelain,
+ parseStatusPorcelainZ,
+ previewGitPush,
+ sanitizeGitError,
+ validateBranchName,
+ validateSha,
+ type GitRunResult,
+ type GitRunner,
+} from './gitPush'
+
+const SHA_A='a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0'
+const SHA_B='f0e1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d'
+
+function runRealGit(cwd:string,args:string[]):Promise<string>{
+ return new Promise((resolve,reject)=>{
+  execFile(
+   'git',
+   args,
+   {cwd,encoding:'utf8',shell:false,timeout:10_000,env:{...process.env,LC_ALL:'C',GIT_TERMINAL_PROMPT:'0'}},
+   (err,stdout,stderr)=>{
+    if(err)reject(new Error(`git ${args.join(' ')} failed: ${stderr||err.message}`))
+    else resolve(stdout)
+   },
+  )
+ })
+}
+
+function makeMockGit(handlers:Record<string,GitRunResult|((args:string[])=>GitRunResult)>):{
+ runner:GitRunner
+ calls:string[][]
+}{
+ const calls:string[][]=[]
+ const runner:GitRunner=async args=>{
+  calls.push([...args])
+  const key=args.join(' ')
+  for(const [pattern,value] of Object.entries(handlers)){
+   if(key===pattern||key.startsWith(pattern)){
+    return typeof value==='function'?value(args):value
+   }
+  }
+  return {stdout:'',stderr:'',code:1}
+ }
+ return {runner,calls}
+}
+
+function baseHandlers(overrides:Record<string,GitRunResult|((args:string[])=>GitRunResult)>={}){
+ return {
+  'rev-parse --is-inside-work-tree':{stdout:'true\n',stderr:'',code:0},
+  'rev-parse --show-toplevel':{stdout:'/repo\n',stderr:'',code:0},
+  'config --bool --get remote.origin.mirror':{stdout:'',stderr:'',code:1},
+  'remote get-url --push --all origin':{stdout:'https://github.com/octocat/hello-world.git\n',stderr:'',code:0},
+  'config --get-all remote.origin.pushurl':{stdout:'',stderr:'',code:1},
+  'config --get-all remote.origin.url':{stdout:'https://github.com/octocat/hello-world.git\n',stderr:'',code:0},
+  'symbolic-ref --quiet --short HEAD':{stdout:'main\n',stderr:'',code:0},
+  'rev-parse --verify --quiet HEAD^{commit}':{stdout:`${SHA_A}\n`,stderr:'',code:0},
+  'status --porcelain=v1 -z --untracked-files=all':{stdout:'',stderr:'',code:0},
+  'rev-parse --verify --quiet refs/remotes/origin/main^{commit}':{stdout:'',stderr:'',code:1},
+  'rev-list --count':{stdout:'1\n',stderr:'',code:0},
+  'log -n 10':{stdout:`${SHA_A}\x00a1b2c3d\x00Initial commit\x002026-12-19T10:00:00Z\x1e`,stderr:'',code:0},
+  'config --get core.sshCommand':{stdout:'',stderr:'',code:1},
+  ...overrides,
+ }
+}
+
+const mockFs={
+ realpathFn:async(p:string)=>p,
+ statFn:async()=>({isDirectory:()=>true}),
+ platform:'darwin' as NodeJS.Platform,
+}
+
+test('parseGitHubRemoteUrl accepts valid GitHub HTTPS and SSH remotes',()=>{
+ const accepted:[string,'https'|'ssh',string][]=[
+  ['https://github.com/octocat/hello-world.git','https','octocat/hello-world'],
+  ['https://github.com/octocat/hello-world','https','octocat/hello-world'],
+  ['git@github.com:octocat/hello-world.git','ssh','octocat/hello-world'],
+  ['git@github.com:octocat/my.repo','ssh','octocat/my.repo'],
+  ['ssh://git@github.com/octocat/hello-world.git','ssh','octocat/hello-world'],
+  ['ssh://git@github.com:22/octocat/hello-world.git','ssh','octocat/hello-world'],
+  ['https://github.com/a/b','https','a/b'],
+ ]
+ for(const [raw,transport,slug] of accepted){
+  const parsed=parseGitHubRemoteUrl(raw)
+  assert.equal(parsed.transport,transport,raw)
+  assert.equal(parsed.slug,slug,raw)
+  assert.equal(parsed.webUrl,`https://github.com/${slug}`,raw)
+ }
+})
+
+test('parseGitHubRemoteUrl rejects non-GitHub, credential-embedded, and unsafe URLs',()=>{
+ const rejected=[
+  '',
+  ' ',
+  'https://gitlab.com/octocat/hello-world.git',
+  'https://github.com.evil.com/octocat/hello-world.git',
+  'https://api.github.com/octocat/hello-world.git',
+  'git@bitbucket.org:octocat/hello-world.git',
+  'https://token@github.com/octocat/hello-world.git',
+  'https://user:pass@github.com/octocat/hello-world.git',
+  'https://@github.com/octocat/hello-world.git',
+  'ssh://git:secret@github.com/octocat/hello-world.git',
+  'ssh://other@github.com/octocat/hello-world.git',
+  'other@github.com:octocat/hello-world.git',
+  'git:pass@github.com:octocat/hello-world.git',
+  'http://github.com/octocat/hello-world.git',
+  'git://github.com/octocat/hello-world.git',
+  'file:///tmp/repo.git',
+  '/tmp/repo.git',
+  'https://github.com:443/octocat/hello-world.git',
+  'ssh://git@github.com:2222/octocat/hello-world.git',
+  'https://github.com/octocat/hello-world.git?foo=bar',
+  'https://github.com/octocat/hello-world.git#frag',
+  'https://github.com/octocat/hello-world/extra.git',
+  'https://github.com/octocat/repo.git.git',
+  'https://github.com/octocat/..git',
+  'https://github.com/-bad/repo.git',
+  'https://github.com/octocat/%2e%2e.git',
+  '-oProxyCommand=evil',
+  'https://github.com/octocat/hello-world.git\n',
+ ]
+ for(const raw of rejected){
+  assert.throws(()=>parseGitHubRemoteUrl(raw),`expected reject for ${JSON.stringify(raw)}`)
+ }
+})
+
+test('validateBranchName, validateSha, canonicalPathsEqual, and buildPushArgs enforce safety',()=>{
+ assert.equal(validateBranchName('main'),'main')
+ assert.equal(validateBranchName('feat/github-push'),'feat/github-push')
+ assert.throws(()=>validateBranchName('HEAD'))
+ assert.throws(()=>validateBranchName('-bad'))
+ assert.throws(()=>validateBranchName('a..b'))
+ assert.throws(()=>validateBranchName('bad branch'))
+ assert.equal(validateSha(SHA_A.toUpperCase()),SHA_A)
+ assert.throws(()=>validateSha('not-a-sha'))
+ assert.equal(canonicalPathsEqual('/repo/','/repo','darwin'),true)
+ assert.equal(canonicalPathsEqual('/repo/sub','/repo','darwin'),false)
+ assert.equal(canonicalPathsEqual('C:\\Repo\\','c:\\repo','win32'),true)
+
+ const args=buildPushArgs('feat/test',SHA_A)
+ assert.deepEqual(args,[
+  '-c','core.hooksPath=/dev/null',
+  'push',
+  '--no-verify',
+  '--no-follow-tags',
+  '--porcelain',
+  '--',
+  'origin',
+  `${SHA_A}:refs/heads/feat/test`,
+ ])
+ assert.equal(args.some(a=>/^(-f|--force|--force-with-lease|--mirror|--all|--tags)$/.test(a)),false)
+
+ const envDefault=buildGitEnv(false,{NODE_ENV:'test',PATH:'/usr/bin'})
+ assert.equal(envDefault.GIT_TERMINAL_PROMPT,'0')
+ assert.equal(envDefault.GCM_INTERACTIVE,'never')
+ assert.equal(envDefault.SSH_ASKPASS_REQUIRE,'never')
+ assert.equal(envDefault.GIT_SSH_COMMAND,'ssh -o BatchMode=yes')
+ const envCustom=buildGitEnv(true,{NODE_ENV:'test',PATH:'/usr/bin'})
+ assert.equal(envCustom.GIT_SSH_COMMAND,undefined)
+})
+
+test('parseStatusPorcelainZ, parsePushPorcelain, and sanitizeGitError handle edge cases',()=>{
+ const counts=parseStatusPorcelainZ('M  a.ts\0 M b.ts\0MM c.ts\0R  new.ts\0old.ts\0?? untracked.txt\0UU conflict.ts\0')
+ assert.deepEqual(counts,{total:6,staged:4,unstaged:3,untracked:1,conflicted:1})
+
+ assert.equal(parsePushPorcelain(`*\t${SHA_A}:refs/heads/main\t[new branch]\n`,'main').status,'created')
+ assert.equal(parsePushPorcelain(` \t${SHA_A}:refs/heads/main\taaa..bbb\n`,'main').status,'pushed')
+ assert.equal(parsePushPorcelain(`=\t${SHA_A}:refs/heads/main\t[up to date]\n`,'main').status,'up-to-date')
+ assert.throws(()=>parsePushPorcelain(`!\t${SHA_A}:refs/heads/main\t[rejected] (non-fast-forward)\n`,'main'),/force push is disabled/i)
+
+ const redacted=sanitizeGitError('fatal: unable to access https://ghp_secretToken123456@github.com/o/r.git/ Authorization: Bearer abcdef')
+ assert.equal(redacted.includes('ghp_secretToken123456'),false)
+ assert.equal(redacted.includes('abcdef'),false)
+ assert.match(sanitizeGitError('Authentication failed for https://github.com/o/r.git'),/non-interactive/i)
+ assert.match(sanitizeGitError('Permission denied (publickey)'),/SSH authentication/i)
+ assert.match(sanitizeGitError('',true),/timed out/i)
+})
+
+test('preview and push guards reject non-root, multiple push URLs, mirror, detached HEAD, active work, and stale state',async()=>{
+ // Subdirectory (not exact repo root)
+ await assert.rejects(
+  ()=>previewGitPush('p1','/repo/sub',{...mockFs,execGit:makeMockGit(baseHandlers()).runner}),
+  /exact root/i,
+ )
+
+ // Multiple push URLs
+ await assert.rejects(
+  ()=>previewGitPush('p1','/repo',{
+   ...mockFs,
+   execGit:makeMockGit(baseHandlers({
+    'remote get-url --push --all origin':{stdout:'https://github.com/a/b.git\nhttps://github.com/a/c.git\n',stderr:'',code:0},
+   })).runner,
+  }),
+  /Multiple push URLs/i,
+ )
+
+ // Mirror remote
+ await assert.rejects(
+  ()=>previewGitPush('p1','/repo',{
+   ...mockFs,
+   execGit:makeMockGit(baseHandlers({
+    'config --bool --get remote.origin.mirror':{stdout:'true\n',stderr:'',code:0},
+   })).runner,
+  }),
+  /Mirror remotes/i,
+ )
+
+ // Detached HEAD
+ await assert.rejects(
+  ()=>previewGitPush('p1','/repo',{
+   ...mockFs,
+   execGit:makeMockGit(baseHandlers({
+    'symbolic-ref --quiet --short HEAD':{stdout:'',stderr:'',code:1},
+   })).runner,
+  }),
+  /Detached HEAD/i,
+ )
+
+ // Active managed work blocks preview canPush and rejects executeGitPush
+ const previewBusy=await previewGitPush('p1','/repo',{
+  ...mockFs,
+  isManagedWorkActive:()=>true,
+  execGit:makeMockGit(baseHandlers()).runner,
+ })
+ assert.equal(previewBusy.canPush,false)
+ assert.equal(previewBusy.activeWork,true)
+ assert.match(previewBusy.blockedReason||'',/active runs/i)
+
+ await assert.rejects(
+  ()=>executeGitPush(
+   {project:'p1',expectedRepo:'octocat/hello-world',expectedBranch:'main',expectedSha:SHA_A,confirmed:true},
+   '/repo',
+   {...mockFs,isManagedWorkActive:()=>true,execGit:makeMockGit(baseHandlers()).runner,locks:new Set()},
+  ),
+  /active runs/i,
+ )
+
+ // Unconfirmed push rejected
+ await assert.rejects(
+  ()=>executeGitPush(
+   {project:'p1',expectedRepo:'octocat/hello-world',expectedBranch:'main',expectedSha:SHA_A,confirmed:false},
+   '/repo',
+   {...mockFs,execGit:makeMockGit(baseHandlers()).runner,locks:new Set()},
+  ),
+  /confirmation/i,
+ )
+
+ // Changed preview rejected
+ await assert.rejects(
+  ()=>executeGitPush(
+   {project:'p1',expectedRepo:'octocat/hello-world',expectedBranch:'main',expectedSha:SHA_B,confirmed:true},
+   '/repo',
+   {...mockFs,execGit:makeMockGit(baseHandlers()).runner,locks:new Set()},
+  ),
+  /changed since preview/i,
+ )
+
+ // Duplicate push prevented
+ const locks=new Set<string>(['project:p1'])
+ await assert.rejects(
+  ()=>executeGitPush(
+   {project:'p1',expectedRepo:'octocat/hello-world',expectedBranch:'main',expectedSha:SHA_A,confirmed:true},
+   '/repo',
+   {...mockFs,execGit:makeMockGit(baseHandlers()).runner,locks},
+  ),
+  /already in progress/i,
+ )
+
+ // Mock push succeeds with pinned refspec and sanitized commit URL
+ const mock=makeMockGit(baseHandlers({
+  '-c core.hooksPath=/dev/null push':{stdout:`*\t${SHA_A}:refs/heads/main\t[new branch]\n`,stderr:'',code:0},
+ }))
+ const res=await executeGitPush(
+  {project:'p1',expectedRepo:'octocat/hello-world',expectedBranch:'main',expectedSha:SHA_A,confirmed:true},
+  '/repo',
+  {...mockFs,execGit:mock.runner,locks:new Set()},
+ )
+ assert.equal(res.status,'created')
+ assert.equal(res.commitUrl,`https://github.com/octocat/hello-world/commit/${SHA_A}`)
+ const pushCall=mock.calls.find(c=>c.includes('push'))
+ assert.deepEqual(pushCall,buildPushArgs('main',SHA_A))
+})
+
+test('end-to-end local git fake transport pushes only committed HEAD and rejects non-fast-forward',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'orkestra-gitpush-'))
+ const bareDir=join(root,'origin.git')
+ const workDir=join(root,'work')
+ const otherDir=join(root,'other')
+ const fakeRemoteUrl='https://github.com/octocat/fake-repo.git'
+ const bareUrl=pathToFileURL(bareDir).href
+
+ try{
+  await runRealGit(root,['-c','init.defaultBranch=main','init','--bare',bareDir])
+  await runRealGit(bareDir,['symbolic-ref','HEAD','refs/heads/main'])
+  await runRealGit(root,['-c','init.defaultBranch=main','init',workDir])
+  await runRealGit(workDir,['symbolic-ref','HEAD','refs/heads/main'])
+  await runRealGit(workDir,['config','user.name','Test User'])
+  await runRealGit(workDir,['config','user.email','test@example.com'])
+  await runRealGit(workDir,['remote','add','origin',fakeRemoteUrl])
+
+  await writeFile(join(workDir,'committed.txt'),'hello v1\n','utf8')
+  await runRealGit(workDir,['add','committed.txt'])
+  await runRealGit(workDir,['commit','-m','Initial committed change'])
+  const headSha=(await runRealGit(workDir,['rev-parse','HEAD'])).trim()
+
+  // Local unstaged edit + untracked file must be reported in preview and excluded from push.
+  await writeFile(join(workDir,'committed.txt'),'hello v2 unstaged\n','utf8')
+  await writeFile(join(workDir,'untracked.txt'),'stay local\n','utf8')
+
+  // Redirect ONLY the push call to the local bare repo (zero network access).
+  const fakeTransportRunner:GitRunner=(args,opts)=>{
+   const nextArgs=args.includes('push')
+    ?['-c',`url.${bareUrl}.insteadOf=${fakeRemoteUrl}`,...args]
+    :args
+   return defaultGitRunner(nextArgs,opts)
+  }
+
+  const preview=await previewGitPush('proj-local',workDir,{
+   execGit:fakeTransportRunner,
+   isManagedWorkActive:()=>false,
+  })
+  assert.equal(preview.repo,'octocat/fake-repo')
+  assert.equal(preview.branch,'main')
+  assert.equal(preview.headSha,headSha)
+  assert.equal(preview.isFirstPush,true)
+  assert.equal(preview.commitsToPush,1)
+  assert.equal(preview.uncommitted.total,2)
+  assert.equal(preview.uncommitted.unstaged,1)
+  assert.equal(preview.uncommitted.untracked,1)
+  assert.equal(preview.canPush,true)
+
+  const pushed=await executeGitPush(
+   {
+    project:'proj-local',
+    expectedRepo:preview.repo,
+    expectedBranch:preview.branch,
+    expectedSha:preview.headSha,
+    confirmed:true,
+   },
+   workDir,
+   {execGit:fakeTransportRunner,isManagedWorkActive:()=>false,locks:new Set()},
+  )
+  assert.equal(pushed.status,'created')
+  assert.equal(pushed.commitUrl,`https://github.com/octocat/fake-repo/commit/${headSha}`)
+
+  const remoteSha=(await runRealGit(bareDir,['rev-parse','refs/heads/main'])).trim()
+  assert.equal(remoteSha,headSha)
+  const tree=(await runRealGit(bareDir,['ls-tree','--name-only','refs/heads/main'])).trim().split('\n')
+  assert.deepEqual(tree,['committed.txt'])
+  const tags=(await runRealGit(bareDir,['tag','-l'])).trim()
+  assert.equal(tags,'')
+
+  // Advance bare remote independently, then confirm non-force push rejects safely.
+  await runRealGit(root,['clone',bareDir,otherDir])
+  await runRealGit(otherDir,['config','user.name','Other User'])
+  await runRealGit(otherDir,['config','user.email','other@example.com'])
+  await writeFile(join(otherDir,'remote.txt'),'from remote\n','utf8')
+  await runRealGit(otherDir,['add','remote.txt'])
+  await runRealGit(otherDir,['commit','-m','Remote commit'])
+  await runRealGit(otherDir,['push','origin','main'])
+
+  await assert.rejects(
+   ()=>executeGitPush(
+    {
+     project:'proj-local',
+     expectedRepo:preview.repo,
+     expectedBranch:preview.branch,
+     expectedSha:headSha,
+     confirmed:true,
+    },
+    workDir,
+    {execGit:fakeTransportRunner,isManagedWorkActive:()=>false,locks:new Set()},
+   ),
+   /force push is disabled/i,
+  )
+ }finally{
+  await rm(root,{recursive:true,force:true})
+ }
+})
