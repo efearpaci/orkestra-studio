@@ -53,9 +53,12 @@ export function validChoice(provider:Provider,model:string,effort:string,access?
  return !!(m&&m.available&&mm&&mm.efforts.includes(effort)&&(!access||m.access.includes(access)))
 }
 
+// Everyday project commands Claude may run in Edit + workers without an approval prompt
+// (the side-panel chat cannot show one, so anything outside this list is refused).
+export const EDIT_DEV_COMMANDS=['git','npm','npx','node','pnpm','yarn','bun','python3','python','pip','pip3','ls','cat','mkdir','cp','mv','cd']
 const accessText={
  read:'READ ONLY: you may read files and answer, but must not edit files or launch workers. Use only your built-in file read/search tools; shell commands are blocked and will end your turn.',
- edit:'EDIT + WORKERS: you may launch Orkestra workers with the commands below and, only if the user explicitly asks, edit files inside the project. Other shell commands may be denied.',
+ edit:`EDIT + WORKERS: you may launch Orkestra workers with the commands below and, only if the user explicitly asks, edit files and run project commands (${EDIT_DEV_COMMANDS.join(', ')}) inside the project, e.g. to build, test, commit and push when asked. Other shell commands are denied; if one is needed, tell the user to switch this chat to Full auto.`,
  auto:'FULL AUTO: you may run commands without approval. Stay inside the project folder and the worker briefs folder.',
 }
 const followupPolicy='Reminder: management-only default to conserve GPT/Claude quota — answer conversation/status directly; for work or fixes write a concise private Helium engine plan (scope, constraints, acceptance tests, effort medium|high|xhigh, no shell commands in plans) and run one blocking engine call (no polling unless asked), review concise receipt/evidence only, send specific feedback to Helium and request verification instead of taking over even small fixes unless explicitly asked, avoid repeated context, stop unproductive retries and report blockers. Opus only if explicitly allowed (never via engine).'
@@ -207,7 +210,7 @@ type RoleCommandSpec={
  bin:string
  teamMode:boolean
 }
-function commandForRole(spec:RoleCommandSpec):{cmd:string;args:string[];stdin?:string;env?:Record<string,string>;newThread?:string}{
+export function commandForRole(spec:RoleCommandSpec):{cmd:string;args:string[];stdin?:string;env?:Record<string,string>;newThread?:string}{
  const access:Access=spec.role==='ceo'?'read':spec.access
  if(spec.provider==='claude'){
   const assignedThread=spec.thread||randomUUID()
@@ -237,7 +240,7 @@ function commandForRole(spec:RoleCommandSpec):{cmd:string;args:string[];stdin?:s
   }
   const py=windows?'python':'python3'
   const engCmd=`node "${join(spec.skillDir,'engine.mjs')}"`
-  const allow=[engCmd,join(spec.skillDir,'opus-worker'),`${py} ${join(spec.skillDir,'learn.py')}`,'git status','git diff','git log','ls']
+  const allow=[engCmd,join(spec.skillDir,'opus-worker'),`${py} ${join(spec.skillDir,'learn.py')}`,...EDIT_DEV_COMMANDS]
   const perm=access==='read'?['--permission-mode','plan']:access==='edit'?['--permission-mode','acceptEdits','--allowedTools',...allow.map(c=>`Bash(${c}:*)`)]:['--dangerously-skip-permissions']
   const teamFlags=spec.teamMode?['--safe-mode','--setting-sources','']:[]
   return {

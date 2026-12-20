@@ -664,12 +664,6 @@ async function runSimulatedUiChecks(browser, base, port, deadline, blockedExtern
   let simPage;
 
   try {
-    await simContext.addInitScript(() => {
-      try {
-        localStorage.setItem('theme', 'light');
-      } catch {}
-    });
-
     await simContext.route('**/*', async (route) => {
       const reqUrl = route.request().url();
       if (!isAllowedRequestUrl(reqUrl, port)) {
@@ -728,10 +722,10 @@ async function runSimulatedUiChecks(browser, base, port, deadline, blockedExtern
     await simPage.getByTestId('team-setup-strip').waitFor({ state: 'hidden' });
     assert.equal(await sendBtn.isEnabled(), true, 'Expected Send re-enabled after returning to Single mode');
 
-    // Capture optional desktop home screenshot (light mode, project selected, available model).
+    // Capture optional desktop home screenshot (dark mode, project selected, available model).
     await composer.fill('');
     assert.equal(await sendBtn.isDisabled(), true, 'Expected Send disabled when composer text is empty');
-    await saveScreenshot(simPage, 'home-light-desktop.png');
+    await saveScreenshot(simPage, 'home-desktop.png');
 
     // Verify Shift+Enter inserts newline without submitting.
     await composer.focus();

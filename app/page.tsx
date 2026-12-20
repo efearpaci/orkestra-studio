@@ -147,7 +147,7 @@ export default function Studio(){
  const [error,fail]=useState('')
  const [pair,compare]=useState('')
  const [ack,read]=useState<string[]>([])
- const [dark,theme]=useState(false)
+ const [dark,theme]=useState(true)
  const [expanded,expand]=useState(false)
  const [toolsOpen,setToolsOpen]=useState(false)
  const [pushTarget,setPushTarget]=useState<{project:string;locked:boolean}|null>(null)
@@ -217,10 +217,8 @@ export default function Studio(){
   const saved=localStorage.getItem('theme')
   if(saved==='dark'||saved==='light'){
    theme(saved==='dark')
-  }else if(typeof window!=='undefined'&&window.matchMedia?.('(prefers-color-scheme: dark)').matches){
-   theme(true)
   }else{
-   theme(false)
+   theme(true)
   }
  },[])
  useEffect(()=>{document.documentElement.dataset.theme=dark?'dark':'light'},[dark])

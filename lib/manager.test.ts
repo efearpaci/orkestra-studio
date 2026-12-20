@@ -5,7 +5,7 @@ import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,r
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {parseEvent,newSession,info,validChoice,buildPrompt,engineCmd,enginePath,heliumCmd} from './manager'
+import {parseEvent,newSession,info,validChoice,buildPrompt,engineCmd,enginePath,heliumCmd,commandForRole} from './manager'
 import type {Message,Usage,Provider} from './types'
 
 function run(provider:Provider,events:any[]){
@@ -204,4 +204,14 @@ test('installer installs engine without clobbering custom files and upgrades SKI
  }finally{
   rmSync(tmp,{recursive:true,force:true})
  }
+})
+
+test('Claude Edit + workers can build, test, commit and push without approval prompts',()=>{
+ const base={role:'single' as const,provider:'claude' as Provider,model:'claude-opus-5-5',effort:'high',dir:'/p',briefs:'/b',prompt:'x',skillDir:'/s',bin:'claude',teamMode:false}
+ const edit=commandForRole({...base,access:'edit'}).args
+ assert.ok(edit.includes('acceptEdits'))
+ for(const c of ['npm','npx','node','git'])assert.ok(edit.includes(`Bash(${c}:*)`),`missing ${c}`)
+ assert.equal(edit.includes('--dangerously-skip-permissions'),false)
+ const read=commandForRole({...base,access:'read'}).args
+ assert.equal(read.some(a=>a.startsWith('Bash(')),false)
 })
