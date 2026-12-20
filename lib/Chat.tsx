@@ -1,4 +1,5 @@
 'use client'
+import {Markdown} from './Markdown'
 import {
  useEffect,
  useId,
@@ -606,35 +607,6 @@ function groupMessages(messages:Message[]):TranscriptBlock[]{
   }
  }
  return blocks
-}
-
-type Part={type:'text'|'code';content:string}
-function parseFences(text:string):Part[]{
- const parts:Part[]=[]
- const re=/```[^\n]*\n?([\s\S]*?)```/g
- let last=0
- let m:RegExpExecArray|null
- function pushText(raw:string){
-  const t=raw.replace(/^\n/,'').replace(/\n$/,'')
-  if(t.trim())parts.push({type:'text',content:t})
- }
- while((m=re.exec(text))!==null){
-  if(m.index>last)pushText(text.slice(last,m.index))
-  parts.push({type:'code',content:m[1].replace(/\n$/,'')})
-  last=m.index+m[0].length
- }
- const rest=text.slice(last)
- if(rest){
-  const open=rest.indexOf('```')
-  if(open>=0){
-   if(open>0)pushText(rest.slice(0,open))
-   const after=rest.slice(open+3).replace(/^[^\n]*\n/,'')
-   parts.push({type:'code',content:after})
-  }else{
-   pushText(rest)
-  }
- }
- return parts
 }
 
 function ToolGroup({items}:{items:Message[]}){
@@ -1887,10 +1859,7 @@ export default function Chat({
  }
 
  function renderMessageParts(text:string){
-  return parseFences(text).map((p,i)=>p.type==='code'
-   ?<pre className="chat-code" key={i}><code>{p.content}</code></pre>
-   :<p className="chat-text" key={i}>{p.content}</p>
-  )
+  return <Markdown text={text}/>
  }
 
  function renderComposer(mode:'home'|'session'){
