@@ -5,6 +5,14 @@ import {active,api,cap,date,clock,duration,fmt,label,model,statuses,time} from '
 import type {Project,Run,Snapshot,Task} from './types'
 import {Provider} from './Timeline'
 import {DeviceFolderDialog,DeviceFolderPicker,type SelectedProject} from './DeviceFolderPicker'
+import {
+ ProjectConfigFields,
+ buildProjectFieldsPayload,
+ projectConfigFrom,
+ validateProjectConfig,
+ type ProjectConfigDraft,
+ type ProjectMeta,
+} from './ProjectConfig'
 const errMsg=(e:unknown)=>e instanceof Error?e.message:String(e)
 const defaultSend=(b:object)=>api(b)
 export function Dialog({title,children,close,drawer=false}:{title:string,children:ReactNode,close:()=>void,drawer?:boolean}){
@@ -81,7 +89,7 @@ export function ProjectForm({submit,close,send,onSelected}:{submit?:(v:any)=>Pro
  const mounted=useRef(true)
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[])
  const [showEmpty,setShowEmpty]=useState(false)
- const [emptyName,setEmptyName]=useState('')
+ const [config,setConfig]=useState<ProjectConfigDraft>(()=>projectConfigFrom())
  const [submitting,setSubmitting]=useState(false)
  const [err,setErr]=useState('')
  async function handlePicked(p:SelectedProject){
@@ -93,35 +101,95 @@ export function ProjectForm({submit,close,send,onSelected}:{submit?:(v:any)=>Pro
    <DeviceFolderPicker send={send} onConfirm={handlePicked}/>
    <hr/>
    {!showEmpty
-    ?<button type="button" className="textbtn" onClick={()=>{setShowEmpty(true);setErr('')}} style={{alignSelf:'flex-start'}}>Or create a new empty workspace inside Studio</button>
+    ?<button type="button" className="textbtn" onClick={()=>{setShowEmpty(true);setConfig(projectConfigFrom());setErr('')}} style={{alignSelf:'flex-start'}}>Or create a new empty workspace inside Studio</button>
     :<form className="stack" onSubmit={async e=>{
      e.preventDefault()
      if(submitting)return
-     const trimmed=emptyName.trim()
-     if(!trimmed){setErr('Enter a workspace name.');return}
+     const validationErr=validateProjectConfig(config)
+     if(validationErr){setErr(validationErr);return}
+     const payload={action:'project',...buildProjectFieldsPayload(config,'create')}
      setSubmitting(true);setErr('')
      try{
       if(onSelected){
-       const created=await send({action:'project',name:trimmed}) as SelectedProject
+       const created=await send(payload) as SelectedProject
        if(!mounted.current)return
        onSelected(created)
       }else if(submit){
-       await submit({action:'project',name:trimmed})
+       await submit(payload)
       }
      }catch(e){
       if(mounted.current){setErr(errMsg(e));setSubmitting(false)}
      }
     }}>
-     <label htmlFor={nameId}>New empty Studio workspace name
-      <input id={nameId} name="name" maxLength={60} value={emptyName} onChange={e=>{setEmptyName(e.target.value);setErr('')}} placeholder="Scratch workspace" aria-describedby={err?errId:undefined} disabled={submitting}/>
-     </label>
+     <div className="pcfg-panel">
+      <b>New empty Studio workspace</b>
+      <ProjectConfigFields
+       nameId={nameId}
+       namePlaceholder="Scratch workspace"
+       value={config}
+       disabled={submitting}
+       onChange={next=>{setConfig(next);setErr('')}}
+      />
+     </div>
      {err&&<p id={errId} className="warn" role="alert">{err}</p>}
      <div className="row" style={{justifyContent:'flex-end'}}>
       <button type="button" className="secondary" disabled={submitting} onClick={()=>{setShowEmpty(false);setErr('')}}>Cancel</button>
-      <button type="submit" className="primary" disabled={submitting||!emptyName.trim()}><FolderPlus size={15}/>{submitting?'Creating…':'Create empty workspace'}</button>
+      <button type="submit" className="primary" disabled={submitting||!config.name.trim()}><FolderPlus size={15}/>{submitting?'Creating…':'Create empty workspace'}</button>
      </div>
     </form>}
   </div>
+ </Dialog>
+}
+export function ProjectSettingsDialog({
+ project,
+ send,
+ close,
+ onSaved,
+}:{
+ project:ProjectMeta
+ send:(b:object)=>Promise<any>
+ close:()=>void
+ onSaved?:(project:ProjectMeta)=>void
+}){
+ const errId=useId()
+ const mounted=useRef(true)
+ useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[])
+ const [config,setConfig]=useState<ProjectConfigDraft>(()=>projectConfigFrom(project))
+ const [saving,setSaving]=useState(false)
+ const [err,setErr]=useState('')
+ return <Dialog title="Project settings" close={close}>
+  <form className="stack pcfg-settings-form" onSubmit={async e=>{
+   e.preventDefault()
+   if(saving)return
+   const validationErr=validateProjectConfig(config)
+   if(validationErr){setErr(validationErr);return}
+   setSaving(true);setErr('')
+   try{
+    const updated=await send({
+     action:'projectUpdate',
+     project:project.id,
+     ...buildProjectFieldsPayload(config,'update'),
+    }) as ProjectMeta
+    if(!mounted.current)return
+    onSaved?.(updated)
+    close()
+   }catch(e){
+    if(mounted.current){setErr(errMsg(e));setSaving(false)}
+   }
+  }}>
+   <ProjectConfigFields
+    autoFocusName
+    readOnlyPath={project.path}
+    value={config}
+    disabled={saving}
+    onChange={next=>{setConfig(next);setErr('')}}
+   />
+   {err&&<p id={errId} className="warn" role="alert">{err}</p>}
+   <div className="row pcfg-dialog-footer">
+    <button type="button" className="secondary" disabled={saving} onClick={close}>Cancel</button>
+    <button type="submit" className="primary" disabled={saving||!config.name.trim()}><Check size={15}/>{saving?'Saving…':'Save settings'}</button>
+   </div>
+  </form>
  </Dialog>
 }
 export function Inspector({id,close,s,retry,stop,inspect,compare}:{compare:()=>void;id:string;close:()=>void;s:Snapshot;retry:(r:Run)=>void;stop:(id:string)=>Promise<void>;inspect:(id:string)=>void}){

@@ -572,3 +572,335 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     await rm(baseTmp, { recursive: true, force: true });
   }
 });
+
+test('Project settings, team validation, instructions isolation, and team proposal gate', async () => {
+  const baseTmp = await createAllowedTempBase('orkestra-team-int-');
+  const dataDir = resolve(baseTmp, 'data');
+  let port = await getFreePort();
+  let base = `http://127.0.0.1:${port}`;
+  let srv = startServer(port, dataDir);
+
+  try {
+    await waitForReady(base);
+
+    // Create managed project with optional instructions, defaultAccess, defaultCeo
+    const alphaRes = await post(base, {
+      action: 'project',
+      name: 'AlphaTeam',
+      instructions: '  Keep changes minimal.\r\nNever call external APIs.  ',
+      defaultAccess: 'read',
+      defaultCeo: 'codex',
+    });
+    assert.equal(alphaRes.status, 200);
+    const alpha = await alphaRes.json();
+    assert.equal(alpha.name, 'AlphaTeam');
+    assert.equal(alpha.instructions, 'Keep changes minimal.\nNever call external APIs.');
+    assert.equal(alpha.defaultAccess, 'read');
+    assert.equal(alpha.defaultCeo, 'codex');
+
+    // Validation rejections on project create
+    assertRejected((await post(base, { action: 'project', name: '  alphateam  ' })).status);
+    assertRejected((await post(base, { action: 'project', name: 'TooLong', instructions: 'x'.repeat(4001) })).status);
+    assertRejected((await post(base, { action: 'project', name: 'Ctrl', instructions: 'bad\0inst' })).status);
+    assertRejected((await post(base, { action: 'project', name: 'NonStr', instructions: 42 })).status);
+    assertRejected((await post(base, { action: 'project', name: 'BadAccess', defaultAccess: 'auto' })).status);
+    assertRejected((await post(base, { action: 'project', name: 'BadCeo1', defaultCeo: 'agy' })).status);
+    assertRejected((await post(base, { action: 'project', name: 'BadCeo2', defaultCeo: 'single' })).status);
+    assertRejected((await post(base, { action: 'project', name: 'BadPathType', path: 123 })).status);
+
+    // External project reuse never mutates existing fields
+    const extDir = resolve(baseTmp, 'team-ext');
+    await mkdir(extDir, { recursive: true });
+    const extCreateRes = await post(base, {
+      action: 'project',
+      name: 'ExtTeam',
+      path: extDir,
+      instructions: 'Original instruction',
+      defaultAccess: 'read',
+      defaultCeo: 'codex',
+    });
+    assert.equal(extCreateRes.status, 200);
+    const extProj = await extCreateRes.json();
+    assertRejected((await post(base, { action: 'project', name: 'ExtTeam', path: extDir, defaultAccess: 'auto' })).status);
+    const extReuseRes = await post(base, {
+      action: 'project',
+      name: 'MutatedName',
+      path: extDir,
+      instructions: 'MUTATED',
+      defaultAccess: 'edit',
+      defaultCeo: 'claude',
+    });
+    assert.equal(extReuseRes.status, 200);
+    const extReused = await extReuseRes.json();
+    assert.equal(extReused.reused, true);
+    assert.equal(extReused.id, extProj.id);
+    assert.equal(extReused.name, 'ExtTeam');
+    assert.equal(extReused.instructions, 'Original instruction');
+    assert.equal(extReused.defaultAccess, 'read');
+    assert.equal(extReused.defaultCeo, 'codex');
+
+    // projectUpdate guards: unknown project, immutable path, rename collision
+    assertRejected((await post(base, { action: 'projectUpdate', project: randomUUID(), name: 'Ghost' })).status);
+    assertRejected((await post(base, { action: 'projectUpdate', project: alpha.id, name: 'AlphaTeam', path: alpha.path })).status);
+    assertRejected((await post(base, { action: 'projectUpdate', project: alpha.id, name: 'AlphaTeam', path: extDir })).status);
+    assertRejected((await post(base, { action: 'projectUpdate', project: alpha.id, name: '  playground  ' })).status);
+    assertRejected((await post(base, { action: 'projectUpdate', project: alpha.id, name: '  extteam  ' })).status);
+
+    // Valid projectUpdate (including casing change on own name) returns full Project
+    const updRes = await post(base, {
+      action: 'projectUpdate',
+      project: alpha.id,
+      name: 'alphateam',
+      instructions: '  Updated rule.  ',
+      defaultAccess: 'edit',
+      defaultCeo: 'claude',
+    });
+    assert.equal(updRes.status, 200);
+    const updatedAlpha = await updRes.json();
+    assert.equal(updatedAlpha.id, alpha.id);
+    assert.equal(updatedAlpha.path, alpha.path);
+    assert.equal(updatedAlpha.name, 'alphateam');
+    assert.equal(updatedAlpha.instructions, 'Updated rule.');
+    assert.equal(updatedAlpha.defaultAccess, 'edit');
+    assert.equal(updatedAlpha.defaultCeo, 'claude');
+
+    // Team sessionCreate validation rejections (no real provider execution)
+    const badCreates = [
+      { team: null, provider: 'codex', model: 'gpt-6.3-astra', effort: 'high', access: 'read' },
+      { team: { ceo: 'codex' }, provider: 'claude', model: 'claude-opus-5-5', effort: 'high', access: 'read' },
+      { team: { ceo: 'codex', ceoEffort: 'high', extra: 1 }, provider: 'claude', model: 'claude-opus-5-5', effort: 'high', access: 'read' },
+      { team: { ceo: 'agy', ceoEffort: 'high' }, provider: 'codex', model: 'gpt-6.3-astra', effort: 'high', access: 'read' },
+      { team: { ceo: 'codex', ceoEffort: 'low' }, provider: 'claude', model: 'claude-opus-5-5', effort: 'high', access: 'read' },
+      { team: { ceo: 'codex', ceoEffort: 'medium' }, provider: 'claude', model: 'claude-opus-5-5', effort: 'high', access: 'read' },
+      { team: { ceo: 'codex', ceoEffort: 'high' }, provider: 'codex', model: 'gpt-6.3-astra', effort: 'high', access: 'read' },
+      { team: { ceo: 'codex', ceoEffort: 'high' }, provider: 'claude', model: 'claude-sonnet-5-5', effort: 'high', access: 'read' },
+      { team: { ceo: 'claude', ceoEffort: 'high' }, provider: 'agy', model: 'gemini-helium', effort: 'high', access: 'read' },
+      { team: { ceo: 'claude', ceoEffort: 'high' }, provider: 'codex', model: 'gpt-6.3-astra', effort: 'medium', access: 'edit' },
+      { team: { ceo: 'codex', ceoEffort: 'high' }, provider: 'claude', model: 'claude-opus-5-5', effort: 'max', access: 'edit' },
+      { team: { ceo: 'codex', ceoEffort: 'high' }, provider: 'claude', model: 'claude-opus-5-5', effort: 'high' },
+      { team: { ceo: 'codex', ceoEffort: 'high' }, provider: 'claude', model: 'claude-opus-5-5', effort: 'high', access: 'admin' },
+    ];
+    for (const payload of badCreates) {
+      assertRejected((await post(base, { action: 'sessionCreate', project: alpha.id, text: 'hi', ...payload })).status);
+    }
+
+    // Stop server and seed legacy project, running team session, stale-phase session, CEO-only proposal session, PM proposal session, and legacy single session
+    await srv.stop();
+
+    const legacyProjId = randomUUID();
+    const legacyProjPath = resolve(dataDir, 'projects', legacyProjId);
+    await mkdir(legacyProjPath, { recursive: true });
+    const legacyProj = { id: legacyProjId, name: 'LegacyProj', path: legacyProjPath };
+
+    const validProposalJson = JSON.stringify({
+      kind: 'helium',
+      name: 'Offline check',
+      brief: 'Add offline check.',
+      mode: 'edit',
+      effort: 'high',
+    });
+
+    const runningTeamId = randomUUID();
+    const stalePhaseId = randomUUID();
+    const ceoOnlyPropId = randomUUID();
+    const pmPropId = randomUUID();
+    const legacySessId = randomUUID();
+    const now = 1_700_000_100_000;
+    const baseUsage = { input: 10, output: 5, thinking: 1, cached: 2, total: 15 };
+
+    const seedRows = [
+      ['projects', legacyProjId, legacyProj],
+      ['sessions', runningTeamId, {
+        id: runningTeamId,
+        title: 'Running team',
+        project: alpha.id,
+        provider: 'claude',
+        model: 'claude-opus-5-5',
+        effort: 'high',
+        access: 'edit',
+        status: 'running',
+        phase: 'ceo',
+        team: { ceo: 'codex', ceoEffort: 'high' },
+        ceoThread: 'ceo-thread-1',
+        thread: 'pm-thread-1',
+        instructions: 'HIDDEN_SNAPSHOT_SECRET',
+        created: now,
+        updated: now,
+        usage: baseUsage,
+        messages: [{ id: 'u1', role: 'user', text: 'Visible user text', at: now }],
+      }],
+      ['sessions', stalePhaseId, {
+        id: stalePhaseId,
+        title: 'Stale phase',
+        project: alpha.id,
+        provider: 'codex',
+        model: 'gpt-6.3-astra',
+        effort: 'high',
+        access: 'read',
+        status: 'idle',
+        phase: 'pm',
+        team: { ceo: 'claude', ceoEffort: 'xhigh' },
+        created: now,
+        updated: now,
+        usage: baseUsage,
+        messages: [{ id: 'u2', role: 'user', text: 'hello', at: now }],
+      }],
+      ['sessions', ceoOnlyPropId, {
+        id: ceoOnlyPropId,
+        title: 'CEO only proposal',
+        project: alpha.id,
+        provider: 'claude',
+        model: 'claude-opus-5-5',
+        effort: 'high',
+        access: 'edit',
+        status: 'idle',
+        team: { ceo: 'codex', ceoEffort: 'high' },
+        created: now,
+        updated: now,
+        usage: baseUsage,
+        messages: [
+          { id: 'u3', role: 'user', text: '/dispatch run check', at: now },
+          { id: 'c3', role: 'assistant', agent: 'ceo', text: validProposalJson, at: now + 1 },
+        ],
+      }],
+      ['sessions', pmPropId, {
+        id: pmPropId,
+        title: 'PM proposal',
+        project: alpha.id,
+        provider: 'claude',
+        model: 'claude-opus-5-5',
+        effort: 'high',
+        access: 'edit',
+        status: 'idle',
+        team: { ceo: 'codex', ceoEffort: 'high' },
+        created: now,
+        updated: now,
+        usage: baseUsage,
+        messages: [
+          { id: 'u4', role: 'user', text: '/dispatch run check', at: now },
+          { id: 'c4', role: 'assistant', agent: 'ceo', text: 'Use edit mode and high effort.', at: now + 1 },
+          { id: 'p4', role: 'assistant', agent: 'pm', text: validProposalJson, at: now + 2 },
+        ],
+      }],
+      ['sessions', legacySessId, {
+        id: legacySessId,
+        title: 'Legacy single',
+        project: legacyProjId,
+        provider: 'codex',
+        model: 'gpt-6.3-astra',
+        effort: 'medium',
+        access: 'read',
+        status: 'idle',
+        created: now,
+        updated: now,
+        usage: baseUsage,
+        messages: [{ id: 'u5', role: 'user', text: 'legacy prompt', at: now }],
+      }],
+    ];
+
+    const seedDb = new PGlite(join(dataDir, 'postgres'));
+    try {
+      for (const [kind, id, body] of seedRows) {
+        await seedDb.query(
+          'INSERT INTO objects VALUES ($1,$2,$3::jsonb) ON CONFLICT(kind,id) DO UPDATE SET body=EXCLUDED.body',
+          [kind, id, JSON.stringify(body)],
+        );
+      }
+    } finally {
+      await seedDb.close();
+    }
+
+    // Restart and verify persistence, startup phase recovery, preview isolation, and proposal gate
+    port = await getFreePort();
+    base = `http://127.0.0.1:${port}`;
+    srv = startServer(port, dataDir);
+    const snap = await waitForReady(base);
+
+    const alphaAfter = snap.projects.find((p) => p.id === alpha.id);
+    assert.equal(alphaAfter?.name, 'alphateam');
+    assert.equal(alphaAfter?.instructions, 'Updated rule.');
+    assert.equal(alphaAfter?.defaultAccess, 'edit');
+    assert.equal(alphaAfter?.defaultCeo, 'claude');
+
+    const runInfo = snap.sessions.find((s) => s.id === runningTeamId);
+    assert.equal(runInfo?.status, 'idle');
+    assert.equal(runInfo?.phase, undefined);
+    assert.deepEqual(runInfo?.team, { ceo: 'codex', ceoEffort: 'high' });
+    assert.equal(runInfo?.ceoThread, 'ceo-thread-1');
+    assert.equal(runInfo?.thread, 'pm-thread-1');
+    assert.equal('instructions' in (runInfo || {}), false);
+    assert.equal((runInfo?.preview || '').includes('HIDDEN_SNAPSHOT_SECRET'), false);
+
+    const staleInfo = snap.sessions.find((s) => s.id === stalePhaseId);
+    assert.equal(staleInfo?.status, 'idle');
+    assert.equal(staleInfo?.phase, undefined);
+    const staleDetail = await (await fetch(`${base}/api/studio?session=${stalePhaseId}`, { headers: { 'x-orkestra': '1' } })).json();
+    assert.equal(staleDetail.messages.length, 1);
+
+    const runDetail = await (await fetch(`${base}/api/studio?session=${runningTeamId}`, { headers: { 'x-orkestra': '1' } })).json();
+    assert.equal('instructions' in runDetail, false);
+    assert.match(runDetail.messages.at(-1)?.text || '', /Studio restarted/i);
+
+    // Clear project settings: empty or omitted defaultCeo means single mode
+    const clearRes = await post(base, {
+      action: 'projectUpdate',
+      project: alpha.id,
+      name: 'alphateam',
+      instructions: '',
+      defaultAccess: '',
+      defaultCeo: '',
+    });
+    assert.equal(clearRes.status, 200);
+    const cleared = await clearRes.json();
+    assert.equal('instructions' in cleared, false);
+    assert.equal('defaultAccess' in cleared, false);
+    assert.equal('defaultCeo' in cleared, false);
+    assert.equal(cleared.path, alpha.path);
+
+    const legacyUpdRes = await post(base, {
+      action: 'projectUpdate',
+      project: legacyProjId,
+      name: 'LegacyProj',
+      instructions: 'New instructions for future chats only',
+    });
+    assert.equal(legacyUpdRes.status, 200);
+    const legacyUpd = await legacyUpdRes.json();
+    assert.equal('defaultCeo' in legacyUpd, false);
+    assert.equal(legacyUpd.instructions, 'New instructions for future chats only');
+
+    // Existing legacy session is untouched by projectUpdate instructions
+    const legacyDetail = await (await fetch(`${base}/api/studio?session=${legacySessId}`, { headers: { 'x-orkestra': '1' } })).json();
+    assert.equal('instructions' in legacyDetail, false);
+    assert.equal('team' in legacyDetail, false);
+
+    // Reject mutating team/provider/ceoEffort via sessionSend or sessionUpdate
+    assertRejected((await post(base, { action: 'sessionSend', id: legacySessId, text: 'hi', team: { ceo: 'codex', ceoEffort: 'high' } })).status);
+    assertRejected((await post(base, { action: 'sessionSend', id: runningTeamId, text: 'hi', team: { ceo: 'claude', ceoEffort: 'high' } })).status);
+    assertRejected((await post(base, { action: 'sessionSend', id: runningTeamId, text: 'hi', ceoEffort: 'xhigh' })).status);
+    assertRejected((await post(base, { action: 'sessionSend', id: runningTeamId, text: 'hi', provider: 'codex' })).status);
+    assertRejected((await post(base, { action: 'sessionUpdate', id: runningTeamId, team: { ceo: 'claude', ceoEffort: 'high' } })).status);
+
+    // Team /dispatch proposal gate over HTTP: CEO-only JSON rejected, PM JSON surfaced, invalid approvals rejected
+    const ceoDetail = await (await fetch(`${base}/api/studio?session=${ceoOnlyPropId}`, { headers: { 'x-orkestra': '1' } })).json();
+    assert.equal(ceoDetail.proposal, undefined);
+    assert.equal(ceoDetail.messages[1].agent, 'ceo');
+    assertRejected((await post(base, { action: 'dispatchApprove', id: ceoOnlyPropId, messageId: 'c3' })).status);
+
+    const pmDetail = await (await fetch(`${base}/api/studio?session=${pmPropId}`, { headers: { 'x-orkestra': '1' } })).json();
+    assert.deepEqual(pmDetail.proposal, {
+      name: 'Offline check',
+      brief: 'Add offline check.',
+      mode: 'edit',
+      effort: 'high',
+    });
+    assert.equal(pmDetail.proposalMessageId, 'p4');
+    assert.equal(pmDetail.messages[1].agent, 'ceo');
+    assert.equal(pmDetail.messages[2].agent, 'pm');
+    assertRejected((await post(base, { action: 'dispatchApprove', id: pmPropId, messageId: 'stale' })).status);
+    assertRejected((await post(base, { action: 'dispatchApprove', id: pmPropId, messageId: 'p4', project: legacyProjId })).status);
+    assertRejected((await post(base, { action: 'dispatchApprove', id: pmPropId, messageId: 'p4' })).status);
+  } finally {
+    await srv?.stop();
+    await rm(baseTmp, { recursive: true, force: true });
+  }
+});

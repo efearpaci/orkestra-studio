@@ -2,9 +2,11 @@
 import {
  useEffect,
  useId,
+ useLayoutEffect,
  useMemo,
  useRef,
  useState,
+ type CSSProperties,
  type Dispatch,
  type KeyboardEvent as ReactKeyboardEvent,
  type SetStateAction,
@@ -22,6 +24,7 @@ import {
  FolderOpen,
  Loader2,
  MoreHorizontal,
+ Network,
  Pause,
  Pencil,
  Pin,
@@ -55,6 +58,27 @@ import {
 } from './view'
 import {DeviceFolderDialog} from './DeviceFolderPicker'
 import {isPausedConfig} from './LiveRoster'
+import {
+ DEFAULT_TEAM_PLAN,
+ TeamLockedPopover,
+ TeamMessageBlock,
+ TeamModeSwitch,
+ TeamPhaseStatus,
+ TeamPopoverForm,
+ TeamSetupStrip,
+ TeamThreadHeader,
+ getTeamRoles,
+ normalizeTeamEffort,
+ normalizeTeamPlan,
+ oppositeProvider,
+ readProjectDefaults,
+ resolveTeamAvailability,
+ teamButtonSummary,
+ type TeamAgent,
+ type TeamEffort,
+ type TeamPhase,
+ type TeamPlan,
+} from './TeamChat'
 
 export const DISPATCH_PREFIX='/dispatch '
 const TITLE_MAX=60
@@ -66,6 +90,18 @@ type PopoverKind=''|'plus'|'project'|'model'|'access'
 
 export type SessionGroup={project:string;label:string;sessions:SessionInfo[];latest:number}
 
+export type DraftSnapshot={
+ text:string
+ provider:ProviderId|''
+ model:string
+ effort:string
+ access:Access|''
+ mode?:'single'|'team'
+ team?:TeamPlan|null
+ userTouchedModel?:boolean
+ userTouchedAccess?:boolean
+}
+
 export type HomeComposerState={
  text:string
  project:string
@@ -76,6 +112,12 @@ export type HomeComposerState={
  effort:string
  access:Access|''
  error:string
+ mode?:'single'|'team'
+ team?:TeamPlan|null
+ defaultsForProject?:string
+ userTouchedModel?:boolean
+ userTouchedAccess?:boolean
+ draftsByProject?:Record<string,DraftSnapshot>
 }
 
 export function createInitialHomeState(project=''):HomeComposerState{
@@ -88,6 +130,334 @@ export function createInitialHomeState(project=''):HomeComposerState{
   effort:'',
   access:'',
   error:'',
+ }
+}
+
+export function stripProjectMeta(p:Project):Project{
+ const defaults=readProjectDefaults(p)
+ return {
+  id:p.id,
+  name:p.name,
+  path:p.path,
+  ...(defaults.defaultAccess?{defaultAccess:defaults.defaultAccess}:{}),
+  ...(defaults.defaultCeo?{defaultCeo:defaults.defaultCeo}:{}),
+ }
+}
+
+function snapshotFromHome(home:HomeComposerState):DraftSnapshot{
+ const safeAccess:Access|''=(home.access==='read'||home.access==='edit')?home.access:''
+ return {
+  text:home.text,
+  provider:home.provider,
+  model:home.model,
+  effort:home.effort,
+  // Never persist 'auto' in saved per-project drafts.
+  access:safeAccess,
+  mode:home.mode,
+  team:home.team??undefined,
+  userTouchedModel:home.userTouchedModel,
+  userTouchedAccess:home.userTouchedAccess,
+ }
+}
+
+export function hasMeaningfulDraft(home:HomeComposerState):boolean{
+ return Boolean(home.text.trim()||home.userTouchedModel||home.userTouchedAccess)
+}
+
+export function resolveEffectiveHomeProject(hs:HomeComposerState,scopedProject:string,projects:Project[]):string{
+ if(hs.project&&(projects.some(p=>p.id===hs.project)||hs.extraProject?.id===hs.project))return hs.project
+ if(hs.projectTouched)return ''
+ return pickDefaultProject(scopedProject,projects)
+}
+
+export type UnscopedDraftConflict={
+ toProjectId:string
+ toProject?:Project
+ fromText:string
+ existingText:string
+}
+
+export function findUnscopedDraftConflict(
+ home:HomeComposerState,
+ fromProjectId:string,
+ toProjectId:string,
+):{fromText:string;existingText:string}|null{
+ if(fromProjectId||!toProjectId)return null
+ const fromText=home.text
+ const existingText=home.draftsByProject?.[toProjectId]?.text||''
+ if(fromText.trim()&&existingText.trim()&&fromText!==existingText){
+  return {fromText,existingText}
+ }
+ return null
+}
+
+export type ResolvedHomeDraft={
+ mode:'single'|'team'
+ team:TeamPlan
+ pmEffort:TeamEffort
+ singleProvider:ProviderId|''
+ singleModel:string
+ singleEffort:string
+ access:Access
+ hasExplicitAccess:boolean
+ explicitAccess:Access|''
+}
+
+export function resolveEffectiveHomeDraft(
+ home:HomeComposerState,
+ effectiveProject:string,
+ selectedProject:Project|undefined,
+ managers:Manager[],
+):ResolvedHomeDraft{
+ const projectChanged=home.defaultsForProject!==undefined&&home.defaultsForProject!==effectiveProject
+ const fromNoProject=home.defaultsForProject===''
+ const saved=projectChanged&&!fromNoProject?home.draftsByProject?.[effectiveProject]:undefined
+ const defaults=readProjectDefaults(selectedProject)
+
+ const sourceTouchedModel=saved
+  ?Boolean(saved.userTouchedModel)
+  :projectChanged&&!fromNoProject
+   ?false
+   :Boolean(home.userTouchedModel)
+ const sourceTouchedAccess=saved
+  ?Boolean(saved.userTouchedAccess)
+  :projectChanged&&!fromNoProject
+   ?false
+   :Boolean(home.userTouchedAccess)
+
+ const ignoreUnscopedDefaults=fromNoProject&&!saved&&projectChanged
+ const sourceMode=saved
+  ?saved.mode
+  :projectChanged&&(!fromNoProject||!sourceTouchedModel)
+   ?undefined
+   :home.mode
+ const sourceTeam=saved
+  ?saved.team
+  :projectChanged&&(!fromNoProject||!sourceTouchedModel)
+   ?undefined
+   :home.team
+ const sourceProvider=saved
+  ?saved.provider
+  :projectChanged&&(!fromNoProject||!sourceTouchedModel)
+   ?''
+   :home.provider
+ const sourceModel=saved
+  ?saved.model
+  :projectChanged&&(!fromNoProject||!sourceTouchedModel)
+   ?''
+   :home.model
+ const sourceEffort=saved
+  ?saved.effort
+  :projectChanged&&(!fromNoProject||!sourceTouchedModel)
+   ?''
+   :home.effort
+ const sourceAccess:Access|''=saved
+  ?(saved.access==='auto'?'':saved.access)
+  :projectChanged&&(!fromNoProject||!sourceTouchedAccess)
+   ?''
+   :home.access
+
+ const hasExplicitModel=Boolean(sourceTouchedModel||(!ignoreUnscopedDefaults&&(sourceMode||sourceTeam||sourceProvider)))
+ const normalizedSourceTeam=normalizeTeamPlan(sourceTeam)
+
+ let mode:'single'|'team'='single'
+ let team:TeamPlan=DEFAULT_TEAM_PLAN
+ let pmEffort:TeamEffort='high'
+
+ if(sourceMode==='team'||(sourceMode!=='single'&&normalizedSourceTeam)){
+  mode='team'
+  team=normalizedSourceTeam||DEFAULT_TEAM_PLAN
+  pmEffort=normalizeTeamEffort(sourceEffort)
+ }else if(!hasExplicitModel&&defaults.defaultCeo){
+  mode='team'
+  team={ceo:defaults.defaultCeo,ceoEffort:'high'}
+  pmEffort='high'
+ }
+
+ const activeAccessList=mode==='team'
+  ?(managers.find(m=>m.provider===oppositeProvider(team.ceo))?.access||['read'])
+  :(resolveHomeManager(managers,sourceProvider).selectedManager?.access||[])
+
+ const hasExplicitAccess=Boolean(sourceAccess&&(sourceTouchedAccess||!projectChanged||Boolean(saved)||fromNoProject))
+ const access:Access=(sourceAccess&&activeAccessList.includes(sourceAccess))
+  ?sourceAccess
+  :pickSafeAccess(activeAccessList,defaults.defaultAccess)
+
+ return {
+  mode,
+  team,
+  pmEffort,
+  singleProvider:sourceProvider,
+  singleModel:sourceModel,
+  singleEffort:sourceEffort,
+  access,
+  hasExplicitAccess,
+  explicitAccess:sourceAccess,
+ }
+}
+
+export function switchHomeProjectState(
+ prev:HomeComposerState,
+ prevProjectId:string,
+ nextProjectId:string,
+ nextProjectObj:Project|undefined,
+ managers:Manager[],
+ extraProject?:Project,
+):HomeComposerState{
+ const drafts:Record<string,DraftSnapshot>={...(prev.draftsByProject||{})}
+ const saved=drafts[nextProjectId]
+ const defaults=readProjectDefaults(nextProjectObj)
+ const fromNoProject=prevProjectId===''
+ if(prevProjectId){
+  if(hasMeaningfulDraft(prev))drafts[prevProjectId]=snapshotFromHome(prev)
+  else delete drafts[prevProjectId]
+ }else if(nextProjectId){
+  if(saved&&prev.text.trim()&&saved.text.trim()&&prev.text!==saved.text){
+   // Never silently discard an unscoped draft when restoring a different project draft.
+   drafts['']=snapshotFromHome(prev)
+  }else{
+   delete drafts['']
+  }
+ }
+ const baseText=saved?saved.text:(fromNoProject?prev.text:'')
+
+ let nextMode:'single'|'team'='single'
+ let nextTeam:TeamPlan|null=null
+ let nextProvider:ProviderId|''=''
+ let nextModel=''
+ let nextEffort=''
+ let nextAccess:Access|''=''
+ let nextTouchedModel=false
+ let nextTouchedAccess=false
+
+ if(saved){
+  nextMode=saved.mode==='team'||(saved.mode!=='single'&&normalizeTeamPlan(saved.team))?'team':'single'
+  nextTeam=nextMode==='team'?(normalizeTeamPlan(saved.team)||DEFAULT_TEAM_PLAN):null
+  nextProvider=saved.provider
+  nextModel=saved.model
+  nextEffort=saved.effort
+  // Never restore 'auto' on project switch.
+  nextAccess=saved.access==='auto'?'':saved.access
+  nextTouchedModel=Boolean(saved.userTouchedModel)
+  nextTouchedAccess=Boolean(saved.userTouchedAccess)
+ }else if(fromNoProject&&(prev.userTouchedModel||prev.userTouchedAccess)){
+  if(prev.userTouchedModel){
+   nextMode=prev.mode==='team'?'team':'single'
+   nextTeam=nextMode==='team'?(normalizeTeamPlan(prev.team)||DEFAULT_TEAM_PLAN):null
+   nextProvider=prev.provider
+   nextModel=prev.model
+   nextEffort=prev.effort
+   nextTouchedModel=true
+  }else if(defaults.defaultCeo){
+   const roles=getTeamRoles({ceo:defaults.defaultCeo,ceoEffort:'high'})
+   nextMode='team'
+   nextTeam={ceo:defaults.defaultCeo,ceoEffort:'high'}
+   nextProvider=roles.pm.provider
+   nextModel=roles.pm.model
+   nextEffort='high'
+  }
+  if(prev.userTouchedAccess&&prev.access!=='auto'){
+   nextAccess=prev.access
+   nextTouchedAccess=true
+  }else{
+   const allowed=nextMode==='team'
+    ?(managers.find(m=>m.provider===oppositeProvider((nextTeam||DEFAULT_TEAM_PLAN).ceo))?.access||['read'])
+    :(resolveHomeManager(managers,nextProvider).selectedManager?.access||[])
+   nextAccess=nextProjectObj&&allowed.length?pickSafeAccess(allowed,defaults.defaultAccess):''
+  }
+ }else{
+  if(defaults.defaultCeo){
+   const roles=getTeamRoles({ceo:defaults.defaultCeo,ceoEffort:'high'})
+   nextMode='team'
+   nextTeam={ceo:defaults.defaultCeo,ceoEffort:'high'}
+   nextProvider=roles.pm.provider
+   nextModel=roles.pm.model
+   nextEffort='high'
+  }
+  const allowed=nextMode==='team'
+   ?(managers.find(m=>m.provider===oppositeProvider((nextTeam||DEFAULT_TEAM_PLAN).ceo))?.access||['read'])
+   :(resolveHomeManager(managers,nextProvider).selectedManager?.access||[])
+  nextAccess=nextProjectObj&&allowed.length?pickSafeAccess(allowed,defaults.defaultAccess):''
+ }
+
+ return {
+  ...prev,
+  text:baseText,
+  project:nextProjectId,
+  projectTouched:Boolean(nextProjectId),
+  ...(extraProject?{extraProject:stripProjectMeta(extraProject)}:{}),
+  provider:nextProvider,
+  model:nextModel,
+  effort:nextEffort,
+  access:nextAccess,
+  error:'',
+  mode:nextMode,
+  team:nextTeam,
+  defaultsForProject:nextProjectId,
+  userTouchedModel:nextTouchedModel,
+  userTouchedAccess:nextTouchedAccess,
+  draftsByProject:drafts,
+ }
+}
+
+export function applyUnscopedDraftChoice(
+ prev:HomeComposerState,
+ toProjectId:string,
+ toProjectObj:Project|undefined,
+ managers:Manager[],
+ choice:'current'|'saved',
+ extraProject?:Project,
+):HomeComposerState{
+ if(choice==='saved'){
+  return switchHomeProjectState(prev,'',toProjectId,toProjectObj,managers,extraProject)
+ }
+ const drafts:Record<string,DraftSnapshot>={...(prev.draftsByProject||{})}
+ delete drafts[toProjectId]
+ delete drafts['']
+ return switchHomeProjectState({...prev,draftsByProject:drafts},'',toProjectId,toProjectObj,managers,extraProject)
+}
+
+export function applyProjectDefaultsToHome(
+ prev:HomeComposerState,
+ project:Project,
+ managers:Manager[],
+):HomeComposerState{
+ const defaults=readProjectDefaults(project)
+ const drafts=prev.draftsByProject?{...prev.draftsByProject}:undefined
+ if(drafts)delete drafts[project.id]
+ let nextMode:'single'|'team'='single'
+ let nextTeam:TeamPlan|null=null
+ let nextProvider:ProviderId|''=''
+ let nextModel=''
+ let nextEffort=''
+ if(defaults.defaultCeo){
+  const roles=getTeamRoles({ceo:defaults.defaultCeo,ceoEffort:'high'})
+  nextMode='team'
+  nextTeam={ceo:defaults.defaultCeo,ceoEffort:'high'}
+  nextProvider=roles.pm.provider
+  nextModel=roles.pm.model
+  nextEffort='high'
+ }
+ const allowed=nextMode==='team'
+  ?(managers.find(m=>m.provider===oppositeProvider((nextTeam||DEFAULT_TEAM_PLAN).ceo))?.access||['read'])
+  :(resolveHomeManager(managers,nextProvider).selectedManager?.access||[])
+ const nextAccess=allowed.length?pickSafeAccess(allowed,defaults.defaultAccess):''
+ return {
+  ...prev,
+  project:project.id,
+  projectTouched:true,
+  ...(prev.extraProject?.id===project.id?{extraProject:stripProjectMeta(project)}:{}),
+  mode:nextMode,
+  team:nextTeam,
+  provider:nextProvider,
+  model:nextModel,
+  effort:nextEffort,
+  access:nextAccess,
+  error:'',
+  defaultsForProject:project.id,
+  userTouchedModel:false,
+  userTouchedAccess:false,
+  ...(drafts?{draftsByProject:drafts}:{}),
  }
 }
 
@@ -290,6 +660,7 @@ export function ChatRailHistory({
  onRenamed,
  emptyText='No chats yet.',
  forceExpanded=false,
+ flat=false,
 }:{
  sessions:SessionInfo[]
  projects:Project[]
@@ -300,9 +671,11 @@ export function ChatRailHistory({
  onRenamed?:(id:string,title:string)=>void
  emptyText?:string
  forceExpanded?:boolean
+ flat?:boolean
 }){
  const sorted=useMemo(()=>[...sessions].sort((a,b)=>b.updated-a.updated),[sessions])
  const {pinned:pinnedSessions,rest:unpinnedSessions}=useMemo(()=>splitPinned(sorted),[sorted])
+ const flatRows=useMemo(()=>[...pinnedSessions,...unpinnedSessions],[pinnedSessions,unpinnedSessions])
  const sessionGroups=useMemo(()=>groupSessions(unpinnedSessions,projects),[unpinnedSessions,projects])
 
  const [collapsed,setCollapsed]=useState<Record<string,boolean>>({})
@@ -503,6 +876,7 @@ export function ChatRailHistory({
       className={'chat-dot chat-dot-'+item.status}
       aria-label={sessionStatusLabel[item.status]}
      />}
+     {flat&&item.pinned&&<Pin size={11} className="chat-item-pin" aria-label="Pinned"/>}
      <span className="chat-item-title">{label}</span>
     </button>
     <div className="chat-item-menu" ref={isMenuOpen?menuWrapRef:undefined}>
@@ -548,7 +922,9 @@ export function ChatRailHistory({
 
  return <div className="chat-rail-wrap">
   {sideError&&<p className="chat-rail-err" role="alert">{sideError}</p>}
-  {!sorted.length?<p className="chat-rail-empty">{emptyText}</p>:<div className="chat-rail-list">
+  {!sorted.length?<p className="chat-rail-empty">{emptyText}</p>:flat?<div className="chat-rail-list chat-rail-flat" data-testid="chat-rail-flat">
+   {flatRows.map(renderRow)}
+  </div>:<div className="chat-rail-list">
    {pinnedSessions.length>0&&<div className="chat-group" role="group" aria-label="Pinned">
     <div className="chat-group-head">
      <span className="chat-group-label chat-group-pin"><Pin size={11} aria-hidden="true"/><span>Pinned</span></span>
@@ -590,6 +966,7 @@ export default function Chat({
  initialSession,
  onSessionChange,
  onSelectProject,
+ onDraftConflict,
  homeState:controlledHome,
  setHomeState:setControlledHome,
  sessionDrafts:controlledDrafts,
@@ -605,6 +982,7 @@ export default function Chat({
  initialSession?:string
  onSessionChange?:(id:string)=>void
  onSelectProject?:(projectId:string)=>void
+ onDraftConflict?:(conflict:UnscopedDraftConflict)=>void
  homeState?:HomeComposerState
  setHomeState?:Dispatch<SetStateAction<HomeComposerState>>
  sessionDrafts?:Record<string,string>
@@ -638,6 +1016,7 @@ export default function Chat({
  const [pinningHead,setPinningHead]=useState(false)
 
  const [openPop,setOpenPop]=useState<PopoverKind>('')
+ const [popStyle,setPopStyle]=useState<CSSProperties|undefined>(undefined)
  const [choosingFolder,setChoosingFolder]=useState(false)
 
  const [sending,setSending]=useState(false)
@@ -653,6 +1032,7 @@ export default function Chat({
  const transcriptRef=useRef<HTMLDivElement>(null)
  const composerRef=useRef<HTMLTextAreaElement>(null)
  const controlsRef=useRef<HTMLDivElement>(null)
+ const popRef=useRef<HTMLDivElement>(null)
  const plusBtnRef=useRef<HTMLButtonElement>(null)
  const projectBtnRef=useRef<HTMLButtonElement>(null)
  const modelBtnRef=useRef<HTMLButtonElement>(null)
@@ -674,6 +1054,8 @@ export default function Chat({
  const providerSelectId=useId()
  const modelSelectId=useId()
  const effortSelectId=useId()
+ const teamCeoEffortId=useId()
+ const teamPmEffortId=useId()
 
  function pickSession(id:string){
   prevInitialRef.current=id
@@ -766,35 +1148,87 @@ export default function Chat({
  },[headMenuOpen])
 
  // Home composer derived state (respects live availability updates).
- const managedProjectIds=useMemo(()=>new Set(s.projects.map(p=>p.id)),[s.projects])
- const validExtraProject=home.extraProject&&home.extraProject.id===home.project?home.extraProject:undefined
- const hasChosenHomeProject=Boolean(home.project&&(managedProjectIds.has(home.project)||validExtraProject))
- const effectiveHomeProject=hasChosenHomeProject
-  ?home.project
-  :home.projectTouched
-   ?''
-   :pickDefaultProject(project,s.projects)
+ const homeRef=useRef(home)
+ homeRef.current=home
+ const effectiveHomeProject=useMemo(
+  ()=>resolveEffectiveHomeProject(home,project,s.projects),
+  [home,project,s.projects],
+ )
  const selectedHomeProject=s.projects.find(p=>p.id===effectiveHomeProject)
   ||(home.extraProject&&home.extraProject.id===effectiveHomeProject?home.extraProject:undefined)
  const homeProjectRef=useRef(effectiveHomeProject)
  homeProjectRef.current=effectiveHomeProject
+
+ const resolvedHome=useMemo(
+  ()=>resolveEffectiveHomeDraft(home,effectiveHomeProject,selectedHomeProject,s.managers),
+  [home,effectiveHomeProject,selectedHomeProject,s.managers],
+ )
+ const homeMode=resolvedHome.mode
+ const effectiveTeam=resolvedHome.team
+ const effectiveTeamPmEffort=resolvedHome.pmEffort
+ const homeProjectMismatch=Boolean(home.defaultsForProject&&home.defaultsForProject!==effectiveHomeProject)
+ const displayedHomeText=homeProjectMismatch
+  ?(home.draftsByProject?.[effectiveHomeProject]?.text||'')
+  :home.text
+
+ const teamAvailability=useMemo(
+  ()=>resolveTeamAvailability(s.managers,effectiveTeam,effectiveTeamPmEffort),
+  [s.managers,effectiveTeam,effectiveTeamPmEffort],
+ )
 
  const {
   availableManagers,
   selectedManager:homeManager,
   explicitUnavailable:explicitProviderUnavailable,
   hasAvailableManager,
- }=useMemo(()=>resolveHomeManager(s.managers,home.provider),[s.managers,home.provider])
+ }=useMemo(()=>resolveHomeManager(s.managers,resolvedHome.singleProvider),[s.managers,resolvedHome.singleProvider])
  const homeModels=homeManager?.models||[]
- const homeModel=homeModels.find(m=>m.id===home.model)||homeModels[0]
+ const homeModel=homeModels.find(m=>m.id===resolvedHome.singleModel)||homeModels[0]
  const homeEfforts=homeModel?.efforts||[]
- const effectiveHomeEffort=pickEffort(homeEfforts,home.effort)
- const effectiveHomeAccess:Access=(home.access&&homeManager?.access.includes(home.access))
-  ?home.access
-  :pickSafeAccess(homeManager?.access||[])
+ const effectiveHomeEffort=pickEffort(homeEfforts,resolvedHome.singleEffort)
+ const effectiveHomeAccess:Access=resolvedHome.access
 
- const homeTextRef=useRef(home.text)
- homeTextRef.current=home.text
+ const homeTextRef=useRef(displayedHomeText)
+ homeTextRef.current=displayedHomeText
+
+ // Apply project defaults once per selected project for new drafts; preserve user edits on refreshes.
+ // Also isolate per-project drafts and prevent role/permission carryover if project changes externally.
+ const managersRef=useRef(s.managers)
+ managersRef.current=s.managers
+ useEffect(()=>{
+  if(selected)return
+  if(home.defaultsForProject===effectiveHomeProject)return
+  const projObj=selectedHomeProject
+  const mgrs=managersRef.current
+  setHome(prev=>{
+   if(prev.defaultsForProject===effectiveHomeProject)return prev
+   if(prev.defaultsForProject!==undefined){
+    return switchHomeProjectState(prev,prev.defaultsForProject,effectiveHomeProject,projObj,mgrs)
+   }
+   const resolved=resolveEffectiveHomeDraft(prev,effectiveHomeProject,projObj,mgrs)
+   const defaults=readProjectDefaults(projObj)
+   if(resolved.mode==='team'){
+    const roles=getTeamRoles(resolved.team)
+    return {
+     ...prev,
+     mode:'team',
+     team:resolved.team,
+     provider:roles.pm.provider,
+     model:roles.pm.model,
+     effort:resolved.pmEffort,
+     access:prev.access||(defaults.defaultAccess?resolved.access:''),
+     defaultsForProject:effectiveHomeProject,
+    }
+   }
+   return {
+    ...prev,
+    mode:prev.mode||(defaults.defaultCeo?'team':'single'),
+    team:prev.team??null,
+    access:prev.access||(defaults.defaultAccess?resolved.access:''),
+    defaultsForProject:effectiveHomeProject,
+   }
+  })
+ },[selected,effectiveHomeProject,selectedHomeProject,home.defaultsForProject,setHome])
 
  // Active session derived state.
  const info:SessionInfo|undefined=selected?s.sessions.find(x=>x.id===selected):undefined
@@ -805,7 +1239,10 @@ export default function Chat({
  const sessionDraft=selected?(sessionDrafts[selected]||''):''
  const sessionDraftRef=useRef(sessionDraft)
  sessionDraftRef.current=sessionDraft
- const composerValue=selected?sessionDraft:home.text
+ const composerValue=selected?sessionDraft:displayedHomeText
+ const sessionTeam=headerData?normalizeTeamPlan(headerData.team):null
+ const sessionPhase:TeamPhase|undefined=headerData?.phase
+ const sessionTeamPmEffort:TeamEffort=normalizeTeamEffort(headerData?.effort)
 
  const activeProposal=useMemo(()=>{
   if(!activeSession||!activeSession.proposal||!activeSession.proposalMessageId)return null
@@ -854,8 +1291,6 @@ export default function Chat({
 
  const sessionManager=headerData?s.managers.find(m=>m.provider===headerData.provider):undefined
  const composerModels=sessionManager?.models||[]
- const managersRef=useRef(s.managers)
- managersRef.current=s.managers
  const headerProvider=headerData?.provider
  const headerModel=headerData?.model
  const headerEffort=headerData?.effort
@@ -902,7 +1337,13 @@ export default function Chat({
    setSessionDrafts(prev=>prev[selected]===next?prev:{...prev,[selected]:next})
    if(handoffNotice)setHandoffNotice('')
   }else{
-   setHome(prev=>({...prev,text:next,error:''}))
+   setHome(prev=>{
+    if(prev.defaultsForProject!==undefined&&prev.defaultsForProject!==effectiveHomeProject){
+     const base=switchHomeProjectState(prev,prev.defaultsForProject,effectiveHomeProject,selectedHomeProject,s.managers)
+     return {...base,text:next,error:''}
+    }
+    return {...prev,text:next,error:''}
+   })
    if(homeHandoffNotice)setHomeHandoffNotice('')
   }
  }
@@ -912,14 +1353,86 @@ export default function Chat({
  const activeAccess:Access=selected?(headerData?.access||'read'):effectiveHomeAccess
  const readOnlyDispatch=activeAccess==='read'
 
+ // Position-aware desktop popover clamping (upward preference on home, viewport-bounded with internal scroll).
+ // Mobile (<=640px) leaves popStyle undefined so CSS fixed bottom-sheet drawers win.
+ useLayoutEffect(()=>{
+  if(!openPop){setPopStyle(undefined);return}
+  function measure(){
+   const pop=popRef.current
+   const trigger=openPop==='plus'
+    ?plusBtnRef.current
+    :openPop==='project'
+     ?projectBtnRef.current
+     :openPop==='model'
+      ?modelBtnRef.current
+      :accessBtnRef.current
+   if(!pop||!trigger||window.innerWidth<=640){
+    setPopStyle(undefined)
+    return
+   }
+   const margin=12
+   const gap=8
+   const tr=trigger.getBoundingClientRect()
+   const spaceAbove=Math.max(0,tr.top-margin-gap)
+   const spaceBelow=Math.max(0,window.innerHeight-tr.bottom-margin-gap)
+   const borderY=Math.max(0,pop.offsetHeight-pop.clientHeight)
+   const naturalH=pop.scrollHeight+borderY
+   const openUp=spaceAbove>=Math.min(naturalH,320)||spaceAbove>=spaceBelow
+   const available=openUp?spaceAbove:spaceBelow
+   const maxHeight=Math.max(0,Math.min(440,Math.floor(available)))
+   const maxW=Math.max(0,window.innerWidth-margin*2)
+   const measuredW=Math.min(Math.max(pop.offsetWidth,236),320,maxW)
+   const left=Math.max(margin,Math.min(tr.left,window.innerWidth-margin-measuredW))
+   const next:CSSProperties=openUp
+    ?{
+     position:'fixed',
+     top:'auto',
+     bottom:`${Math.round(Math.max(margin,Math.min(window.innerHeight-margin,window.innerHeight-tr.top+gap)))}px`,
+     left:`${Math.round(left)}px`,
+     right:'auto',
+     maxHeight:`${maxHeight}px`,
+    }
+    :{
+     position:'fixed',
+     top:`${Math.round(Math.max(margin,Math.min(window.innerHeight-margin,tr.bottom+gap)))}px`,
+     bottom:'auto',
+     left:`${Math.round(left)}px`,
+     right:'auto',
+     maxHeight:`${maxHeight}px`,
+    }
+   setPopStyle(prev=>{
+    if(prev
+     &&prev.top===next.top
+     &&prev.bottom===next.bottom
+     &&prev.left===next.left
+     &&prev.maxHeight===next.maxHeight
+     &&prev.position===next.position)return prev
+    return next
+   })
+  }
+  function onScroll(e:Event){
+   if(popRef.current&&e.target instanceof Node&&popRef.current.contains(e.target))return
+   measure()
+  }
+  measure()
+  window.addEventListener('resize',measure)
+  document.addEventListener('scroll',onScroll,true)
+  return()=>{
+   window.removeEventListener('resize',measure)
+   document.removeEventListener('scroll',onScroll,true)
+  }
+ },[openPop,selected,homeMode,effectiveHomeProject,s.projects.length,home.extraProject?.id,home.error,actionError,teamAvailability.ready,composerValue.length])
+
  const canSendHome=!sending
-  &&hasAvailableManager
-  &&!explicitProviderUnavailable
-  &&Boolean(homeManager?.available)
-  &&Boolean(homeModel)
   &&Boolean(effectiveHomeProject)
-  &&Boolean(home.text.trim())
+  &&Boolean(displayedHomeText.trim())
   &&!emptyDispatch
+  &&(homeMode==='team'
+   ?teamAvailability.ready
+   :(hasAvailableManager
+    &&!explicitProviderUnavailable
+    &&Boolean(homeManager?.available)
+    &&Boolean(homeModel)))
 
  const canSendSession=!sending
   &&Boolean(selected)
@@ -927,16 +1440,117 @@ export default function Chat({
   &&Boolean(sessionDraft.trim())
   &&!emptyDispatch
 
+ function handleHomeModeChange(nextMode:'single'|'team',pickAvailable=false){
+  setHome(prev=>{
+   const base=prev.defaultsForProject!==undefined&&prev.defaultsForProject!==effectiveHomeProject
+    ?switchHomeProjectState(prev,prev.defaultsForProject,effectiveHomeProject,selectedHomeProject,s.managers)
+    :prev
+   if(nextMode==='team'){
+    const plan=normalizeTeamPlan(base.team)||DEFAULT_TEAM_PLAN
+    const roles=getTeamRoles(plan)
+    const pmMgr=s.managers.find(m=>m.provider===roles.pm.provider)
+    const safePrevAccess:Access|''=base.access&&base.access!=='auto'&&pmMgr?.access.includes(base.access)?base.access:''
+    return {
+     ...base,
+     mode:'team',
+     team:plan,
+     provider:roles.pm.provider,
+     model:roles.pm.model,
+     effort:normalizeTeamEffort(base.mode==='team'?base.effort:'high'),
+     access:safePrevAccess,
+     userTouchedModel:true,
+     defaultsForProject:effectiveHomeProject,
+     error:'',
+    }
+   }
+   const fallbackMgr=pickAvailable
+    ?s.managers.find(m=>m.available)
+    :(s.managers.find(m=>m.provider===base.provider&&m.available)||s.managers.find(m=>m.available))
+   const mdl=fallbackMgr?.models[0]
+   const keepCurrent=!pickAvailable&&base.provider&&s.managers.some(m=>m.provider===base.provider&&m.available)
+   const nextProvider:ProviderId|''=keepCurrent?base.provider:(fallbackMgr?.provider||'')
+   const nextModel=keepCurrent?(base.model||mdl?.id||''):(mdl?.id||'')
+   const nextMgr=s.managers.find(m=>m.provider===nextProvider)
+   const nextEfforts=nextMgr?.models.find(m=>m.id===nextModel)?.efforts||[]
+   const safeAccess:Access|''=base.access&&base.access!=='auto'&&nextMgr?.access.includes(base.access)?base.access:''
+   return {
+    ...base,
+    mode:'single',
+    team:null,
+    provider:nextProvider,
+    model:nextModel,
+    effort:pickEffort(nextEfforts,keepCurrent?base.effort:''),
+    access:safeAccess,
+    userTouchedModel:true,
+    defaultsForProject:effectiveHomeProject,
+    error:'',
+   }
+  })
+ }
+
+ function handleHomeTeamSwap(){
+  setHome(prev=>{
+   const resolved=resolveEffectiveHomeDraft(prev,effectiveHomeProject,selectedHomeProject,s.managers)
+   const nextCeo=oppositeProvider(resolved.team.ceo)
+   const nextCeoEffort=resolved.pmEffort
+   const nextPmEffort=resolved.team.ceoEffort
+   const nextTeam:TeamPlan={ceo:nextCeo,ceoEffort:nextCeoEffort}
+   const roles=getTeamRoles(nextTeam)
+   const nextPmMgr=s.managers.find(m=>m.provider===roles.pm.provider)
+   // Never carry 'auto' across a CEO/PM swap.
+   const safeAccess:Access|''=prev.access&&prev.access!=='auto'&&nextPmMgr?.access.includes(prev.access)?prev.access:''
+   return {
+    ...prev,
+    mode:'team',
+    team:nextTeam,
+    provider:roles.pm.provider,
+    model:roles.pm.model,
+    effort:nextPmEffort,
+    access:safeAccess,
+    userTouchedModel:true,
+    defaultsForProject:effectiveHomeProject,
+    error:'',
+   }
+  })
+ }
+
+ function handleHomeTeamEffort(role:'ceo'|'pm',next:TeamEffort){
+  const safeEffort=normalizeTeamEffort(next)
+  setHome(prev=>{
+   const resolved=resolveEffectiveHomeDraft(prev,effectiveHomeProject,selectedHomeProject,s.managers)
+   const nextTeam:TeamPlan=role==='ceo'
+    ?{ceo:resolved.team.ceo,ceoEffort:safeEffort}
+    :resolved.team
+   const roles=getTeamRoles(nextTeam)
+   const nextPmEffort=role==='pm'?safeEffort:resolved.pmEffort
+   return {
+    ...prev,
+    mode:'team',
+    team:nextTeam,
+    provider:roles.pm.provider,
+    model:roles.pm.model,
+    effort:nextPmEffort,
+    userTouchedModel:true,
+    defaultsForProject:effectiveHomeProject,
+    error:'',
+   }
+  })
+ }
+
  function handleHomeProviderChange(next:ProviderId){
   const mgr=s.managers.find(m=>m.provider===next)
   const mdl=mgr?.models[0]
   setHome(prev=>({
    ...prev,
+   mode:'single',
+   team:null,
    provider:next,
    model:mdl?.id||'',
    effort:pickEffort(mdl?.efforts||[]),
    // Never carry over or default to 'auto' when changing provider.
    access:prev.access&&prev.access!=='auto'&&mgr?.access.includes(prev.access)?prev.access:'',
+   userTouchedModel:true,
+   defaultsForProject:effectiveHomeProject,
    error:'',
   }))
  }
@@ -945,11 +1559,36 @@ export default function Chat({
   const mdl=homeManager?.models.find(m=>m.id===next)
   setHome(prev=>({
    ...prev,
+   mode:'single',
+   team:null,
    provider:prev.provider||homeManager?.provider||'',
    model:next,
    effort:pickEffort(mdl?.efforts||[],prev.effort),
+   userTouchedModel:true,
+   defaultsForProject:effectiveHomeProject,
    error:'',
   }))
+ }
+
+ function handleHomeSelectProject(nextId:string){
+  if(nextId===effectiveHomeProject){setOpenPop('');return}
+  const nextObj=s.projects.find(p=>p.id===nextId)
+   ||(homeRef.current.extraProject&&homeRef.current.extraProject.id===nextId?homeRef.current.extraProject:undefined)
+  const conflict=findUnscopedDraftConflict(homeRef.current,effectiveHomeProject,nextId)
+  if(conflict&&onDraftConflict){
+   setOpenPop('')
+   onDraftConflict({
+    toProjectId:nextId,
+    toProject:nextObj,
+    fromText:conflict.fromText,
+    existingText:conflict.existingText,
+   })
+   return
+  }
+  setHome(prev=>switchHomeProjectState(prev,effectiveHomeProject,nextId,nextObj,s.managers))
+  setHomeHandoffNotice('')
+  onSelectProject?.(nextId)
+  setOpenPop('')
  }
 
  function insertDispatchShortcut(){
@@ -1006,9 +1645,10 @@ export default function Chat({
     setHandoffNotice('Project handoff inserted.')
    }else{
     setHome(prev=>{
+     if(prev.defaultsForProject!==undefined&&prev.defaultsForProject!==targetProj)return prev
      const cur=prev.text
      const next=cur.trim()?`${cur.trimEnd()}\n\n${handoffText}`:handoffText
-     return {...prev,project:targetProj,projectTouched:true,text:next.slice(0,MAX_DRAFT_LEN)}
+     return {...prev,project:targetProj,projectTouched:true,defaultsForProject:targetProj,text:next.slice(0,MAX_DRAFT_LEN)}
     })
     setHomeHandoffNotice('Project handoff inserted.')
    }
@@ -1023,33 +1663,66 @@ export default function Chat({
  }
 
  async function handleHomeSend(){
-  if(sendingRef.current||!canSendHome||!homeManager||!homeManager.available||explicitProviderUnavailable||!homeModel)return
-  const sentRaw=home.text
+  if(sendingRef.current||!canSendHome)return
+  if(homeMode==='team'&&!teamAvailability.ready)return
+  if(homeMode==='single'&&(!homeManager||!homeManager.available||explicitProviderUnavailable||!homeModel))return
+  const sentRaw=displayedHomeText
   const text=sentRaw.trim()
   if(!text)return
+  const targetProj=effectiveHomeProject
   sendingRef.current=true
   setSending(true)
   setOpenPop('')
   setHome(prev=>({...prev,error:''}))
   try{
-   const res=await send({
-    action:'sessionCreate',
-    project:effectiveHomeProject,
-    provider:homeManager.provider,
-    model:homeModel.id,
-    effort:effectiveHomeEffort,
-    access:effectiveHomeAccess,
-    text,
-   })
+   const payload=homeMode==='team'
+    ?{
+     action:'sessionCreate',
+     project:targetProj,
+     provider:teamAvailability.pmMeta.provider,
+     model:teamAvailability.pmMeta.model,
+     effort:effectiveTeamPmEffort,
+     access:effectiveHomeAccess,
+     team:{
+      ceo:effectiveTeam.ceo,
+      ceoEffort:effectiveTeam.ceoEffort,
+     },
+     text,
+    }
+    :{
+     action:'sessionCreate',
+     project:targetProj,
+     provider:homeManager!.provider,
+     model:homeModel!.id,
+     effort:effectiveHomeEffort,
+     access:effectiveHomeAccess,
+     text,
+    }
+   const res=await send(payload)
    if(!mountedRef.current)return
    if(homeTextRef.current===sentRaw)setHomeHandoffNotice('')
-   setHome(prev=>({
-    ...prev,
-    text:reconcileDraftAfterSend(prev.text,sentRaw),
-    error:'',
-    // Reset explicit Full auto after starting so a future chat never inherits it unexpectedly.
-    access:prev.access==='auto'?'':prev.access,
-   }))
+   setHome(prev=>{
+    const drafts=prev.draftsByProject?{...prev.draftsByProject}:undefined
+    if(drafts&&targetProj&&(!drafts[targetProj]||drafts[targetProj].text===sentRaw)){
+     delete drafts[targetProj]
+    }
+    const prevOwner=prev.defaultsForProject!==undefined?prev.defaultsForProject:prev.project
+    const sameProject=prevOwner===targetProj
+    if(!sameProject){
+     return drafts?{...prev,draftsByProject:drafts}:prev
+    }
+    const remaining=reconcileDraftAfterSend(prev.text,sentRaw)
+    const resetAuto=remaining===''&&prev.access==='auto'
+    return {
+     ...prev,
+     text:remaining,
+     error:'',
+     // Reset explicit Full auto after starting so a future chat never inherits it unexpectedly.
+     access:resetAuto?'':prev.access,
+     userTouchedAccess:resetAuto?false:prev.userTouchedAccess,
+     ...(drafts?{draftsByProject:drafts}:{}),
+    }
+   })
    if(res?.id){
     pickSession(String(res.id))
     nearBottomRef.current=true
@@ -1077,8 +1750,8 @@ export default function Chat({
     action:'sessionSend',
     id:targetSession,
     text,
-    model:nextModel||headerData?.model||'',
-    effort:nextEffort||headerData?.effort||'medium',
+    model:sessionTeam?headerData!.model:(nextModel||headerData?.model||''),
+    effort:sessionTeam?headerData!.effort:(nextEffort||headerData?.effort||'medium'),
    })
    if(!mountedRef.current)return
    setSessionDrafts(prev=>{
@@ -1213,17 +1886,34 @@ export default function Chat({
   setOpenPop(prev=>prev===kind?'':kind)
  }
 
+ function renderMessageParts(text:string){
+  return parseFences(text).map((p,i)=>p.type==='code'
+   ?<pre className="chat-code" key={i}><code>{p.content}</code></pre>
+   :<p className="chat-text" key={i}>{p.content}</p>
+  )
+ }
+
  function renderComposer(mode:'home'|'session'){
   const isHome=mode==='home'
+  const isTeamHome=isHome&&homeMode==='team'
+  const isTeamSession=!isHome&&Boolean(sessionTeam)
+  const isTeamActive=isTeamHome||isTeamSession
   const currentModelObj=isHome?homeModel:activeComposerModel
   const currentEffort=isHome?effectiveHomeEffort:nextEffort
-  const modelButtonText=isHome&&explicitProviderUnavailable
-   ?`${homeManager?.label||home.provider} (unavailable)`
-   :currentModelObj
-    ?`${currentModelObj.label}${currentEffort?' · '+cap(currentEffort):''}`
-    :isHome
-     ?(homeManager?.label||'Model')
-     :modelLabel(s.managers,headerData!.provider,headerData!.model)
+  const modelButtonText=isTeamHome
+   ?teamButtonSummary(effectiveTeam)
+   :isTeamSession
+    ?teamButtonSummary(sessionTeam!)
+    :isHome&&explicitProviderUnavailable
+     ?`${homeManager?.label||resolvedHome.singleProvider} (unavailable)`
+     :currentModelObj
+      ?`${currentModelObj.label}${currentEffort?' · '+cap(currentEffort):''}`
+      :isHome
+       ?(homeManager?.label||'Model')
+       :modelLabel(s.managers,headerData!.provider,headerData!.model)
+  const accessOptions:Access[]=isTeamHome
+   ?(teamAvailability.pmManager?.access||['read'])
+   :(homeManager?.access||['read'])
   const canInsertHandoff=Boolean(isHome?effectiveHomeProject:headerData?.project)&&!insertingHandoff&&!sending
   const canSubmit=isHome?canSendHome:canSendSession
   const contextNote=isDispatchDraft
@@ -1265,11 +1955,25 @@ export default function Chat({
     </button>}
    </div>}
 
-   {isHome&&explicitProviderUnavailable&&<div className="composer-guidance composer-guidance-warn" role="alert">
+   {isTeamHome&&!teamAvailability.ready&&<div className="composer-guidance composer-guidance-warn" role="alert" data-testid="team-missing-alert">
+    <div className="team-missing-copy">
+     {teamAvailability.issues.map((issue,i)=><span key={i}>{issue}</span>)}
+     <small>Team mode requires both Astra 6.3 (Codex) and Opus 5.5 (Claude) and will not switch automatically.</small>
+    </div>
+    {hasAvailableManager?<button
+     type="button"
+     className="composer-guidance-action"
+     onClick={()=>handleHomeModeChange('single',true)}
+    >
+     Switch to Single manager
+    </button>:onOpenSettings&&<button type="button" className="composer-guidance-action" onClick={onOpenSettings}>Open Settings</button>}
+   </div>}
+
+   {isHome&&!isTeamHome&&explicitProviderUnavailable&&<div className="composer-guidance composer-guidance-warn" role="alert">
     <span>
      {homeManager
       ?`${homeManager.label} is currently unavailable.${homeManager.note?` ${homeManager.note}`:''}`
-      :`Selected provider (${home.provider}) is currently unavailable.`}
+      :`Selected provider (${resolvedHome.singleProvider}) is currently unavailable.`}
      {hasAvailableManager?' Choose an available manager to continue.':''}
     </span>
     {hasAvailableManager?<div className="composer-guidance-actions" style={{display:'flex',gap:6,flexWrap:'wrap'}}>
@@ -1284,12 +1988,12 @@ export default function Chat({
     </div>:onOpenSettings&&<button type="button" className="composer-guidance-action" onClick={onOpenSettings}>Open Settings</button>}
    </div>}
 
-   {isHome&&!explicitProviderUnavailable&&!hasAvailableManager&&<div className="composer-guidance composer-guidance-warn" role="status">
+   {isHome&&!isTeamHome&&!explicitProviderUnavailable&&!hasAvailableManager&&<div className="composer-guidance composer-guidance-warn" role="status">
     <span>No manager is currently available.{homeManager?.note?` ${homeManager.note}`:' Check Connections in Settings.'}</span>
     {onOpenSettings&&<button type="button" className="composer-guidance-action" onClick={onOpenSettings}>Open Settings</button>}
    </div>}
 
-   {isHome&&!explicitProviderUnavailable&&hasAvailableManager&&!effectiveHomeProject&&openPop!=='project'&&<div className="composer-guidance" role="status">
+   {isHome&&(isTeamHome||(!explicitProviderUnavailable&&hasAvailableManager))&&!effectiveHomeProject&&openPop!=='project'&&<div className="composer-guidance" role="status">
     {(s.projects.length>0||Boolean(home.extraProject))?<>
      <span>Pick a project to start.</span>
      <button
@@ -1336,6 +2040,16 @@ export default function Chat({
      }}
     />
 
+    {isTeamHome&&<TeamSetupStrip
+     plan={effectiveTeam}
+     pmEffort={effectiveTeamPmEffort}
+     access={effectiveHomeAccess}
+     availability={teamAvailability}
+     onSwap={handleHomeTeamSwap}
+     onBackToSingle={()=>handleHomeModeChange('single')}
+     onConfigure={()=>{setOpenPop('model');modelBtnRef.current?.focus()}}
+    />}
+
     <div className="composer-bar" ref={controlsRef}>
      <div className="composer-controls">
       {/* + Menu (handoff & /dispatch shortcut) */}
@@ -1352,7 +2066,7 @@ export default function Chat({
        >
         {insertingHandoff?<Loader2 size={15} className="spin"/>:<Plus size={16}/>}
        </button>
-       {openPop==='plus'&&<div className="composer-popover" role="menu" aria-label="Composer actions" onKeyDown={focusMenuByKey}>
+       {openPop==='plus'&&<div ref={popRef} style={popStyle} className="composer-popover" role="menu" aria-label="Composer actions" onKeyDown={focusMenuByKey}>
         <button
          type="button"
          role="menuitem"
@@ -1398,7 +2112,7 @@ export default function Chat({
         <span>{selectedHomeProject?selectedHomeProject.name:'Choose project'}</span>
         <ChevronDown className="composer-pill-chev"/>
        </button>
-       {openPop==='project'&&<div className="composer-popover" role="menu" aria-label="Select project folder" onKeyDown={focusMenuByKey}>
+       {openPop==='project'&&<div ref={popRef} style={popStyle} className="composer-popover" role="menu" aria-label="Select project folder" onKeyDown={focusMenuByKey}>
         <div className="composer-pop-head">Project folder</div>
         <div className="composer-pop-list">
          {s.projects.map(p=>{
@@ -1408,11 +2122,7 @@ export default function Chat({
            type="button"
            role="menuitem"
            className={'composer-pop-item'+(active?' is-selected':'')}
-           onClick={()=>{
-            setHome(prev=>({...prev,project:p.id,projectTouched:true,error:''}))
-            onSelectProject?.(p.id)
-            setOpenPop('')
-           }}
+           onClick={()=>handleHomeSelectProject(p.id)}
           >
            <Folder size={14}/>
            <span className="composer-pop-copy">
@@ -1426,12 +2136,7 @@ export default function Chat({
           type="button"
           role="menuitem"
           className={'composer-pop-item'+(home.extraProject.id===effectiveHomeProject?' is-selected':'')}
-          onClick={()=>{
-           const p=home.extraProject!
-           setHome(prev=>({...prev,project:p.id,projectTouched:true,error:''}))
-           onSelectProject?.(p.id)
-           setOpenPop('')
-          }}
+          onClick={()=>handleHomeSelectProject(home.extraProject!.id)}
          >
           <Folder size={14}/>
           <span className="composer-pop-copy">
@@ -1460,107 +2165,138 @@ export default function Chat({
        </div>}
       </div>}
 
-      {/* Compact model control (reveals provider / model / effort) */}
+      {/* Compact model control (reveals single or team plan controls) */}
       <div className="composer-ctrl-wrap">
        <button
         type="button"
         ref={modelBtnRef}
-        className="composer-pill composer-pill-set"
-        aria-label={`Model: ${modelButtonText}`}
+        className={'composer-pill composer-pill-set'+(isTeamActive?' composer-pill-team':'')}
+        aria-label={isTeamActive?`Team plan: ${modelButtonText}`:`Model: ${modelButtonText}`}
         aria-haspopup="dialog"
         aria-expanded={openPop==='model'}
         onClick={()=>togglePop('model')}
        >
-        <SlidersHorizontal size={14}/>
+        {isTeamActive?<Network size={14}/>:<SlidersHorizontal size={14}/>}
         <span>{modelButtonText}</span>
         <ChevronDown className="composer-pill-chev"/>
        </button>
-       {openPop==='model'&&<div className="composer-popover" role="dialog" aria-label="Model settings">
-        <div className="composer-pop-form">
-         {isHome?<label className="composer-pop-field" htmlFor={providerSelectId}>Provider
-          <select
-           id={providerSelectId}
-           value={home.provider||homeManager?.provider||''}
-           onChange={e=>handleHomeProviderChange(e.target.value as ProviderId)}
-          >
-           {home.provider&&!s.managers.some(m=>m.provider===home.provider)&&<option value={home.provider} disabled>
-            {home.provider} (unavailable)
-           </option>}
-           {s.managers.map(m=><option key={m.provider} value={m.provider} disabled={!m.available}>
-            {m.label}{!m.available?' (unavailable)':''}
-           </option>)}
-          </select>
-          {homeManager?.note&&<span className="composer-pop-note">{homeManager.note}</span>}
-         </label>:<div className="composer-pop-field">
-          <span>Provider</span>
-          <span className="composer-pop-readonly">{sessionManager?.label||headerData!.provider}</span>
-         </div>}
-         <label className="composer-pop-field" htmlFor={modelSelectId}>Model
-          {isHome?<select
-           id={modelSelectId}
-           value={homeModel?.id||''}
-           disabled={!homeModels.length}
-           onChange={e=>handleHomeModelChange(e.target.value)}
-          >
-           {homeModels.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}
-          </select>:<select
-           id={modelSelectId}
-           value={activeComposerModel?.id||nextModel}
-           disabled={!composerModels.length}
-           onChange={e=>{
-            const next=e.target.value
-            setNextModel(next)
-            const mdl=composerModels.find(x=>x.id===next)
-            setNextEffort(pickEffort(mdl?.efforts||[],nextEffort))
-           }}
-          >
-           {composerModels.length
-            ?composerModels.map(m=><option key={m.id} value={m.id}>{m.label}</option>)
-            :<option value={headerData!.model}>{modelLabel(s.managers,headerData!.provider,headerData!.model)}</option>}
-          </select>}
-         </label>
-         <label className="composer-pop-field" htmlFor={effortSelectId}>Effort
-          {isHome?<select
-           id={effortSelectId}
-           value={effectiveHomeEffort}
-           disabled={!homeEfforts.length}
-           onChange={e=>setHome(prev=>({...prev,provider:prev.provider||homeManager?.provider||'',effort:e.target.value,error:''}))}
-          >
-           {homeEfforts.map(ef=><option key={ef} value={ef}>{cap(ef)}</option>)}
-          </select>:<select
-           id={effortSelectId}
-           value={nextEffort}
-           disabled={!composerEfforts.length}
-           onChange={e=>setNextEffort(e.target.value)}
-          >
-           {composerEfforts.length
-            ?composerEfforts.map(ef=><option key={ef} value={ef}>{cap(ef)}</option>)
-            :<option value={headerData!.effort}>{headerData!.effort?cap(headerData!.effort):'Default'}</option>}
-          </select>}
-         </label>
-        </div>
+       {openPop==='model'&&<div ref={popRef} style={popStyle} className="composer-popover" role="dialog" aria-label={isTeamActive?'Team plan settings':'Model settings'}>
+        {isTeamSession?<TeamLockedPopover
+         plan={sessionTeam!}
+         pmEffort={sessionTeamPmEffort}
+         access={headerData!.access}
+        />:<div className="composer-pop-form">
+         {isHome&&<TeamModeSwitch mode={homeMode} onChange={next=>handleHomeModeChange(next)}/>}
+         {isTeamHome?<TeamPopoverForm
+          plan={effectiveTeam}
+          pmEffort={effectiveTeamPmEffort}
+          access={effectiveHomeAccess}
+          ceoEffortId={teamCeoEffortId}
+          pmEffortId={teamPmEffortId}
+          availability={teamAvailability}
+          onSwap={handleHomeTeamSwap}
+          onChangeCeoEffort={next=>handleHomeTeamEffort('ceo',next)}
+          onChangePmEffort={next=>handleHomeTeamEffort('pm',next)}
+         />:<>
+          {isHome?<label className="composer-pop-field" htmlFor={providerSelectId}>Provider
+           <select
+            id={providerSelectId}
+            value={resolvedHome.singleProvider||homeManager?.provider||''}
+            onChange={e=>handleHomeProviderChange(e.target.value as ProviderId)}
+           >
+            {resolvedHome.singleProvider&&!s.managers.some(m=>m.provider===resolvedHome.singleProvider)&&<option value={resolvedHome.singleProvider} disabled>
+             {resolvedHome.singleProvider} (unavailable)
+            </option>}
+            {s.managers.map(m=><option key={m.provider} value={m.provider} disabled={!m.available}>
+             {m.label}{!m.available?' (unavailable)':''}
+            </option>)}
+           </select>
+           {homeManager?.note&&<span className="composer-pop-note">{homeManager.note}</span>}
+          </label>:<div className="composer-pop-field">
+           <span>Provider</span>
+           <span className="composer-pop-readonly">{sessionManager?.label||headerData!.provider}</span>
+          </div>}
+          <label className="composer-pop-field" htmlFor={modelSelectId}>Model
+           {isHome?<select
+            id={modelSelectId}
+            value={homeModel?.id||''}
+            disabled={!homeModels.length}
+            onChange={e=>handleHomeModelChange(e.target.value)}
+           >
+            {homeModels.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}
+           </select>:<select
+            id={modelSelectId}
+            value={activeComposerModel?.id||nextModel}
+            disabled={!composerModels.length}
+            onChange={e=>{
+             const next=e.target.value
+             setNextModel(next)
+             const mdl=composerModels.find(x=>x.id===next)
+             setNextEffort(pickEffort(mdl?.efforts||[],nextEffort))
+            }}
+           >
+            {composerModels.length
+             ?composerModels.map(m=><option key={m.id} value={m.id}>{m.label}</option>)
+             :<option value={headerData!.model}>{modelLabel(s.managers,headerData!.provider,headerData!.model)}</option>}
+           </select>}
+          </label>
+          <label className="composer-pop-field" htmlFor={effortSelectId}>Effort
+           {isHome?<select
+            id={effortSelectId}
+            value={effectiveHomeEffort}
+            disabled={!homeEfforts.length}
+            onChange={e=>setHome(prev=>({...prev,mode:'single',team:null,provider:prev.provider||homeManager?.provider||'',effort:e.target.value,userTouchedModel:true,defaultsForProject:effectiveHomeProject,error:''}))}
+           >
+            {homeEfforts.map(ef=><option key={ef} value={ef}>{cap(ef)}</option>)}
+           </select>:<select
+            id={effortSelectId}
+            value={nextEffort}
+            disabled={!composerEfforts.length}
+            onChange={e=>setNextEffort(e.target.value)}
+           >
+            {composerEfforts.length
+             ?composerEfforts.map(ef=><option key={ef} value={ef}>{cap(ef)}</option>)
+             :<option value={headerData!.effort}>{headerData!.effort?cap(headerData!.effort):'Default'}</option>}
+           </select>}
+          </label>
+         </>}
+        </div>}
        </div>}
       </div>
 
-      {/* Home-only visible access control (never defaults to Full auto) */}
+      {/* Compact discoverable Team toggle in Single home composer */}
+      {isHome&&!isTeamHome&&<button
+       type="button"
+       data-testid="team-mode-toggle"
+       className="composer-pill composer-team-toggle"
+       aria-pressed="false"
+       aria-label="Switch to Team plan (CEO and PM)"
+       title="Use two providers: CEO decides (read-only), PM executes"
+       onClick={()=>handleHomeModeChange('team')}
+      >
+       <Network size={14} aria-hidden="true"/>
+       <span>Team</span>
+      </button>}
+
+      {/* Home-only visible access control (controls PM in Team mode; never defaults to Full auto) */}
       {isHome&&<div className="composer-ctrl-wrap">
        <button
         type="button"
         ref={accessBtnRef}
         className={'composer-pill'+(effectiveHomeAccess==='auto'?' composer-pill-warn':'')}
-        aria-label={`Access: ${accessLabel[effectiveHomeAccess]}`}
+        aria-label={`${isTeamHome?'PM access':'Access'}: ${accessLabel[effectiveHomeAccess]}`}
         aria-haspopup="menu"
         aria-expanded={openPop==='access'}
-        title={accessHelp[effectiveHomeAccess]}
+        title={isTeamHome?`PM: ${accessHelp[effectiveHomeAccess]} CEO is always read-only.`:accessHelp[effectiveHomeAccess]}
         onClick={()=>togglePop('access')}
        >
         {effectiveHomeAccess==='auto'?<AlertTriangle size={14}/>:effectiveHomeAccess==='read'?<Eye size={14}/>:<Shield size={14}/>}
         <span>{accessLabel[effectiveHomeAccess]}</span>
         <ChevronDown className="composer-pill-chev"/>
        </button>
-       {openPop==='access'&&<div className="composer-popover" role="menu" aria-label="Access level" onKeyDown={focusMenuByKey}>
-        <div className="composer-pop-head">Access</div>
-        {(homeManager?.access||['read']).map(a=>{
+       {openPop==='access'&&<div ref={popRef} style={popStyle} className="composer-popover" role="menu" aria-label={isTeamHome?'PM access level':'Access level'} onKeyDown={focusMenuByKey}>
+        <div className="composer-pop-head">{isTeamHome?'PM access (CEO is read-only)':'Access'}</div>
+        {accessOptions.map(a=>{
          const active=a===effectiveHomeAccess
          return <button
           key={a}
@@ -1568,7 +2304,14 @@ export default function Chat({
           role="menuitem"
           className={'composer-pop-item'+(active?' is-selected':'')}
           onClick={()=>{
-           setHome(prev=>({...prev,provider:prev.provider||homeManager?.provider||'',access:a,error:''}))
+           setHome(prev=>({
+            ...prev,
+            provider:isTeamHome?teamAvailability.pmMeta.provider:(prev.provider||homeManager?.provider||''),
+            access:a,
+            userTouchedAccess:true,
+            defaultsForProject:effectiveHomeProject,
+            error:'',
+           }))
            setOpenPop('')
           }}
          >
@@ -1598,15 +2341,17 @@ export default function Chat({
       className="composer-send"
       disabled={!canSubmit}
       aria-label="Send message"
-      title={isHome&&explicitProviderUnavailable
-       ?'Selected manager is unavailable'
-       :isHome&&!hasAvailableManager
-        ?'No manager available'
-        :isHome&&!effectiveHomeProject
-         ?'Choose a project folder first'
-         :sending
-          ?'Sending…'
-          :'Send message'}
+      title={isTeamHome&&!teamAvailability.ready
+       ?'Both required team providers and models must be available'
+       :isHome&&!isTeamHome&&explicitProviderUnavailable
+        ?'Selected manager is unavailable'
+        :isHome&&!isTeamHome&&!hasAvailableManager
+         ?'No manager available'
+         :isHome&&!effectiveHomeProject
+          ?'Choose a project folder first'
+          :sending
+           ?'Sending…'
+           :'Send message'}
       onClick={()=>isHome?void handleHomeSend():void handleSessionSend()}
      >
       {sending?<Loader2 size={16} className="spin"/>:<ArrowUp size={17}/>}
@@ -1671,11 +2416,20 @@ export default function Chat({
       <Folder size={12}/>
       <span>{sessionProjectObj?.name||'Project'}</span>
      </span>
-     <span className={'chat-head-chip'+(headerData.access==='auto'?' chat-head-chip-auto':'')} title={accessHelp[headerData.access]}>
+     {sessionTeam&&<span className="chat-head-chip chat-head-chip-team">
+      <Network size={12}/>
+      <span>Team</span>
+     </span>}
+     <span
+      className={'chat-head-chip'+(headerData.access==='auto'?' chat-head-chip-auto':'')}
+      title={sessionTeam?`PM access: ${accessHelp[headerData.access]} CEO is always read-only.`:accessHelp[headerData.access]}
+     >
       {headerData.access==='auto'&&<AlertTriangle size={12}/>}
-      <span>{accessLabel[headerData.access]}</span>
+      <span>{sessionTeam?`PM: ${accessLabel[headerData.access]}`:accessLabel[headerData.access]}</span>
      </span>
-     {status==='running'&&<span className="chat-head-chip chat-head-chip-running">Running</span>}
+     {status==='running'&&<span className="chat-head-chip chat-head-chip-running">
+      {sessionTeam?(sessionPhase==='ceo'?'CEO deciding':sessionPhase==='pm'?'PM managing':'Running'):'Running'}
+     </span>}
      {status==='failed'&&<span className="chat-head-chip chat-head-chip-failed">Failed</span>}
     </div>
 
@@ -1737,6 +2491,14 @@ export default function Chat({
     </div>
    </header>
 
+   {sessionTeam&&<TeamThreadHeader
+    plan={sessionTeam}
+    pmEffort={sessionTeamPmEffort}
+    access={headerData.access}
+    status={status}
+    phase={sessionPhase}
+   />}
+
    {confirmHeadDelete&&<div className="chat-head-delete-bar" role="alertdialog" aria-label="Confirm delete chat">
     <span>Delete &ldquo;{headerData.title||'this chat'}&rdquo;? This cannot be undone.</span>
     <div className="chat-item-confirm-actions">
@@ -1758,19 +2520,21 @@ export default function Chat({
        <span className="chat-msg-time">{clock(m.at)}</span>
       </div>
       if(m.role==='error')return <p className="chat-msg-error" key={m.id}>{m.text}</p>
-      const parts=parseFences(m.text)
+      const msgAgent:TeamAgent|undefined=m.agent
+      if(sessionTeam&&msgAgent){
+       return <TeamMessageBlock key={m.id} agent={msgAgent} plan={sessionTeam} access={headerData.access} at={m.at}>
+        {renderMessageParts(m.text)}
+       </TeamMessageBlock>
+      }
       return <div className="chat-msg-assistant" key={m.id}>
-       {parts.map((p,i)=>p.type==='code'
-        ?<pre className="chat-code" key={i}><code>{p.content}</code></pre>
-        :<p className="chat-text" key={i}>{p.content}</p>
-       )}
+       {renderMessageParts(m.text)}
       </div>
      })}
      {sessionErr&&!lastIsSameErr&&<p className="chat-msg-error" role="alert">{sessionErr}</p>}
-     {status==='running'&&<div className="chat-working" role="status" aria-live="polite">
+     {status==='running'&&(sessionTeam?<TeamPhaseStatus plan={sessionTeam} phase={sessionPhase}/>:<div className="chat-working" role="status" aria-live="polite">
       <Loader2 size={14} className="spin"/>
       <span>Working…</span>
-     </div>}
+     </div>)}
 
      {activeProposal&&<section className="chat-proposal" aria-label="Proposed Helium assignment">
       <div className="chat-proposal-head">
@@ -1836,15 +2600,21 @@ export default function Chat({
     composerRef.current?.focus()
    }}
    onConfirm={p=>{
-    setHome(prev=>({
-     ...prev,
-     extraProject:{id:p.id,name:p.name,path:p.path},
-     project:p.id,
-     projectTouched:true,
-     error:'',
-    }))
-    onSelectProject?.(p.id)
+    const extra=stripProjectMeta(p)
+    const conflict=findUnscopedDraftConflict(homeRef.current,effectiveHomeProject,extra.id)
     setChoosingFolder(false)
+    if(conflict&&onDraftConflict){
+     onDraftConflict({
+      toProjectId:extra.id,
+      toProject:extra,
+      fromText:conflict.fromText,
+      existingText:conflict.existingText,
+     })
+     return
+    }
+    setHome(prev=>switchHomeProjectState(prev,effectiveHomeProject,extra.id,extra,s.managers,extra))
+    setHomeHandoffNotice('')
+    onSelectProject?.(extra.id)
     requestAnimationFrame(()=>composerRef.current?.focus())
    }}
   />}

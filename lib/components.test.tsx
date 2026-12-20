@@ -11,16 +11,34 @@ import {Runs,Memory,Settings} from './Panels'
 import {Launch} from './Dialogs'
 import Chat,{
  ChatRailHistory,
+ applyProjectDefaultsToHome,
+ applyUnscopedDraftChoice,
  createInitialHomeState,
  filterSessions,
+ findUnscopedDraftConflict,
  groupSessions,
  pickDefaultProject,
  pickSafeAccess,
  reconcileDraftAfterSend,
+ resolveEffectiveHomeDraft,
+ resolveEffectiveHomeProject,
  resolveHomeManager,
  splitPinned,
+ switchHomeProjectState,
 } from './Chat'
-import type {Manager,SessionInfo,Snapshot} from './types'
+import {
+ TeamLockedPopover,
+ TeamMessageBlock,
+ TeamPhaseStatus,
+ TeamPopoverForm,
+ TeamThreadHeader,
+ getTeamRoles,
+ normalizeTeamEffort,
+ normalizeTeamPlan,
+ readProjectDefaults,
+ resolveTeamAvailability,
+} from './TeamChat'
+import type {Manager,Project,SessionInfo,Snapshot} from './types'
 import {groups} from './view'
 const noop=()=>{}
 const run=parseHelium([JSON.stringify({event:'init',init:{model:'gemini-helium-low'}}),JSON.stringify({event:'result',result:{duration_seconds:12,status:'SUCCESS',response:'ok',usage:{input_tokens:100,output_tokens:30,thinking_tokens:20,cache_read_tokens:40}}})].join('\n'),'20261219-030000-legacy-123.jsonl',false)
@@ -189,4 +207,211 @@ test('safe project selection, access defaults, explicit provider pinning, and dr
  assert.equal(reconcileDraftAfterSend('hello world','hello'),'hello world')
  assert.equal(reconcileDraftAfterSend('new text','hello'),'new text')
  assert.equal(reconcileDraftAfterSend('','hello'),'')
+})
+test('ChatRailHistory flat=true removes group headers and retains pin order and actions',()=>{
+ const mkSession=(id:string,project:string,updated:number,pinned?:boolean):SessionInfo=>({id,title:`Flat-${id}`,project,provider:'codex',model:'gpt-6.3-astra',effort:'high',access:'read',status:'idle',created:updated-1000,updated,usage:{input:0,output:0,thinking:0,cached:0,total:0},preview:'hi',count:1,pinned})
+ const projects=[{id:'p1',name:'Alpha',path:'/alpha'},{id:'p2',name:'Beta',path:'/beta'}]
+ const sessions=[mkSession('u1','p1',100),mkSession('p1','p2',200,true),mkSession('u2','p2',300),mkSession('p2','p1',150,true)]
+ const html=render(<ChatRailHistory sessions={sessions} projects={projects} selected="" send={async()=>({})} onSelect={noop} flat={true}/>)
+ assert(html.includes('data-testid="chat-rail-flat"'))
+ assert(!html.includes('role="group"'))
+ assert(!html.includes('class="chat-group-head"'))
+ assert(html.indexOf('Flat-p1')<html.indexOf('Flat-p2'))
+ assert(html.indexOf('Flat-p2')<html.indexOf('Flat-u2'))
+ assert(html.indexOf('Flat-u2')<html.indexOf('Flat-u1'))
+ assert.equal(html.match(/aria-label="Pinned"/g)?.length,2)
+ assert(html.includes('aria-label="Chat actions for Flat-u2"'))
+})
+test('team helpers enforce exact models, high/xhigh efforts, and strict availability',()=>{
+ const codexOk:Manager={provider:'codex',label:'Codex',available:true,access:['read','edit','auto'],models:[{id:'gpt-6.3-astra',label:'Astra 6.3',efforts:['high','xhigh']}]}
+ const claudeOk:Manager={provider:'claude',label:'Claude',available:true,access:['read','edit'],models:[{id:'claude-opus-5-5',label:'Opus 5.5',efforts:['high','xhigh']}]}
+ const claudeSonnetOnly:Manager={provider:'claude',label:'Claude',available:true,access:['read','edit'],models:[{id:'claude-sonnet-4',label:'Sonnet',efforts:['medium','high']}]}
+ const claudeDown:Manager={provider:'claude',label:'Claude',available:false,note:'Signed out',access:['read','edit'],models:[{id:'claude-opus-5-5',label:'Opus 5.5',efforts:['high','xhigh']}]}
+
+ assert.deepEqual(getTeamRoles({ceo:'codex',ceoEffort:'high'}).ceo,{provider:'codex',providerLabel:'Codex',model:'gpt-6.3-astra',modelLabel:'Astra 6.3'})
+ assert.deepEqual(getTeamRoles({ceo:'codex',ceoEffort:'high'}).pm,{provider:'claude',providerLabel:'Claude',model:'claude-opus-5-5',modelLabel:'Opus 5.5'})
+ assert.deepEqual(getTeamRoles({ceo:'claude',ceoEffort:'xhigh'}).pm,{provider:'codex',providerLabel:'Codex',model:'gpt-6.3-astra',modelLabel:'Astra 6.3'})
+ assert.equal(normalizeTeamEffort('low'),'high')
+ assert.equal(normalizeTeamEffort('medium'),'high')
+ assert.equal(normalizeTeamEffort('xhigh'),'xhigh')
+ assert.equal(normalizeTeamPlan({ceo:'agy',ceoEffort:'xhigh'}),null)
+ assert.deepEqual(normalizeTeamPlan({ceo:'claude',ceoEffort:'low'}),{ceo:'claude',ceoEffort:'high'})
+
+ const ready=resolveTeamAvailability([codexOk,claudeOk],{ceo:'codex',ceoEffort:'high'},'high')
+ assert.equal(ready.ready,true)
+ assert.deepEqual(ready.issues,[])
+
+ const sonnet=resolveTeamAvailability([codexOk,claudeSonnetOnly],{ceo:'codex',ceoEffort:'high'},'high')
+ assert.equal(sonnet.ready,false)
+ assert(sonnet.issues.some(i=>i.includes('claude-opus-5-5')))
+
+ const missing=resolveTeamAvailability([codexOk,claudeDown],{ceo:'codex',ceoEffort:'high'},'high')
+ assert.equal(missing.ready,false)
+ assert.deepEqual(missing.missingProviders,['claude'])
+ assert(missing.issues.some(i=>i.includes('Signed out')))
+
+ const badProject={id:'p1',name:'Alpha',path:'/alpha',instructions:'SECRET HIDDEN TEXT',defaultAccess:'auto',defaultCeo:'claude'} as unknown as Project
+ assert.deepEqual(readProjectDefaults(badProject),{defaultCeo:'claude'})
+})
+test('New chat prefills project defaults safely, isolates per-project drafts, and exposes team controls',()=>{
+ const codexOk:Manager={provider:'codex',label:'Codex',available:true,access:['read','edit','auto'],models:[{id:'gpt-6.3-astra',label:'Astra 6.3',efforts:['medium','high','xhigh']}]}
+ const claudeOk:Manager={provider:'claude',label:'Claude',available:true,access:['read','edit'],models:[{id:'claude-opus-5-5',label:'Opus 5.5',efforts:['high','xhigh']}]}
+ const claudeDown:Manager={provider:'claude',label:'Claude',available:false,note:'Login needed',access:['read','edit'],models:[{id:'claude-opus-5-5',label:'Opus 5.5',efforts:['high','xhigh']}]}
+ const pTeam={id:'pt',name:'TeamProj',path:'/team',instructions:'NEVER_EXPOSE_INSTRUCTIONS',defaultCeo:'claude',defaultAccess:'read'} as unknown as Project
+ const pSingle={id:'ps',name:'SingleProj',path:'/single'} as Project
+
+ // Single mode default includes compact discoverable Team toggle.
+ const singleHtml=render(<Chat s={{...s,projects:[pSingle],managers:[codexOk,claudeOk],sessions:[]}} project="" send={async()=>({})} homeState={createInitialHomeState()} setHomeState={noop}/>)
+ assert(singleHtml.includes('data-testid="team-mode-toggle"'))
+ assert(!singleHtml.includes('data-testid="team-setup-strip"'))
+
+ // Sole default project with defaultCeo & defaultAccess prefills team mode with read-only access, never exposing instructions.
+ const prefilledHtml=render(<Chat s={{...s,projects:[pTeam],managers:[codexOk,claudeOk],sessions:[]}} project="" send={async()=>({})} homeState={createInitialHomeState()} setHomeState={noop}/>)
+ assert(prefilledHtml.includes('data-testid="team-setup-strip"'))
+ assert(prefilledHtml.includes('data-testid="team-quota-notice"'))
+ assert(prefilledHtml.includes('data-testid="team-swap-btn"'))
+ assert(prefilledHtml.includes('data-testid="team-back-single-btn"'))
+ assert(prefilledHtml.includes('Opus 5.5'))
+ assert(prefilledHtml.includes('Astra 6.3'))
+ assert(prefilledHtml.includes('aria-label="PM access: Read only"'))
+ assert(!prefilledHtml.includes('NEVER_EXPOSE_INSTRUCTIONS'))
+
+ // Missing team provider disables send, explains issue, and offers explicit switch to single.
+ const missingHtml=render(<Chat s={{...s,projects:[pTeam],managers:[codexOk,claudeDown],sessions:[]}} project="pt" send={async()=>({})} homeState={{...createInitialHomeState('pt'),text:'Run team'}} setHomeState={noop}/>)
+ assert(missingHtml.includes('data-testid="team-missing-alert"'))
+ assert(missingHtml.includes('Login needed'))
+ assert(missingHtml.includes('Switch to Single manager'))
+ assert(/<button[^>]*disabled=""[^>]*aria-label="Send message"/.test(missingHtml))
+
+ // Snapshot refresh preserves user choices once defaultsForProject is stamped.
+ const customized={...createInitialHomeState('pt'),mode:'single' as const,team:null,provider:'codex' as const,model:'gpt-6.3-astra',effort:'medium',access:'edit' as const,userTouchedModel:true,userTouchedAccess:true,defaultsForProject:'pt',text:'My draft'}
+ const afterRefresh=resolveEffectiveHomeDraft(customized,'pt',pTeam,[codexOk,claudeOk])
+ assert.equal(afterRefresh.mode,'single')
+ assert.equal(afterRefresh.access,'edit')
+
+ // Switching projects isolates drafts, never carries text or auto permissions, and restores prior draft.
+ const withAuto={...customized,access:'auto' as const,mode:'team' as const,team:{ceo:'claude' as const,ceoEffort:'xhigh' as const},effort:'xhigh',text:'Team draft'}
+ const toSingle=switchHomeProjectState(withAuto,'pt','ps',pSingle,[codexOk,claudeOk])
+ assert.equal(toSingle.text,'')
+ assert.equal(toSingle.mode,'single')
+ assert.equal(toSingle.access,'edit')
+ assert.equal(toSingle.draftsByProject?.pt?.text,'Team draft')
+ assert.equal(toSingle.draftsByProject?.pt?.access,'')
+ const withSingleDraft={...toSingle,text:'Single draft'}
+ const backToTeam=switchHomeProjectState(withSingleDraft,'ps','pt',pTeam,[codexOk,claudeOk])
+ assert.equal(backToTeam.text,'Team draft')
+ assert.equal(backToTeam.mode,'team')
+ assert.equal(backToTeam.access,'')
+ assert.equal(backToTeam.draftsByProject?.ps?.text,'Single draft')
+})
+test('team thread components show fixed roles, quiet phase, attribution, and high/xhigh only',()=>{
+ const codexOk:Manager={provider:'codex',label:'Codex',available:true,access:['read','edit','auto'],models:[{id:'gpt-6.3-astra',label:'Astra 6.3',efforts:['high','xhigh']}]}
+ const claudeOk:Manager={provider:'claude',label:'Claude',available:true,access:['read','edit'],models:[{id:'claude-opus-5-5',label:'Opus 5.5',efforts:['high','xhigh']}]}
+ const plan={ceo:'codex' as const,ceoEffort:'high' as const}
+ const avail=resolveTeamAvailability([codexOk,claudeOk],plan,'xhigh')
+
+ const formHtml=render(<TeamPopoverForm plan={plan} pmEffort="xhigh" access="edit" ceoEffortId="ceo-ef" pmEffortId="pm-ef" availability={avail} onSwap={noop} onChangeCeoEffort={noop} onChangePmEffort={noop}/>)
+ assert(formHtml.includes('value="high"'))
+ assert(formHtml.includes('value="xhigh"'))
+ assert(!formHtml.includes('value="low"'))
+ assert(!formHtml.includes('value="medium"'))
+ assert(formHtml.includes('receive each request and use quota'))
+
+ const lockedHtml=render(<TeamLockedPopover plan={plan} pmEffort="xhigh" access="read"/>)
+ assert(lockedHtml.includes('data-testid="chat-team-locked-model"'))
+ assert(!lockedHtml.includes('<select'))
+ assert(lockedHtml.includes('cannot be changed mid-session'))
+
+ const headHtml=render(<TeamThreadHeader plan={plan} pmEffort="xhigh" access="edit" status="running" phase="ceo"/>)
+ assert(headHtml.includes('data-testid="chat-team-header"'))
+ assert(headHtml.includes('CEO deciding'))
+ assert(headHtml.includes('Read-only'))
+ assert(headHtml.includes('Edit + workers'))
+
+ const phaseHtml=render(<TeamPhaseStatus plan={plan} phase="pm"/>)
+ assert(phaseHtml.includes('data-testid="chat-team-phase"'))
+ assert(phaseHtml.includes('Claude (Opus 5.5) is managing'))
+
+ const ceoMsgHtml=render(<TeamMessageBlock agent="ceo" plan={plan} access="edit" at={1700000000000}><p>Decision</p></TeamMessageBlock>)
+ const pmMsgHtml=render(<TeamMessageBlock agent="pm" plan={plan} access="edit" at={1700000001000}><p>Answer</p></TeamMessageBlock>)
+ assert(ceoMsgHtml.includes('data-testid="chat-msg-ceo"'))
+ assert(ceoMsgHtml.includes('CEO decision'))
+ assert(ceoMsgHtml.includes('Read-only'))
+ assert(pmMsgHtml.includes('data-testid="chat-msg-pm"'))
+ assert(pmMsgHtml.includes('PM answer'))
+ assert(pmMsgHtml.includes('Edit + workers'))
+})
+test('unified draft helpers carry first-project plain text, prevent silent loss, preserve read-only roundtrips, and apply edited defaults',()=>{
+ const codexOk:Manager={provider:'codex',label:'Codex',available:true,access:['read','edit','auto'],models:[{id:'gpt-6.3-astra',label:'Astra 6.3',efforts:['medium','high','xhigh']}]}
+ const claudeOk:Manager={provider:'claude',label:'Claude',available:true,access:['read','edit'],models:[{id:'claude-opus-5-5',label:'Opus 5.5',efforts:['high','xhigh']}]}
+ const pAlpha:Project={id:'pa',name:'Alpha',path:'/alpha',defaultAccess:'edit'}
+ const pTeam:Project={id:'pt',name:'TeamProj',path:'/team',defaultCeo:'claude',defaultAccess:'read',instructions:'HIDDEN_INSTR'}
+
+ // Unscoped plain text typed with no project selected carries into first project and applies its defaults
+ // even if mount stamped mode='single' with userTouchedModel unset.
+ const unscoped={...createInitialHomeState(),text:'First task',mode:'single' as const,team:null,defaultsForProject:''}
+ const previewResolved=resolveEffectiveHomeDraft(unscoped,'pt',pTeam,[codexOk,claudeOk])
+ assert.equal(previewResolved.mode,'team')
+ assert.equal(previewResolved.team.ceo,'claude')
+ assert.equal(previewResolved.access,'read')
+ const carriedToFirst=switchHomeProjectState(unscoped,'','pt',pTeam,[codexOk,claudeOk],pTeam)
+ assert.equal(carriedToFirst.text,'First task')
+ assert.equal(carriedToFirst.project,'pt')
+ assert.equal(carriedToFirst.mode,'team')
+ assert.equal(carriedToFirst.access,'read')
+ assert.equal(carriedToFirst.defaultsForProject,'pt')
+ assert.equal(carriedToFirst.extraProject?.instructions,undefined)
+
+ // Empty managers must not prematurely lock access to 'read'.
+ const pendingMgrs=switchHomeProjectState(createInitialHomeState(),'','pa',pAlpha,[])
+ assert.equal(pendingMgrs.access,'')
+
+ // Explicit read-only choice survives roundtrips between projects and never leaks to the other project.
+ const alphaRead={...createInitialHomeState('pa'),text:'Alpha read draft',mode:'single' as const,provider:'codex' as const,model:'gpt-6.3-astra',effort:'high',access:'read' as const,userTouchedAccess:true,userTouchedModel:true,defaultsForProject:'pa'}
+ const toTeam=switchHomeProjectState(alphaRead,'pa','pt',pTeam,[codexOk,claudeOk])
+ assert.equal(toTeam.text,'')
+ assert.equal(toTeam.mode,'team')
+ assert.equal(toTeam.access,'read')
+ assert.equal(toTeam.draftsByProject?.pa?.text,'Alpha read draft')
+ assert.equal(toTeam.draftsByProject?.pa?.access,'read')
+ assert.equal(toTeam.draftsByProject?.pa?.userTouchedAccess,true)
+ const backToAlpha=switchHomeProjectState(toTeam,'pt','pa',pAlpha,[codexOk,claudeOk])
+ assert.equal(backToAlpha.text,'Alpha read draft')
+ assert.equal(backToAlpha.access,'read')
+ assert.equal(backToAlpha.userTouchedAccess,true)
+
+ // Project-specific draft never silently overwrites or sends to another project; unscoped conflict preserves both.
+ const withUnscopedAndSaved={...createInitialHomeState(),text:'Unscoped note',defaultsForProject:'',draftsByProject:{pa:{text:'Alpha saved',provider:'codex' as const,model:'gpt-6.3-astra',effort:'high',access:'read' as const,mode:'single' as const,userTouchedAccess:true}}}
+ const conflict=findUnscopedDraftConflict(withUnscopedAndSaved,'','pa')
+ assert.deepEqual(conflict,{fromText:'Unscoped note',existingText:'Alpha saved'})
+ const choseSaved=applyUnscopedDraftChoice(withUnscopedAndSaved,'pa',pAlpha,[codexOk,claudeOk],'saved')
+ assert.equal(choseSaved.text,'Alpha saved')
+ assert.equal(choseSaved.access,'read')
+ assert.equal(choseSaved.draftsByProject?.['']?.text,'Unscoped note')
+ const backToUnscoped=switchHomeProjectState(choseSaved,'pa','',undefined,[codexOk,claudeOk])
+ assert.equal(backToUnscoped.text,'Unscoped note')
+ const choseCurrent=applyUnscopedDraftChoice(withUnscopedAndSaved,'pa',pAlpha,[codexOk,claudeOk],'current')
+ assert.equal(choseCurrent.text,'Unscoped note')
+ assert.equal(choseCurrent.project,'pa')
+ assert.equal(choseCurrent.draftsByProject?.[''],undefined)
+
+ // Editing current project's settings applies new defaults immediately while preserving other project drafts.
+ const updatedAlpha:Project={...pAlpha,defaultCeo:'codex',defaultAccess:'read',instructions:'NEW_HIDDEN'}
+ const onEmptyTeam={...toTeam,text:'',draftsByProject:{pa:{text:'Keep alpha',provider:'codex' as const,model:'gpt-6.3-astra',effort:'high',access:'read' as const,mode:'single' as const,userTouchedAccess:true}}}
+ const afterTeamEdit=applyProjectDefaultsToHome(onEmptyTeam,{...pTeam,defaultCeo:undefined,defaultAccess:'edit'},[codexOk,claudeOk])
+ assert.equal(afterTeamEdit.mode,'single')
+ assert.equal(afterTeamEdit.team,null)
+ assert.equal(afterTeamEdit.access,'edit')
+ assert.equal(afterTeamEdit.defaultsForProject,'pt')
+ assert.equal(afterTeamEdit.draftsByProject?.pa?.text,'Keep alpha')
+ assert.equal(afterTeamEdit.draftsByProject?.pa?.access,'read')
+ const afterAlphaEdit=applyProjectDefaultsToHome({...alphaRead,text:''},updatedAlpha,[codexOk,claudeOk])
+ assert.equal(afterAlphaEdit.mode,'team')
+ assert.equal(afterAlphaEdit.team?.ceo,'codex')
+ assert.equal(afterAlphaEdit.access,'read')
+
+ // resolveEffectiveHomeProject respects explicit project, extraProject, and projectTouched.
+ assert.equal(resolveEffectiveHomeProject(createInitialHomeState('pa'),'',[pAlpha,pTeam]),'pa')
+ assert.equal(resolveEffectiveHomeProject({...createInitialHomeState(),projectTouched:true},'pa',[pAlpha,pTeam]),'')
+ assert.equal(resolveEffectiveHomeProject({...createInitialHomeState('px'),extraProject:{id:'px',name:'Extra',path:'/extra'}},'',[pAlpha,pTeam]),'px')
 })

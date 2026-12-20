@@ -1,5 +1,5 @@
 'use client'
-import {useEffect,useRef,useState,useCallback,useMemo} from 'react'
+import {useEffect,useRef,useState,useCallback,useMemo,type Dispatch,type SetStateAction} from 'react'
 import {
  Activity,
  ArrowLeft,
@@ -8,6 +8,7 @@ import {
  Brain,
  CheckCheck,
  ChevronDown,
+ ChevronRight,
  Columns3,
  Folder,
  FolderOpen,
@@ -20,6 +21,7 @@ import {
  Pin,
  Plus,
  Search,
+ Settings as ProjectGearIcon,
  Settings2,
  SlidersHorizontal,
  SquarePen,
@@ -29,10 +31,11 @@ import {
  Workflow,
  X,
 } from 'lucide-react'
-import type {Snapshot} from '../lib/types'
+import type {Manager,Project,SessionInfo,Snapshot} from '../lib/types'
 import {active,api,cap,label,model} from '../lib/view'
 import Timeline,{Provider} from '../lib/Timeline'
-import {Dialog,Inspector,Launch,ProjectForm,type Draft} from '../lib/Dialogs'
+import {Dialog,Inspector,Launch,ProjectForm,ProjectSettingsDialog,type Draft} from '../lib/Dialogs'
+import {projectSummaryLine} from '../lib/ProjectConfig'
 import {Memory,Settings,Usage} from '../lib/Panels'
 import RunGroups from '../lib/RunGroups'
 import Analytics from '../lib/Analytics'
@@ -40,10 +43,18 @@ import Board from '../lib/Board'
 import Compare from '../lib/Compare'
 import Chat,{
  ChatRailHistory,
+ applyProjectDefaultsToHome,
+ applyUnscopedDraftChoice,
  createInitialHomeState,
  filterSessions,
+ findUnscopedDraftConflict,
+ hasMeaningfulDraft,
  modelLabel,
+ resolveEffectiveHomeProject,
+ stripProjectMeta,
+ switchHomeProjectState,
  type HomeComposerState,
+ type UnscopedDraftConflict,
 } from '../lib/Chat'
 import {GitHubPushDialog} from '../lib/GitHubPush'
 import LiveRoster,{
@@ -88,6 +99,29 @@ const titles=[
  'Chat',
 ]
 
+const UNKNOWN_PROJECT_KEY='__unknown__'
+const EXPANDED_PROJECTS_KEY='expandedProjects'
+
+function loadExpandedProjects():Record<string,boolean>{
+ try{
+  const raw=localStorage.getItem(EXPANDED_PROJECTS_KEY)
+  if(!raw)return {}
+  const parsed=JSON.parse(raw)
+  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))return {}
+  const out:Record<string,boolean>={}
+  for(const [k,v] of Object.entries(parsed)){
+   if(typeof v==='boolean')out[k]=v
+  }
+  return out
+ }catch{
+  return {}
+ }
+}
+
+function persistExpandedProjects(next:Record<string,boolean>){
+ try{localStorage.setItem(EXPANDED_PROJECTS_KEY,JSON.stringify(next))}catch{}
+}
+
 export default function Studio(){
  const [s,update]=useState<Snapshot>()
  const [live,connect]=useState(false)
@@ -99,11 +133,14 @@ export default function Studio(){
  const [homeState,setHomeState]=useState<HomeComposerState>(()=>createInitialHomeState())
  const [sessionDrafts,setSessionDrafts]=useState<Record<string,string>>({})
  const [focusHomeKey,setFocusHomeKey]=useState(0)
+ const [pendingDraftMove,setPendingDraftMove]=useState<UnscopedDraftConflict|null>(null)
 
  const [project,scope]=useState('')
  const [menu,open]=useState(false)
  const [draft,launch]=useState<Draft>()
- const [newProject,create]=useState(false)
+ const [newProjectOrigin,setNewProjectOrigin]=useState<'sidebar'|'page'|null>(null)
+ const [editingProjectId,setEditingProjectId]=useState('')
+ const [expandedProjects,setExpandedProjects]=useState<Record<string,boolean>>({})
  const [detail,inspect]=useState('')
  const [search,find]=useState(false)
  const [q,query]=useState('')
@@ -114,6 +151,67 @@ export default function Studio(){
  const [expanded,expand]=useState(false)
  const [toolsOpen,setToolsOpen]=useState(false)
  const [pushTarget,setPushTarget]=useState<{project:string;locked:boolean}|null>(null)
+
+ const homeStateRef=useRef(homeState)
+ homeStateRef.current=homeState
+ const isExternalScope=project===EXTERNAL_SCOPE||project.startsWith(EXT_GROUP_PREFIX)
+ const target=isExternalScope?'':project
+ const targetRef=useRef(target)
+ targetRef.current=target
+ const projectsRef=useRef<Project[]>(s?.projects||[])
+ projectsRef.current=s?.projects||[]
+ const managersRef=useRef<Manager[]>(s?.managers||[])
+ managersRef.current=s?.managers||[]
+
+ const draftProjectIds=useMemo(()=>{
+  const next:Record<string,boolean>={}
+  if(homeState.draftsByProject){
+   for(const [k,snap] of Object.entries(homeState.draftsByProject)){
+    if(k&&snap.text.trim())next[k]=true
+   }
+  }
+  if(s){
+   const eff=resolveEffectiveHomeProject(homeState,target,s.projects)
+   if(eff){
+    if(homeState.text.trim())next[eff]=true
+    else delete next[eff]
+   }
+  }
+  return next
+ },[homeState,target,s])
+
+ const handleSetHomeState=useCallback<Dispatch<SetStateAction<HomeComposerState>>>(action=>{
+  setHomeState(prev=>{
+   const next=typeof action==='function'?action(prev):action
+   homeStateRef.current=next
+   return next
+  })
+ },[])
+
+ const changeScope=useCallback((nextScope:string)=>{
+  const prevTarget=targetRef.current
+  const curProjects=projectsRef.current
+  const hs=homeStateRef.current
+  const nextIsExternal=nextScope===EXTERNAL_SCOPE||nextScope.startsWith(EXT_GROUP_PREFIX)
+  const nextTarget=nextIsExternal?'':nextScope
+  if(prevTarget!==nextTarget&&hasMeaningfulDraft(hs)&&!hs.project&&!hs.projectTouched){
+   const prevKey=resolveEffectiveHomeProject(hs,prevTarget,curProjects)
+   if(prevKey){
+    const pinned={...hs,project:prevKey,projectTouched:true}
+    homeStateRef.current=pinned
+    setHomeState(pinned)
+   }
+  }
+  targetRef.current=nextTarget
+  scope(nextScope)
+ },[])
+
+ useEffect(()=>{
+  const saved=loadExpandedProjects()
+  if(Object.keys(saved).length>0){
+   setExpandedProjects(prev=>({...saved,...prev}))
+  }
+ },[])
 
  useEffect(()=>{
   const saved=localStorage.getItem('theme')
@@ -161,17 +259,92 @@ export default function Studio(){
   compare('')
  },[])
 
- const startNewChat=useCallback((scopedProjectId?:string)=>{
-  setActiveChatId('')
-  if(scopedProjectId){
-   setHomeState(prev=>({...prev,project:scopedProjectId,projectTouched:true,error:''}))
+ const startNewChat=useCallback((scopedProjectId?:string,createdProject?:Project)=>{
+  const curTarget=targetRef.current
+  const curProjects=projectsRef.current
+  const curManagers=managersRef.current
+  const prev=homeStateRef.current
+  const prevKey=resolveEffectiveHomeProject(prev,curTarget,curProjects)
+  const prevOwner=prev.defaultsForProject!==undefined?prev.defaultsForProject:prevKey
+  const targetKey=scopedProjectId
+   ?scopedProjectId
+   :curTarget&&curProjects.some(p=>p.id===curTarget)
+    ?curTarget
+    :curProjects.length===1
+     ?curProjects[0].id
+     :''
+
+  if(prevOwner!==targetKey){
+   const nextObj=createdProject&&createdProject.id===targetKey
+    ?createdProject
+    :curProjects.find(p=>p.id===targetKey)
+     ||(prev.extraProject?.id===targetKey?prev.extraProject:undefined)
+   const conflict=findUnscopedDraftConflict(prev,prevOwner,targetKey)
+   if(conflict){
+    setPendingDraftMove({
+     toProjectId:targetKey,
+     toProject:nextObj,
+     fromText:conflict.fromText,
+     existingText:conflict.existingText,
+    })
+    setActiveChatId('')
+    setFocusHomeKey(k=>k+1)
+    set(CHAT_VIEW)
+    open(false)
+    find(false)
+    inspect('')
+    compare('')
+    return
+   }
+   const next=switchHomeProjectState(prev,prevOwner,targetKey,nextObj,curManagers,createdProject)
+   homeStateRef.current=next
+   setHomeState(next)
+  }else if(prev.error||createdProject){
+   const next={
+    ...prev,
+    error:'',
+    ...(createdProject?{extraProject:stripProjectMeta(createdProject)}:{}),
+   }
+   homeStateRef.current=next
+   setHomeState(next)
   }
+  setActiveChatId('')
   setFocusHomeKey(k=>k+1)
   set(CHAT_VIEW)
   open(false)
   find(false)
   inspect('')
   compare('')
+ },[])
+
+ const selectProject=useCallback((projectId:string)=>{
+  const activeSess=activeChatId?s?.sessions.find(x=>x.id===activeChatId):undefined
+  if(page===CHAT_VIEW&&activeSess&&activeSess.project===projectId){
+   open(false)
+   find(false)
+   inspect('')
+   compare('')
+   return
+  }
+  startNewChat(projectId)
+ },[activeChatId,page,s,startNewChat])
+
+ const toggleProjectRow=useCallback((id:string,currentlyOpen:boolean)=>{
+  setExpandedProjects(prev=>{
+   const next={...prev,[id]:!currentlyOpen}
+   persistExpandedProjects(next)
+   return next
+  })
+ },[])
+
+ const handleChatDeleted=useCallback((id:string)=>{
+  setSessionDrafts(prev=>{
+   if(!(id in prev))return prev
+   const next={...prev}
+   delete next[id]
+   return next
+  })
+  setActiveChatId(cur=>cur===id?'':cur)
  },[])
 
  const returnToChat=useCallback(()=>{
@@ -241,6 +414,23 @@ export default function Studio(){
   [s],
  )
 
+ const {sessionsByProject,unknownSessions}=useMemo(()=>{
+  const byProj=new Map<string,SessionInfo[]>()
+  const unknown:SessionInfo[]=[]
+  if(!s)return {sessionsByProject:byProj,unknownSessions:unknown}
+  const knownIds=new Set(s.projects.map(p=>p.id))
+  for(const sess of s.sessions){
+   if(knownIds.has(sess.project)){
+    const list=byProj.get(sess.project)
+    if(list)list.push(sess)
+    else byProj.set(sess.project,[sess])
+   }else{
+    unknown.push(sess)
+   }
+  }
+  return {sessionsByProject:byProj,unknownSessions:unknown}
+ },[s])
+
  const matchedChats=useMemo(()=>{
   if(!s)return []
   const hits=filterSessions(s.sessions,s.projects,s.managers,q)
@@ -264,9 +454,11 @@ export default function Studio(){
  const allWorking=s.sessions.filter(x=>x.status==='running').length
  const globalLiveTotal=globalBusy.length+allWorking
 
- const isExternalScope=project===EXTERNAL_SCOPE||project.startsWith(EXT_GROUP_PREFIX)
- const target=isExternalScope?'':project
  const selectedProj=s.projects.find(p=>p.id===target)
+ const editingProject=editingProjectId?s.projects.find(p=>p.id===editingProjectId):undefined
+ const effectiveHomeProject=resolveEffectiveHomeProject(homeState,target,s.projects)
+ const unknownHasActive=Boolean(page===CHAT_VIEW&&activeChatId&&unknownSessions.some(x=>x.id===activeChatId))
+ const unknownOpen=unknownHasActive||(expandedProjects[UNKNOWN_PROJECT_KEY]??true)
  const working=s.sessions.filter(x=>x.status==='running'&&(!target||x.project===target)).length
  const paused=isPausedConfig(s.config)
  const conn=computeConnectionState({live,error,lastSync,now})
@@ -349,22 +541,122 @@ export default function Studio(){
   </div>
 
   <div className="rail-history">
-   <ChatRailHistory
-    sessions={s.sessions}
-    projects={s.projects}
-    selected={isChatView?activeChatId:''}
-    send={send}
-    onSelect={openChat}
-    onDeleted={id=>{
-     setSessionDrafts(prev=>{
-      if(!(id in prev))return prev
-      const next={...prev}
-      delete next[id]
-      return next
-     })
-     if(activeChatId===id)setActiveChatId('')
-    }}
-   />
+   <section className="rail-projects" aria-label="Projects">
+    <div className="rail-section-head">
+     <span className="rail-section-label">Projects</span>
+     <button
+      type="button"
+      className="rail-section-add"
+      aria-label="New project"
+      title="New project"
+      onClick={()=>setNewProjectOrigin('sidebar')}
+     >
+      <Plus size={14}/>
+     </button>
+    </div>
+
+    {s.projects.length===0&&unknownSessions.length===0
+     ?<p className="rail-projects-empty">No projects yet.</p>
+     :<div className="rail-projects-list">
+      {s.projects.map(p=>{
+       const projSessions=sessionsByProject.get(p.id)||[]
+       const hasActive=Boolean(isChatView&&activeChatId&&projSessions.some(x=>x.id===activeChatId))
+       const isOpen=hasActive||(expandedProjects[p.id]??projSessions.length>0)
+       const isCurrentHome=isHomeChat&&effectiveHomeProject===p.id
+       const hasDraft=Boolean(draftProjectIds[p.id])
+       const hasRunning=projSessions.some(x=>x.status==='running')
+       return <div className="rail-project" key={p.id} data-project-id={p.id} data-expanded={isOpen?'true':'false'}>
+        <div className={'rail-project-row'+(isCurrentHome?' is-active':'')}>
+         <button
+          type="button"
+          className="rail-project-toggle"
+          aria-expanded={isOpen}
+          aria-label={`${isOpen?'Collapse':'Expand'} ${p.name}`}
+          disabled={hasActive}
+          title={hasActive?'Contains active chat':isOpen?`Collapse ${p.name}`:`Expand ${p.name}`}
+          onClick={()=>toggleProjectRow(p.id,isOpen)}
+         >
+          {isOpen?<ChevronDown size={13}/>:<ChevronRight size={13}/>}
+         </button>
+         <button
+          type="button"
+          className="rail-project-main"
+          title={p.path}
+          aria-current={isCurrentHome?'true':undefined}
+          onClick={()=>selectProject(p.id)}
+         >
+          <Folder size={14}/>
+          <span className="rail-project-name">{p.name}</span>
+          {hasRunning&&<span className="chat-dot chat-dot-running" aria-label="Running"/>}
+          {!hasRunning&&hasDraft&&!isCurrentHome&&<span className="rail-draft-dot" aria-label="Saved draft" title="Saved draft"/>}
+         </button>
+         <div className="rail-project-actions">
+          <button
+           type="button"
+           className="rail-project-act"
+           aria-label={`New chat in ${p.name}`}
+           title={`New chat in ${p.name}`}
+           onClick={()=>startNewChat(p.id)}
+          >
+           <SquarePen size={13}/>
+          </button>
+          <button
+           type="button"
+           className="rail-project-act"
+           aria-label={`Project settings for ${p.name}`}
+           title={`Project settings for ${p.name}`}
+           onClick={()=>setEditingProjectId(p.id)}
+          >
+           <ProjectGearIcon size={13}/>
+          </button>
+         </div>
+        </div>
+        {isOpen&&<div className="rail-project-chats">
+         <ChatRailHistory
+          sessions={projSessions}
+          projects={s.projects}
+          selected={isChatView?activeChatId:''}
+          send={send}
+          onSelect={openChat}
+          flat
+          emptyText="No chats yet."
+          onDeleted={handleChatDeleted}
+         />
+        </div>}
+       </div>
+      })}
+
+      {unknownSessions.length>0&&<div className="rail-project" data-project-id={UNKNOWN_PROJECT_KEY} data-expanded={unknownOpen?'true':'false'}>
+       <div className="rail-project-row rail-project-row-unknown">
+        <button
+         type="button"
+         className="rail-project-toggle"
+         aria-expanded={unknownOpen}
+         aria-label={`${unknownOpen?'Collapse':'Expand'} Unknown project`}
+         disabled={unknownHasActive}
+         onClick={()=>toggleProjectRow(UNKNOWN_PROJECT_KEY,unknownOpen)}
+        >
+         {unknownOpen?<ChevronDown size={13}/>:<ChevronRight size={13}/>}
+        </button>
+        <span className="rail-project-main rail-project-static">
+         <Folder size={14}/>
+         <span className="rail-project-name">Unknown project</span>
+        </span>
+       </div>
+       {unknownOpen&&<div className="rail-project-chats">
+        <ChatRailHistory
+         sessions={unknownSessions}
+         projects={s.projects}
+         selected={isChatView?activeChatId:''}
+         send={send}
+         onSelect={openChat}
+         flat
+         onDeleted={handleChatDeleted}
+        />
+       </div>}
+      </div>}
+     </div>}
+   </section>
   </div>
 
   <div className="rail-foot">
@@ -436,14 +728,15 @@ export default function Studio(){
    send={send}
    initialSession={activeChatId}
    onSessionChange={setActiveChatId}
+   onDraftConflict={setPendingDraftMove}
    homeState={homeState}
-   setHomeState={setHomeState}
+   setHomeState={handleSetHomeState}
    sessionDrafts={sessionDrafts}
    setSessionDrafts={setSessionDrafts}
    focusHomeKey={focusHomeKey}
    onOpenActivity={()=>go(0)}
    onOpenSettings={()=>go(8)}
-   onOpenBoard={projectId=>{if(projectId)scope(projectId);go(5)}}
+   onOpenBoard={projectId=>{if(projectId)changeScope(projectId);go(5)}}
   />:<>
    <header className="page-bar">
     <div className="page-bar-left">
@@ -459,7 +752,7 @@ export default function Studio(){
       <ChevronDown size={13}/>
       <select aria-label="Project scope" value={project} onChange={e=>{
        const next=e.target.value
-       scope(next)
+       changeScope(next)
        if((next===EXTERNAL_SCOPE||next.startsWith(EXT_GROUP_PREFIX))&&page===5)go(0)
       }}>
        <option value="">All projects</option>
@@ -484,11 +777,11 @@ export default function Studio(){
      </div>
      <div className="headline-actions">
       {page===0&&<>
-       <button className="secondary" onClick={()=>create(true)}><FolderOpen size={15}/><span>Choose folder</span></button>
+       <button className="secondary" onClick={()=>setNewProjectOrigin('page')}><FolderOpen size={15}/><span>Choose folder</span></button>
        {!isExternalScope&&s.projects.length>0&&<button className="secondary" onClick={()=>setPushTarget({project:target,locked:false})}><Upload size={15}/><span>Push to GitHub</span></button>}
        <button className="primary" onClick={add}><Plus size={15}/><span>New run</span></button>
       </>}
-      {page===4&&<button className="primary" onClick={()=>create(true)}><FolderOpen size={15}/><span>Choose folder</span></button>}
+      {page===4&&<button className="primary" onClick={()=>setNewProjectOrigin('page')}><FolderOpen size={15}/><span>Choose folder</span></button>}
       {page!==0&&page!==4&&page!==7&&page!==8&&<button className="primary" onClick={add}><Plus size={15}/><span>New run</span></button>}
      </div>
     </div>
@@ -508,7 +801,7 @@ export default function Studio(){
       openManager={openManager}
       startManager={startManager}
       newRun={addFor}
-      connectFolder={()=>create(true)}
+      connectFolder={()=>setNewProjectOrigin('page')}
       togglePause={async nextPaused=>{await send({action:'queuePause',paused:nextPaused})}}
      />
      <button className="mapToggle" aria-expanded={expanded} onClick={()=>expand(!expanded)}>
@@ -543,20 +836,27 @@ export default function Studio(){
        <h2>Managed folders</h2>
        <p className="quiet">New workers run in these folders. Imported CLI runs are read-only and grouped by project label.</p>
       </div>
-      <button className="secondary" onClick={()=>create(true)}><FolderOpen size={15}/><span>Choose folder</span></button>
+      <button className="secondary" onClick={()=>setNewProjectOrigin('page')}><FolderOpen size={15}/><span>Choose folder</span></button>
      </div>
-     {s.projects.map(p=><article key={p.id}>
-      <Folder/>
-      <div>
-       <b>{p.name}</b>
-       <small className="path">{p.path}</small>
-       <small>{s.tasks.filter(t=>t.project===p.id).length} tasks · {s.runs.filter(r=>r.project===p.id).length} runs</small>
-      </div>
-      <button className="secondary" onClick={()=>setPushTarget({project:p.id,locked:true})}><Upload size={14}/><span>Push to GitHub</span></button>
-      <button className="secondary" onClick={()=>startNewChat(p.id)}>Chat</button>
-      <button className="secondary" onClick={()=>{scope(p.id);go(5)}}>Board</button>
-      <button className="textbtn" onClick={()=>{scope(p.id);go(0)}}>Activity <ArrowRight/></button>
-     </article>)}
+     {s.projects.length===0&&<p className="quiet" style={{padding:'14px 0',borderTop:'1px solid var(--line)'}}>No projects yet. Choose a folder or create an empty workspace to get started.</p>}
+     {s.projects.map(p=>{
+      const summary=projectSummaryLine(p)
+      return <article key={p.id}>
+       <Folder/>
+       <div>
+        <b>{p.name}</b>
+        <small className="path">{p.path}</small>
+        <small>{s.tasks.filter(t=>t.project===p.id).length} tasks · {s.runs.filter(r=>r.project===p.id).length} runs · {summary}</small>
+       </div>
+       <div className="project-card-actions">
+        <button className="secondary" onClick={()=>setEditingProjectId(p.id)}><ProjectGearIcon size={14}/><span>Settings</span></button>
+        <button className="secondary" onClick={()=>setPushTarget({project:p.id,locked:true})}><Upload size={14}/><span>Push to GitHub</span></button>
+        <button className="secondary" onClick={()=>startNewChat(p.id)}>Chat</button>
+        <button className="secondary" onClick={()=>{changeScope(p.id);go(5)}}>Board</button>
+        <button className="textbtn" onClick={()=>{changeScope(p.id);go(0)}}>Activity <ArrowRight/></button>
+       </div>
+      </article>
+     })}
     </section>}
 
     {page===5&&<Board tasks={s.tasks} projects={s.projects} runs={s.runs} project={target} save={async t=>{await send({...t,action:'task'})}} remove={async id=>{await send({action:'deleteTask',id})}} launch={task=>launch({task})} inspect={inspect}/>}
@@ -624,17 +924,107 @@ export default function Studio(){
   </div>
  </Dialog>}
 
- {newProject&&<ProjectForm send={send} close={()=>create(false)} onSelected={p=>{if(p?.id)scope(p.id);create(false)}}/>}
+ {newProjectOrigin&&<ProjectForm send={send} close={()=>setNewProjectOrigin(null)} onSelected={p=>{
+  const fromSidebar=newProjectOrigin==='sidebar'
+  setNewProjectOrigin(null)
+  if(p?.id){
+   changeScope(p.id)
+   setExpandedProjects(prev=>{
+    if(p.id in prev)return prev
+    const next={...prev,[p.id]:false}
+    persistExpandedProjects(next)
+    return next
+   })
+   if(fromSidebar){
+    startNewChat(p.id,p)
+   }
+  }
+ }}/>}
 
- {draft&&<Launch draft={draft} s={s} send={send} onSelectProject={id=>{if(id)scope(id)}} close={()=>launch(undefined)} submit={async b=>{
+ {editingProject&&<ProjectSettingsDialog
+  key={editingProject.id}
+  project={editingProject}
+  send={send}
+  close={()=>setEditingProjectId('')}
+  onSaved={updated=>{
+   const prev=homeStateRef.current
+   const curProjects=projectsRef.current
+   const curManagers=managersRef.current
+   const eff=resolveEffectiveHomeProject(prev,targetRef.current,curProjects)
+   if(eff===updated.id&&!prev.text.trim()){
+    const next=applyProjectDefaultsToHome(prev,updated,curManagers)
+    homeStateRef.current=next
+    setHomeState(next)
+    return
+   }
+   let changed=false
+   let next=prev
+   if(prev.extraProject?.id===updated.id){
+    next={...next,extraProject:stripProjectMeta(updated)}
+    changed=true
+   }
+   const saved=next.draftsByProject?.[updated.id]
+   if(eff!==updated.id&&saved&&!saved.text.trim()){
+    const drafts={...next.draftsByProject}
+    delete drafts[updated.id]
+    next={...next,draftsByProject:drafts}
+    changed=true
+   }
+   if(changed){
+    homeStateRef.current=next
+    setHomeState(next)
+   }
+  }}
+ />}
+
+ {pendingDraftMove&&<Dialog title="Switch project draft?" close={()=>setPendingDraftMove(null)}>
+  <div className="stack">
+   <p className="quiet">
+    <b>{pendingDraftMove.toProject?.name||s.projects.find(p=>p.id===pendingDraftMove.toProjectId)?.name||'This project'}</b> already has an unsent draft. Choose which draft to open without losing your text.
+   </p>
+   <div className="project-draft-choice">
+    <div className="project-draft-preview">
+     <small>Saved draft in {pendingDraftMove.toProject?.name||s.projects.find(p=>p.id===pendingDraftMove.toProjectId)?.name||'project'}</small>
+     <p>{pendingDraftMove.existingText.slice(0,140)}{pendingDraftMove.existingText.length>140?'…':''}</p>
+    </div>
+    <div className="project-draft-preview">
+     <small>Current unscoped draft</small>
+     <p>{pendingDraftMove.fromText.slice(0,140)}{pendingDraftMove.fromText.length>140?'…':''}</p>
+    </div>
+   </div>
+   <div className="row" style={{justifyContent:'flex-end',flexWrap:'wrap'}}>
+    <button type="button" className="secondary" onClick={()=>setPendingDraftMove(null)}>Cancel</button>
+    <button type="button" className="secondary" onClick={()=>{
+     const m=pendingDraftMove
+     const nextObj=m.toProject||projectsRef.current.find(p=>p.id===m.toProjectId)
+     const next=applyUnscopedDraftChoice(homeStateRef.current,m.toProjectId,nextObj,managersRef.current,'current',m.toProject)
+     homeStateRef.current=next
+     setHomeState(next)
+     setFocusHomeKey(k=>k+1)
+     setPendingDraftMove(null)
+    }}>Use current draft</button>
+    <button type="button" className="primary" onClick={()=>{
+     const m=pendingDraftMove
+     const nextObj=m.toProject||projectsRef.current.find(p=>p.id===m.toProjectId)
+     const next=applyUnscopedDraftChoice(homeStateRef.current,m.toProjectId,nextObj,managersRef.current,'saved',m.toProject)
+     homeStateRef.current=next
+     setHomeState(next)
+     setFocusHomeKey(k=>k+1)
+     setPendingDraftMove(null)
+    }}>Open saved draft</button>
+   </div>
+  </div>
+ </Dialog>}
+
+ {draft&&<Launch draft={draft} s={s} send={send} onSelectProject={id=>{if(id)changeScope(id)}} close={()=>launch(undefined)} submit={async b=>{
   const result=await send(b)
   launch(undefined)
-  if(b.project)scope(b.project)
+  if(b.project)changeScope(b.project)
   go(0)
   if(result?.id)inspect(result.id)
  }}/>}
 
- {detail&&<Inspector key={detail} id={detail} s={s} close={()=>inspect('')} retry={run=>{inspect('');launch({run})}} stop={id=>send({action:'cancel',id})} inspect={inspect} compare={()=>{scope('');go(3);compare(detail)}}/>}
+ {detail&&<Inspector key={detail} id={detail} s={s} close={()=>inspect('')} retry={run=>{inspect('');launch({run})}} stop={id=>send({action:'cancel',id})} inspect={inspect} compare={()=>{changeScope('');go(3);compare(detail)}}/>}
  {pushTarget&&<GitHubPushDialog
   key={pushTarget.project||'all'}
   projects={s.projects}

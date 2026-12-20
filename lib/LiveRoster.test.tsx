@@ -16,6 +16,7 @@ import LiveRoster,{
  lastEventText,
  matchesProjectScope,
  projectLabelForRun,
+ resolveManagerDisplay,
  type LiveRun,
 } from './LiveRoster'
 
@@ -279,4 +280,237 @@ test('LiveRoster empty state exposes connect folder, start manager, and new run'
  assert.match(html,/New run/)
  assert.match(html,/Pause dispatch/)
  assert.doesNotMatch(html,/Dispatch paused/)
+})
+
+test('resolveManagerDisplay handles solo and every team phase using shared team models',()=>{
+ const s=makeSnapshot()
+
+ const solo=makeSession({id:'solo-1',provider:'codex',model:'gpt-5',effort:'high',access:'edit'})
+ const soloDisplay=resolveManagerDisplay(s,solo)
+ assert.equal(soloDisplay.isTeam,false)
+ assert.equal(soloDisplay.roleLabel,'Manager')
+ assert.equal(soloDisplay.providerKind,'astra')
+ assert.equal(soloDisplay.modelLabel,'Codex GPT-5')
+ assert.equal(soloDisplay.detailLabel,'High')
+ assert.equal(soloDisplay.secondaryLabel,undefined)
+ assert.equal(soloDisplay.eventFallback,'Turn in progress…')
+
+ const ceoTurn=makeSession({
+  id:'team-ceo',
+  provider:'claude',
+  model:'claude-opus-5-5',
+  effort:'xhigh',
+  access:'auto',
+  team:{ceo:'codex',ceoEffort:'high'},
+  phase:'ceo',
+ })
+ const ceoDisplay=resolveManagerDisplay(s,ceoTurn)
+ assert.equal(ceoDisplay.isTeam,true)
+ assert.equal(ceoDisplay.phase,'ceo')
+ assert.equal(ceoDisplay.roleLabel,'CEO')
+ assert.equal(ceoDisplay.providerKind,'astra')
+ assert.equal(ceoDisplay.isNeutralTeamIcon,false)
+ assert.equal(ceoDisplay.modelLabel,'Astra 6.3')
+ assert.equal(ceoDisplay.detailLabel,'High · Read-only')
+ assert.equal(ceoDisplay.secondaryLabel,'Next: PM Opus 5.5')
+ assert.match(ceoDisplay.secondaryTitle||'',/PM Claude Opus 5\.5 \(XHigh · Full auto\)/)
+ assert.equal(ceoDisplay.eventFallback,'Codex (Astra 6.3) is deciding…')
+
+ const pmTurn=makeSession({
+  id:'team-pm',
+  provider:'claude',
+  model:'claude-opus-5-5',
+  effort:'xhigh',
+  access:'edit',
+  team:{ceo:'codex',ceoEffort:'high'},
+  phase:'pm',
+ })
+ const pmDisplay=resolveManagerDisplay(s,pmTurn)
+ assert.equal(pmDisplay.isTeam,true)
+ assert.equal(pmDisplay.phase,'pm')
+ assert.equal(pmDisplay.roleLabel,'PM')
+ assert.equal(pmDisplay.providerKind,'opus')
+ assert.equal(pmDisplay.isNeutralTeamIcon,false)
+ assert.equal(pmDisplay.modelLabel,'Opus 5.5')
+ assert.equal(pmDisplay.detailLabel,'XHigh · Edit + workers')
+ assert.equal(pmDisplay.secondaryLabel,'CEO: Astra 6.3')
+ assert.match(pmDisplay.secondaryTitle||'',/CEO: Codex Astra 6\.3 \(High · Read-only\)/)
+ assert.equal(pmDisplay.eventFallback,'Claude (Opus 5.5) is managing…')
+
+ const swappedCeo=makeSession({
+  id:'team-swap-ceo',
+  provider:'codex',
+  model:'gpt-6.3-astra',
+  effort:'high',
+  access:'read',
+  team:{ceo:'claude',ceoEffort:'xhigh'},
+  phase:'ceo',
+ })
+ const swappedCeoDisplay=resolveManagerDisplay(s,swappedCeo)
+ assert.equal(swappedCeoDisplay.providerKind,'opus')
+ assert.equal(swappedCeoDisplay.modelLabel,'Opus 5.5')
+ assert.equal(swappedCeoDisplay.detailLabel,'XHigh · Read-only')
+ assert.equal(swappedCeoDisplay.secondaryLabel,'Next: PM Astra 6.3')
+ assert.match(swappedCeoDisplay.secondaryTitle||'',/PM Codex Astra 6\.3 \(High · Read only\)/)
+
+ const swappedPm=makeSession({
+  id:'team-swap-pm',
+  provider:'codex',
+  model:'gpt-6.3-astra',
+  effort:'high',
+  access:'read',
+  team:{ceo:'claude',ceoEffort:'xhigh'},
+  phase:'pm',
+ })
+ const swappedPmDisplay=resolveManagerDisplay(s,swappedPm)
+ assert.equal(swappedPmDisplay.providerKind,'astra')
+ assert.equal(swappedPmDisplay.modelLabel,'Astra 6.3')
+ assert.equal(swappedPmDisplay.detailLabel,'High · Read only')
+ assert.equal(swappedPmDisplay.secondaryLabel,'CEO: Opus 5.5')
+ assert.match(swappedPmDisplay.secondaryTitle||'',/CEO: Claude Opus 5\.5 \(XHigh · Read-only\)/)
+
+ const unknownPhase=makeSession({
+  id:'team-unknown',
+  provider:'claude',
+  model:'claude-opus-5-5',
+  effort:'xhigh',
+  access:'edit',
+  team:{ceo:'codex',ceoEffort:'high'},
+  phase:undefined,
+ })
+ const unknownDisplay=resolveManagerDisplay(s,unknownPhase)
+ assert.equal(unknownDisplay.isTeam,true)
+ assert.equal(unknownDisplay.phase,undefined)
+ assert.equal(unknownDisplay.roleLabel,'Team')
+ assert.equal(unknownDisplay.isNeutralTeamIcon,true)
+ assert.equal(unknownDisplay.modelLabel,'Astra 6.3 → Opus 5.5')
+ assert.equal(unknownDisplay.detailLabel,'CEO High · Read-only')
+ assert.equal(unknownDisplay.secondaryLabel,'PM Claude: XHigh · Edit + workers')
+ assert.equal(unknownDisplay.eventFallback,'Team working…')
+})
+
+test('LiveRoster renders accurate active role, icon, model, effort, access, and single Stop per team phase',()=>{
+ const renderSession=(sess:SessionInfo)=>{
+  const s=makeSnapshot({sessions:[sess]})
+  return renderToStaticMarkup(
+   <LiveRoster
+    s={s}
+    runs={[]}
+    scope=""
+    live={true}
+    error=""
+    lastSync={NOW-1_000}
+    now={NOW}
+    inspect={noopSync}
+    stopRun={noop}
+    stopManager={noop}
+    openManager={noopSync}
+    startManager={noopSync}
+    newRun={noopSync}
+    connectFolder={noopSync}
+    togglePause={noop}
+   />,
+  )
+ }
+
+ // CEO phase (default Codex CEO, Claude PM with Full auto)
+ const ceoHtml=renderSession(makeSession({
+  id:'t-ceo',
+  title:'Plan migration',
+  provider:'claude',
+  model:'claude-opus-5-5',
+  effort:'xhigh',
+  access:'auto',
+  team:{ceo:'codex',ceoEffort:'high'},
+  phase:'ceo',
+  preview:'',
+ }))
+ assert.match(ceoHtml,/class="team-role-tag team-role-ceo">CEO</)
+ assert.match(ceoHtml,/class="provider astra"/)
+ assert.match(ceoHtml,/<b>Astra 6\.3<\/b>/)
+ assert.match(ceoHtml,/<small>High · Read-only<\/small>/)
+ assert.match(ceoHtml,/Next: PM Opus 5\.5/)
+ assert.match(ceoHtml,/Codex \(Astra 6\.3\) is deciding…/)
+ assert.match(ceoHtml,/aria-label="Plan migration\. Team session, CEO deciding\. Active: CEO Codex Astra 6\.3, High, Read-only\. Next: PM Claude Opus 5\.5, XHigh, Full auto\./)
+ assert.equal((ceoHtml.match(/>Stop</g)||[]).length,1)
+ assert.equal((ceoHtml.match(/>Open thread</g)||[]).length,1)
+
+ // PM phase (default Codex CEO, Claude PM with Edit + workers)
+ const pmHtml=renderSession(makeSession({
+  id:'t-pm',
+  title:'Apply migration',
+  provider:'claude',
+  model:'claude-opus-5-5',
+  effort:'xhigh',
+  access:'edit',
+  team:{ceo:'codex',ceoEffort:'high'},
+  phase:'pm',
+  preview:'Updating schema',
+ }))
+ assert.match(pmHtml,/class="team-role-tag team-role-pm">PM</)
+ assert.match(pmHtml,/class="provider opus"/)
+ assert.match(pmHtml,/<b>Opus 5\.5<\/b>/)
+ assert.match(pmHtml,/<small>XHigh · Edit \+ workers<\/small>/)
+ assert.match(pmHtml,/CEO: Astra 6\.3/)
+ assert.match(pmHtml,/Updating schema/)
+ assert.match(pmHtml,/aria-label="Apply migration\. Team session, PM managing\. Active: PM Claude Opus 5\.5, XHigh, Edit \+ workers\. CEO: Codex Astra 6\.3, High, Read-only\./)
+ assert.equal((pmHtml.match(/>Stop</g)||[]).length,1)
+
+ // Swapped CEO phase (Claude CEO, Codex PM with Read only)
+ const swapHtml=renderSession(makeSession({
+  id:'t-swap',
+  title:'Audit auth',
+  provider:'codex',
+  model:'gpt-6.3-astra',
+  effort:'high',
+  access:'read',
+  team:{ceo:'claude',ceoEffort:'xhigh'},
+  phase:'ceo',
+  preview:'Checking guards',
+ }))
+ assert.match(swapHtml,/class="team-role-tag team-role-ceo">CEO</)
+ assert.match(swapHtml,/class="provider opus"/)
+ assert.match(swapHtml,/<b>Opus 5\.5<\/b>/)
+ assert.match(swapHtml,/<small>XHigh · Read-only<\/small>/)
+ assert.match(swapHtml,/Next: PM Astra 6\.3/)
+ assert.match(swapHtml,/PM Codex Astra 6\.3, High, Read only/)
+ assert.equal((swapHtml.match(/>Stop</g)||[]).length,1)
+
+ // Undefined / transitional phase
+ const unknownHtml=renderSession(makeSession({
+  id:'t-unk',
+  title:'Starting team',
+  provider:'claude',
+  model:'claude-opus-5-5',
+  effort:'xhigh',
+  access:'edit',
+  team:{ceo:'codex',ceoEffort:'high'},
+  phase:undefined,
+  preview:'',
+ }))
+ assert.match(unknownHtml,/class="team-role-tag team-role-neutral">Team</)
+ assert.match(unknownHtml,/class="provider team"/)
+ assert.match(unknownHtml,/Astra 6\.3 → Opus 5\.5/)
+ assert.match(unknownHtml,/CEO High · Read-only/)
+ assert.match(unknownHtml,/PM Claude: XHigh · Edit \+ workers/)
+ assert.match(unknownHtml,/Team working…/)
+ assert.equal((unknownHtml.match(/>Stop</g)||[]).length,1)
+
+ // Solo session remains unchanged
+ const soloHtml=renderSession(makeSession({
+  id:'solo-1',
+  title:'Solo check',
+  provider:'codex',
+  model:'gpt-5',
+  effort:'high',
+  access:'edit',
+  preview:'Working solo',
+ }))
+ assert.match(soloHtml,/class="live-chip live-chip-mgr">Manager</)
+ assert.match(soloHtml,/class="provider astra"/)
+ assert.match(soloHtml,/<b>Codex GPT-5<\/b>/)
+ assert.match(soloHtml,/<small>High<\/small>/)
+ assert.doesNotMatch(soloHtml,/team-role-tag/)
+ assert.doesNotMatch(soloHtml,/Next: PM/)
+ assert.equal((soloHtml.match(/>Stop</g)||[]).length,1)
 })

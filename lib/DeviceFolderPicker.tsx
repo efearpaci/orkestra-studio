@@ -12,6 +12,13 @@ import {
  X,
 } from 'lucide-react'
 import type {Project} from './types'
+import {
+ ProjectConfigFields,
+ buildProjectFieldsPayload,
+ projectConfigFrom,
+ validateProjectConfig,
+ type ProjectConfigDraft,
+} from './ProjectConfig'
 
 export type FolderRoot={
  label:string
@@ -84,7 +91,7 @@ const styles=`
 .dfp-path-pill{font:500 11.5px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink);background:var(--panel);border:1px solid var(--line);padding:6px 8px;border-radius:6px;overflow-wrap:anywhere}
 .dfp-ok-note{color:var(--ok);background:var(--ok-bg);padding:7px 10px;border-radius:var(--radius-sm);font-size:12px;font-weight:550}
 .dfp-actions{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
-.dfp-modal{width:min(600px,95vw)}
+.dfp-modal{width:min(620px,95vw)}
 @media(max-width:520px){
  .dfp-pathbar{flex-direction:column}
  .dfp-select-row{flex-direction:column;align-items:stretch}
@@ -119,7 +126,7 @@ export function DeviceFolderPicker({
 
  const [stagedPath,setStagedPath]=useState('')
  const [stagedExisting,setStagedExisting]=useState<ExistingProjectMatch|undefined>(undefined)
- const [name,setName]=useState('')
+ const [config,setConfig]=useState<ProjectConfigDraft>(()=>projectConfigFrom())
  const [nameEdited,setNameEdited]=useState(false)
  const [confirmed,setConfirmed]=useState(false)
 
@@ -159,16 +166,19 @@ export function DeviceFolderPicker({
   setConfirmed(false)
   setError('')
   if(existing){
-   setName(existing.name)
+   setConfig(projectConfigFrom(undefined,existing.name))
    setNameEdited(true)
-   setStatus(`Already connected as "${existing.name}". Confirm to switch to this folder.`)
+   setStatus(`Already connected as "${existing.name}". Confirm to reuse this folder without changing its settings.`)
   }else{
    const nextName=suggested||suggestProjectName(path)
-   if(changed||!nameEdited||!name.trim()){
-    setName(nextName)
+   if(changed){
+    setConfig(projectConfigFrom(undefined,nextName))
+    setNameEdited(false)
+   }else if(!nameEdited||!config.name.trim()){
+    setConfig(prev=>({...prev,name:nextName}))
     setNameEdited(false)
    }
-   setStatus('Review the folder and confirm before adding it.')
+   setStatus('Review settings and confirm the folder before adding it.')
   }
  }
 
@@ -208,15 +218,21 @@ export function DeviceFolderPicker({
 
  async function submitStaged(){
   if(!stagedPath||!confirmed||submitting||picking)return
-  const finalName=(stagedExisting?.name||name).trim()
-  if(!finalName){
-   setError('Enter a project name.')
-   return
+  let payload:Record<string,string>
+  if(stagedExisting){
+   payload={action:'project',name:stagedExisting.name.trim(),path:stagedPath}
+  }else{
+   const validationErr=validateProjectConfig(config)
+   if(validationErr){
+    setError(validationErr)
+    return
+   }
+   payload={action:'project',path:stagedPath,...buildProjectFieldsPayload(config,'create')}
   }
   setSubmitting(true)
   setError('')
   try{
-   const res=await send({action:'project',name:finalName,path:stagedPath}) as SelectedProject
+   const res=await send(payload) as SelectedProject
    if(!mountedRef.current)return
    if(!res||typeof res.id!=='string'||!res.id){
     throw Error('Project folder could not be selected.')
@@ -230,7 +246,7 @@ export function DeviceFolderPicker({
  }
 
  const busy=loading||picking||submitting
- const trimmedName=(stagedExisting?.name||name).trim()
+ const trimmedName=(stagedExisting?.name||config.name).trim()
 
  return <div className="dfp" data-testid="device-folder-picker">
   <style>{styles}</style>
@@ -347,7 +363,7 @@ export function DeviceFolderPicker({
      className="icon"
      aria-label="Clear selected folder"
      disabled={submitting}
-     onClick={()=>{setStagedPath('');setStagedExisting(undefined);setName('');setNameEdited(false);setConfirmed(false);setStatus('')}}
+     onClick={()=>{setStagedPath('');setStagedExisting(undefined);setConfig(projectConfigFrom());setNameEdited(false);setConfirmed(false);setStatus('')}}
      style={{width:24,height:24}}
     >
      <X size={13}/>
@@ -355,24 +371,18 @@ export function DeviceFolderPicker({
    </div>
    <div className="dfp-path-pill">{stagedPath}</div>
    {stagedExisting
-    ?<div className="dfp-ok-note">Exact folder match found. Confirm to reuse <b>{stagedExisting.name}</b> without creating a duplicate.</div>
-    :<label htmlFor={nameInputId}>Project name
-     <input
-      id={nameInputId}
-      type="text"
-      maxLength={60}
-      value={name}
-      disabled={submitting}
-      placeholder="My project"
-      onChange={e=>{const v=e.target.value;setName(v);setNameEdited(v.trim().length>0);setError('')}}
-      onKeyDown={e=>{
-       if(e.key==='Enter'){
-        e.preventDefault()
-        e.stopPropagation()
-       }
-      }}
-     />
-    </label>}
+    ?<div className="dfp-ok-note">Exact folder match found. Confirm to reuse <b>{stagedExisting.name}</b> without creating a duplicate or changing its existing settings.</div>
+    :<ProjectConfigFields
+     compact
+     nameId={nameInputId}
+     value={config}
+     disabled={submitting}
+     onChange={next=>{
+      if(next.name!==config.name)setNameEdited(next.name.trim().length>0)
+      setConfig(next)
+      setError('')
+     }}
+    />}
    <label className="dfp-check" htmlFor={confirmCheckId}>
     <input
      id={confirmCheckId}

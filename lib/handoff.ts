@@ -116,7 +116,7 @@ ${request}`
 }
 
 export function proposal(s:Session):Proposal|undefined{
- if(!s||s.status!=='idle')return undefined
+ if(!s||s.status!=='idle'||s.phase!==undefined||s.error)return undefined
  if(s.access!=='edit'&&s.access!=='auto')return undefined
  if(!Array.isArray(s.messages)||s.messages.length===0)return undefined
 
@@ -132,6 +132,11 @@ export function proposal(s:Session):Proposal|undefined{
  if(after.some(m=>m.role==='tool'||m.role==='error'))return undefined
  const last=after[after.length-1]
  if(last.role!=='assistant'||typeof last.text!=='string')return undefined
+ if(last.agent==='ceo')return undefined
+ if(s.team){
+  if(last.agent!=='pm')return undefined
+  if(!after.some(m=>m.role==='assistant'&&m.agent==='ceo'))return undefined
+ }
 
  const raw=last.text.trim()
  if(!raw||raw.length>MAX_PROPOSAL_RAW)return undefined

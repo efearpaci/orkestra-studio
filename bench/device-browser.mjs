@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -10,11 +10,14 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SERVER_FILE = join(ROOT, 'server.ts');
+const ICON_SVG_PATH = join(ROOT, 'app', 'icon.svg');
 const NEXT_BUILD_ID = join(ROOT, '.next', 'BUILD_ID');
 const CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const PARENT_SUBDIR = 'Work Space';
 const PROJECT_SUBDIR = 'Seeded App';
-const TOTAL_TIMEOUT_MS = 75_000;
+const PROJECT_RENAMED = 'Seeded Core';
+const EMPTY_PROJECT_NAME = 'Beta Notes';
+const TOTAL_TIMEOUT_MS = 95_000;
 const READY_TIMEOUT_MS = 25_000;
 const REQUEST_TIMEOUT_MS = 5_000;
 const STOP_TIMEOUT_MS = 6_000;
@@ -23,6 +26,17 @@ const SCREENSHOT_DIR = process.env.STUDIO_SCREENSHOTS?.trim() || '';
 
 const SIM_PROJECTS = [
   { id: 'proj-alpha', name: 'Alpha Docs', path: '/workspace/alpha-docs' },
+  { id: 'proj-atlas', name: 'Atlas Web', path: '/workspace/atlas-web' },
+];
+const TEAM_SIM_PROJECTS = [
+  {
+    id: 'proj-alpha',
+    name: 'Alpha Docs',
+    path: '/workspace/alpha-docs',
+    defaultAccess: 'read',
+    defaultCeo: 'claude',
+    instructions: 'Focus on concise documentation.',
+  },
   { id: 'proj-atlas', name: 'Atlas Web', path: '/workspace/atlas-web' },
 ];
 const SIM_MANAGERS = [
@@ -56,6 +70,9 @@ const SIM_MANAGERS = [
     note: 'Simulated unavailable provider.',
   },
 ];
+const TEAM_SIM_MANAGERS = SIM_MANAGERS.map((m) =>
+  m.provider === 'claude' ? { ...m, available: true, note: undefined } : m,
+);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -256,7 +273,7 @@ async function assertNoHorizontalOverflow(page, label) {
     const bodyScroll = document.body.scrollWidth;
     const clipped = [];
     for (const el of document.querySelectorAll(
-      '.mobile-bar, .chat-head, .composer, .composer-bar, .composer-pill, .composer-send, .composer-plus-btn',
+      '.mobile-bar, .chat-head, .chat-team-bar, .team-strip, .chat-msg-team, .composer, .composer-bar, .composer-pill, .composer-send, .composer-plus-btn',
     )) {
       const style = window.getComputedStyle(el);
       if (style.display === 'none' || style.visibility === 'hidden') continue;
@@ -288,7 +305,111 @@ async function assertNoHorizontalOverflow(page, label) {
   );
 }
 
-function createSyntheticStudioState() {
+let cachedIconGradient;
+
+async function getIconGradientStops() {
+  if (cachedIconGradient) return cachedIconGradient;
+  const svg = await readFile(ICON_SVG_PATH, 'utf8');
+  const gradMatch = /<linearGradient\b[^>]*>([\s\S]*?)<\/linearGradient>/i.exec(svg);
+  assert.ok(gradMatch, `Expected <linearGradient> in ${ICON_SVG_PATH}`);
+  const stops = [];
+  const stopRe = /<stop\b([^>]*)\/?>/gi;
+  let m;
+  while ((m = stopRe.exec(gradMatch[1])) !== null) {
+    const attrs = m[1];
+    const colorMatch = /stop-color\s*=\s*["']#([0-9a-f]{6})["']/i.exec(attrs);
+    const offsetMatch = /offset\s*=\s*["']([0-9.]+)%["']/i.exec(attrs);
+    assert.ok(colorMatch, `Expected 6-digit hex stop-color in ${ICON_SVG_PATH} stop "${attrs}"`);
+    assert.ok(offsetMatch, `Expected percentage offset in ${ICON_SVG_PATH} stop "${attrs}"`);
+    const hex = colorMatch[1].toLowerCase();
+    stops.push({
+      hex: `#${hex}`,
+      r: parseInt(hex.slice(0, 2), 16),
+      g: parseInt(hex.slice(2, 4), 16),
+      b: parseInt(hex.slice(4, 6), 16),
+      offset: Number(offsetMatch[1]),
+    });
+  }
+  assert.ok(stops.length >= 2, `Expected at least 2 gradient stops in ${ICON_SVG_PATH}, found ${stops.length}`);
+  cachedIconGradient = stops;
+  return cachedIconGradient;
+}
+
+async function assertSendButtonPurple(page, label) {
+  const expectedStops = await getIconGradientStops();
+  const sendBtn = page.getByRole('button', { name: 'Send message' });
+  await sendBtn.waitFor({ state: 'visible' });
+  // Wait for the .13s-.15s disabled->enabled CSS transition (opacity / background) to settle.
+  await sendBtn.evaluate(async (el) => {
+    const start = performance.now();
+    while (performance.now() - start < 1000) {
+      const running = typeof el.getAnimations === 'function'
+        ? el.getAnimations().some((a) => a.playState === 'running')
+        : false;
+      const cs = window.getComputedStyle(el);
+      if (!running && Number(cs.opacity) >= 0.99 && /^linear-gradient\(/i.test((cs.backgroundImage || '').trim())) {
+        return;
+      }
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+  });
+  const info = await sendBtn.evaluate((el) => {
+    const cs = window.getComputedStyle(el);
+    return {
+      disabled: el instanceof HTMLButtonElement ? el.disabled : true,
+      bgColor: cs.backgroundColor,
+      bgImage: cs.backgroundImage,
+      opacity: Number(cs.opacity),
+    };
+  });
+  assert.equal(info.disabled, false, `${label}: expected Send message button enabled`);
+  assert.ok(info.opacity >= 0.9, `${label}: expected opaque Send message button, got opacity=${info.opacity}`);
+  const gradMatch = /^linear-gradient\((.*)\)$/i.exec((info.bgImage || '').trim());
+  assert.ok(
+    gradMatch,
+    `${label}: expected linear-gradient backgroundImage matching app/icon.svg, got backgroundImage="${info.bgImage}" backgroundColor="${info.bgColor}"`,
+  );
+  const parts = gradMatch[1].split(/,(?![^(]*\))/).map((p) => p.trim());
+  assert.ok(parts.length >= expectedStops.length + 1, `${label}: unexpected gradient syntax "${info.bgImage}"`);
+  assert.equal(
+    parts[0],
+    '90deg',
+    `${label}: expected horizontal 90deg gradient matching app/icon.svg, got "${parts[0]}" in "${info.bgImage}"`,
+  );
+  const actualStops = parts.slice(1).map((part) => {
+    const sm = /^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)(?:\s+([0-9.]+)%)?$/i.exec(part);
+    assert.ok(sm, `${label}: unparseable gradient stop "${part}" in "${info.bgImage}"`);
+    return {
+      r: Number(sm[1]),
+      g: Number(sm[2]),
+      b: Number(sm[3]),
+      alpha: sm[4] === undefined ? 1 : Number(sm[4]),
+      offset: sm[5] === undefined ? null : Number(sm[5]),
+    };
+  });
+  assert.equal(
+    actualStops.length,
+    expectedStops.length,
+    `${label}: expected ${expectedStops.length} gradient stops from app/icon.svg, got ${actualStops.length} in "${info.bgImage}"`,
+  );
+  for (let i = 0; i < expectedStops.length; i++) {
+    const exp = expectedStops[i];
+    const act = actualStops[i];
+    assert.ok(act.alpha >= 0.99, `${label}: stop ${i} expected opaque alpha, got ${act.alpha} in "${info.bgImage}"`);
+    assert.deepEqual(
+      { r: act.r, g: act.g, b: act.b },
+      { r: exp.r, g: exp.g, b: exp.b },
+      `${label}: stop ${i} RGB mismatch vs app/icon.svg (${exp.hex}) in "${info.bgImage}"`,
+    );
+    assert.equal(
+      act.offset,
+      exp.offset,
+      `${label}: stop ${i} offset mismatch vs app/icon.svg (${exp.offset}%) in "${info.bgImage}"`,
+    );
+  }
+}
+
+function createSyntheticStudioState({ projects = SIM_PROJECTS, managers = SIM_MANAGERS } = {}) {
   const sessions = [];
   const sessionCreateCalls = [];
   const unexpectedActions = [];
@@ -305,9 +426,9 @@ function createSyntheticStudioState() {
 
   const buildSnapshot = () => ({
     sessions: sessions.map(toInfo).sort((a, b) => b.updated - a.updated),
-    managers: SIM_MANAGERS,
+    managers,
     runs: [],
-    projects: SIM_PROJECTS,
+    projects,
     tasks: [],
     lessons: [],
     config: { effort: 'medium', limit: 2, budget: 0, paused: false, pinnedRuns: [], hiddenRuns: [] },
@@ -350,38 +471,73 @@ function createSyntheticStudioState() {
         sessionCreateCalls.push(body);
         const now = Date.now();
         const id = `sim-session-${sessions.length + 1}`;
-        const session = {
-          id,
-          title: 'Billing retries plan',
-          project: body.project,
-          provider: body.provider,
-          model: body.model,
-          effort: body.effort,
-          access: body.access,
-          status: 'idle',
-          created: now,
-          updated: now,
-          usage: { input: 1240, output: 460, thinking: 180, cached: 620, total: 2500 },
-          messages: [
-            { id: `${id}-m1`, role: 'user', text: String(body.text || ''), at: now - 4000 },
-            { id: `${id}-m2`, role: 'tool', text: 'read_file src/retry.ts', at: now - 3000 },
-            { id: `${id}-m3`, role: 'tool', text: 'read_file test/retry.test.ts', at: now - 2000 },
-            {
-              id: `${id}-m4`,
-              role: 'assistant',
-              text: [
-                'Here is a concise plan for exponential backoff on retryable responses.',
-                '',
-                '```ts',
-                'export const retryDelayMs = (attempt: number) => Math.min(250 * 2 ** attempt, 4000)',
-                '```',
-                '',
-                'Keep non-idempotent POST retries opt-in behind a request header.',
-              ].join('\n'),
-              at: now - 1000,
-            },
-          ],
-        };
+        const isTeam = Boolean(body.team && typeof body.team === 'object');
+        const session = isTeam
+          ? {
+              id,
+              title: body.project === 'proj-alpha' ? 'Alpha docs review' : 'Atlas team rollout',
+              project: body.project,
+              provider: body.provider,
+              model: body.model,
+              effort: body.effort,
+              access: body.access,
+              team: { ceo: body.team.ceo, ceoEffort: body.team.ceoEffort },
+              phase: 'pm',
+              status: 'idle',
+              created: now,
+              updated: now,
+              usage: { input: 1620, output: 640, thinking: 310, cached: 480, total: 3050 },
+              messages: [
+                { id: `${id}-m1`, role: 'user', text: String(body.text || ''), at: now - 4000 },
+                {
+                  id: `${id}-m2`,
+                  role: 'assistant',
+                  agent: 'ceo',
+                  text: `Keep scope minimal and read-only reviewed for ${body.project}.`,
+                  at: now - 3000,
+                },
+                { id: `${id}-m3`, role: 'tool', text: 'read_file README.md', at: now - 2000 },
+                {
+                  id: `${id}-m4`,
+                  role: 'assistant',
+                  agent: 'pm',
+                  text: `Executed PM plan under ${body.access} access for ${body.project}.`,
+                  at: now - 1000,
+                },
+              ],
+            }
+          : {
+              id,
+              title: 'Billing retries plan',
+              project: body.project,
+              provider: body.provider,
+              model: body.model,
+              effort: body.effort,
+              access: body.access,
+              status: 'idle',
+              created: now,
+              updated: now,
+              usage: { input: 1240, output: 460, thinking: 180, cached: 620, total: 2500 },
+              messages: [
+                { id: `${id}-m1`, role: 'user', text: String(body.text || ''), at: now - 4000 },
+                { id: `${id}-m2`, role: 'tool', text: 'read_file src/retry.ts', at: now - 3000 },
+                { id: `${id}-m3`, role: 'tool', text: 'read_file test/retry.test.ts', at: now - 2000 },
+                {
+                  id: `${id}-m4`,
+                  role: 'assistant',
+                  text: [
+                    'Here is a concise plan for exponential backoff on retryable responses.',
+                    '',
+                    '```ts',
+                    'export const retryDelayMs = (attempt: number) => Math.min(250 * 2 ** attempt, 4000)',
+                    '```',
+                    '',
+                    'Keep non-idempotent POST retries opt-in behind a request header.',
+                  ].join('\n'),
+                  at: now - 1000,
+                },
+              ],
+            };
         sessions.push(session);
         await route.fulfill({ status: 200, headers, body: JSON.stringify({ id }) });
         return;
@@ -473,7 +629,7 @@ async function runNoManagerUiCheck(browser, base, port, deadline, blockedExterna
       return Boolean(el && document.activeElement === el);
     });
     assert.equal(
-      await page.locator('.sidebar').getByRole('button', { name: 'New chat' }).getAttribute('aria-current'),
+      await page.locator('.sidebar').getByRole('button', { name: 'New chat', exact: true }).getAttribute('aria-current'),
       'page',
       'Expected New chat rail action active on fresh home',
     );
@@ -564,6 +720,14 @@ async function runSimulatedUiChecks(browser, base, port, deadline, blockedExtern
     await simPage.getByRole('button', { name: 'Project folder: Atlas Web' }).waitFor({ state: 'visible' });
     assert.equal(await sendBtn.isEnabled(), true, 'Expected Send enabled with project, model, and draft');
 
+    // Verify missing second provider blocks Team mode without silent downgrade.
+    await simPage.getByTestId('team-mode-toggle').click();
+    await simPage.getByTestId('team-missing-alert').waitFor({ state: 'visible' });
+    assert.equal(await sendBtn.isDisabled(), true, 'Expected Send disabled when Team mode lacks second provider');
+    await simPage.getByRole('button', { name: 'Switch to Single manager' }).click();
+    await simPage.getByTestId('team-setup-strip').waitFor({ state: 'hidden' });
+    assert.equal(await sendBtn.isEnabled(), true, 'Expected Send re-enabled after returning to Single mode');
+
     // Capture optional desktop home screenshot (light mode, project selected, available model).
     await composer.fill('');
     assert.equal(await sendBtn.isDisabled(), true, 'Expected Send disabled when composer text is empty');
@@ -640,11 +804,11 @@ async function runSimulatedUiChecks(browser, base, port, deadline, blockedExtern
     await saveScreenshot(simPage, 'chat-populated-desktop.png');
 
     // Verify basics of New chat return to empty home and rail restores populated session.
-    await simPage.locator('.sidebar').getByRole('button', { name: 'New chat' }).click();
+    await simPage.locator('.sidebar').getByRole('button', { name: 'New chat', exact: true }).click();
     await simPage.getByRole('heading', { name: 'What would you like to work on?' }).waitFor({ state: 'visible' });
     assert.equal(await simPage.getByRole('textbox', { name: 'Message' }).inputValue(), '', 'New chat composer should be empty');
     assert.equal(
-      await simPage.locator('.sidebar').getByRole('button', { name: 'New chat' }).getAttribute('aria-current'),
+      await simPage.locator('.sidebar').getByRole('button', { name: 'New chat', exact: true }).getAttribute('aria-current'),
       'page',
       'Expected New chat rail action to be current on home',
     );
@@ -742,6 +906,308 @@ async function runSimulatedUiChecks(browser, base, port, deadline, blockedExtern
   }
 }
 
+async function runTeamUiChecks(browser, base, port, deadline, blockedExternal) {
+  const sim = createSyntheticStudioState({ projects: TEAM_SIM_PROJECTS, managers: TEAM_SIM_MANAGERS });
+  const teamPageErrors = [];
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 900 },
+    colorScheme: 'light',
+    serviceWorkers: 'block',
+  });
+  let page;
+
+  try {
+    await context.addInitScript(() => {
+      try {
+        localStorage.setItem('theme', 'light');
+      } catch {}
+    });
+
+    await context.route('**/*', async (route) => {
+      const reqUrl = route.request().url();
+      if (!isAllowedRequestUrl(reqUrl, port)) {
+        blockedExternal.push(reqUrl);
+        await route.abort('blockedbyclient');
+        return;
+      }
+      const parsed = new URL(reqUrl);
+      if (parsed.pathname === '/api/studio') {
+        await sim.handleRequest(route);
+        return;
+      }
+      await route.continue();
+    });
+
+    page = await context.newPage();
+    page.setDefaultTimeout(UI_TIMEOUT_MS);
+    page.on('pageerror', (err) => teamPageErrors.push(err instanceof Error ? err.message : String(err)));
+
+    await page.goto(base, { waitUntil: 'domcontentloaded', timeout: Math.min(20_000, remainingMs(deadline)) });
+    await page.getByRole('heading', { name: 'What would you like to work on?' }).waitFor({ state: 'visible' });
+
+    const sidebar = page.locator('.sidebar');
+    const alphaRow = sidebar.locator('.rail-project[data-project-id="proj-alpha"]');
+    const atlasRow = sidebar.locator('.rail-project[data-project-id="proj-atlas"]');
+    await alphaRow.waitFor({ state: 'visible' });
+    await atlasRow.waitFor({ state: 'visible' });
+
+    // Select Alpha Docs via sidebar New chat button -> inherits Team default (Claude CEO -> Codex PM, Read only).
+    await alphaRow.locator('.rail-project-row').hover();
+    await alphaRow.getByRole('button', { name: 'New chat in Alpha Docs' }).click();
+    await page.getByTestId('team-setup-strip').waitFor({ state: 'visible' });
+    const teamPill = page.getByRole('button', { name: /^Team plan:/ });
+    assert.ok(
+      (await teamPill.innerText()).includes('Claude → Codex'),
+      `Expected Alpha Docs default team Claude → Codex, got "${await teamPill.innerText()}"`,
+    );
+    const pmAccessPill = page.getByRole('button', { name: /^PM access:/ });
+    assert.equal(
+      (await pmAccessPill.innerText()).trim(),
+      'Read only',
+      'Expected Alpha Docs default PM access Read only',
+    );
+
+    // Open team picker popover: both managers present, effort controls, swap roles, screenshot.
+    await teamPill.click();
+    const teamDialog = page.getByRole('dialog', { name: 'Team plan settings' });
+    await teamDialog.waitFor({ state: 'visible' });
+    assert.equal(
+      await teamDialog.getByTestId('mode-team').getAttribute('aria-pressed'),
+      'true',
+      'Expected Team mode active in mode switch',
+    );
+    const ceoEffortSelect = teamDialog.getByTestId('team-ceo-effort');
+    const pmEffortSelect = teamDialog.getByTestId('team-pm-effort');
+    assert.equal(await ceoEffortSelect.inputValue(), 'high', 'Expected default CEO effort high');
+    assert.equal(await pmEffortSelect.inputValue(), 'high', 'Expected default PM effort high');
+    await saveScreenshot(page, 'team-picker-desktop.png');
+
+    // Override CEO effort to xhigh, swap roles in popover (moves xhigh to PM), verify, then swap back via strip.
+    await ceoEffortSelect.selectOption('xhigh');
+    await teamDialog.getByTestId('team-pop-swap-btn').click();
+    assert.ok(
+      (await teamPill.innerText()).includes('Codex → Claude'),
+      'Expected popover swap to switch team to Codex → Claude',
+    );
+    assert.equal(await ceoEffortSelect.inputValue(), 'high', 'Expected swapped CEO effort high');
+    assert.equal(await pmEffortSelect.inputValue(), 'xhigh', 'Expected swapped PM effort xhigh');
+    await page.keyboard.press('Escape');
+    await teamDialog.waitFor({ state: 'hidden' });
+
+    await page.getByTestId('team-swap-btn').click();
+    assert.ok(
+      (await teamPill.innerText()).includes('Claude → Codex'),
+      'Expected strip swap to switch team back to Claude → Codex',
+    );
+
+    // Verify filled purple send button with draft in Alpha Docs and capture screenshot.
+    const composer = page.getByRole('textbox', { name: 'Message' });
+    await composer.fill('Alpha team draft');
+    await assertSendButtonPurple(page, 'team-alpha-ready');
+    await saveScreenshot(page, 'team-setup-purple-send-desktop.png');
+
+    // Switch to Atlas Web via inline project menu -> preserves per-project drafts & overrides.
+    await page.getByRole('button', { name: 'Project folder: Alpha Docs' }).click();
+    const projectMenu = page.getByRole('menu', { name: 'Select project folder' });
+    await projectMenu.waitFor({ state: 'visible' });
+    await projectMenu.getByRole('menuitem', { name: /Atlas Web/ }).click();
+    await projectMenu.waitFor({ state: 'hidden' });
+    assert.equal(await composer.inputValue(), '', 'Alpha draft must not leak into Atlas Web');
+    assert.equal(await page.getByTestId('team-setup-strip').isVisible(), false, 'Atlas Web should default to Single mode');
+    assert.equal(
+      (await page.getByRole('button', { name: /^Access:/ }).innerText()).trim(),
+      'Edit + workers',
+      'Atlas Web default access must be Edit + workers (not read or auto)',
+    );
+    await alphaRow.locator('.rail-draft-dot').waitFor({ state: 'visible' });
+
+    // Explicit new chat override on Atlas Web: switch to Team mode and verify no auto-escalation across swap.
+    await composer.fill('Atlas solo override draft');
+    await page.getByTestId('team-mode-toggle').click();
+    await page.getByTestId('team-setup-strip').waitFor({ state: 'visible' });
+    assert.equal(
+      (await page.getByRole('button', { name: /^PM access:/ }).innerText()).trim(),
+      'Edit + workers',
+      'Explicit Team toggle must keep non-auto access',
+    );
+    await page.getByRole('button', { name: /^PM access:/ }).click();
+    const accessMenu = page.getByRole('menu', { name: 'PM access level' });
+    await accessMenu.waitFor({ state: 'visible' });
+    await accessMenu.getByRole('menuitem', { name: /Full auto/ }).click();
+    await accessMenu.waitFor({ state: 'hidden' });
+    assert.equal(
+      (await page.getByRole('button', { name: /^PM access:/ }).innerText()).trim(),
+      'Full auto',
+      'Expected explicit Full auto selection before swap check',
+    );
+    await page.getByTestId('team-swap-btn').click();
+    assert.notEqual(
+      (await page.getByRole('button', { name: /^PM access:/ }).innerText()).trim(),
+      'Full auto',
+      'Swapping CEO/PM must never carry over Full auto',
+    );
+    await page.getByTestId('team-swap-btn').click();
+    assert.equal(
+      (await page.getByRole('button', { name: /^PM access:/ }).innerText()).trim(),
+      'Edit + workers',
+      'Expected safe Edit + workers access after swap back',
+    );
+
+    // Switch back to Alpha Docs and confirm draft + team override survived, then return to Atlas Web.
+    await page.getByRole('button', { name: 'Project folder: Atlas Web' }).click();
+    await projectMenu.waitFor({ state: 'visible' });
+    await projectMenu.getByRole('menuitem', { name: /Alpha Docs/ }).click();
+    await projectMenu.waitFor({ state: 'hidden' });
+    assert.equal(await composer.inputValue(), 'Alpha team draft', 'Expected Alpha draft restored');
+    assert.ok(
+      (await page.getByRole('button', { name: /^Team plan:/ }).innerText()).includes('Claude → Codex'),
+      'Expected Alpha team plan restored',
+    );
+
+    await page.getByRole('button', { name: 'Project folder: Alpha Docs' }).click();
+    await projectMenu.waitFor({ state: 'visible' });
+    await projectMenu.getByRole('menuitem', { name: /Atlas Web/ }).click();
+    await projectMenu.waitFor({ state: 'hidden' });
+    assert.equal(await composer.inputValue(), 'Atlas solo override draft', 'Expected Atlas draft restored');
+    await page.getByTestId('team-setup-strip').waitFor({ state: 'visible' });
+
+    // Submit Atlas Web team chat using the real Send message button.
+    await page.getByRole('button', { name: 'Send message' }).click();
+    await page.getByTestId('chat-team-header').waitFor({ state: 'visible' });
+    assert.equal(sim.sessionCreateCalls.length, 1, 'Expected first team sessionCreate call');
+    const atlasReq = sim.sessionCreateCalls[0];
+    assert.equal(atlasReq.project, 'proj-atlas');
+    assert.deepEqual(atlasReq.team, { ceo: 'codex', ceoEffort: 'high' });
+    assert.equal(atlasReq.provider, 'claude');
+    assert.equal(atlasReq.model, 'claude-opus-5-5');
+    assert.equal(atlasReq.effort, 'high');
+    assert.equal(atlasReq.access, 'edit');
+    assert.equal(atlasReq.text, 'Atlas solo override draft');
+
+    // Verify distinct attributed CEO decision and PM answer via message.agent.
+    const ceoBlock = page.getByTestId('chat-msg-ceo');
+    const pmBlock = page.getByTestId('chat-msg-pm');
+    await ceoBlock.waitFor({ state: 'visible' });
+    await pmBlock.waitFor({ state: 'visible' });
+    assert.equal(await ceoBlock.getAttribute('data-agent'), 'ceo');
+    assert.equal(await pmBlock.getAttribute('data-agent'), 'pm');
+    const ceoText = await ceoBlock.innerText();
+    const pmText = await pmBlock.innerText();
+    assert.ok(ceoText.includes('CEO decision') && ceoText.includes('Astra 6.3'), `Unexpected CEO block: ${ceoText}`);
+    assert.ok(pmText.includes('PM answer') && pmText.includes('Opus 5.5'), `Unexpected PM block: ${pmText}`);
+    assert.ok(ceoText.includes('proj-atlas') && pmText.includes('edit'), 'Expected distinct CEO/PM message bodies');
+
+    // Verify locked team roles popover inside active team thread.
+    await page.getByRole('button', { name: /^Team plan:/ }).click();
+    await page.getByTestId('chat-team-locked-model').waitFor({ state: 'visible' });
+    await page.keyboard.press('Escape');
+    await page.getByTestId('chat-team-locked-model').waitFor({ state: 'hidden' });
+    await saveScreenshot(page, 'team-mode-desktop.png');
+
+    // Submit Alpha Docs team chat (project default Claude CEO -> Codex PM, Read only; user's xhigh CEO override preserved across double swap).
+    await alphaRow.locator('.rail-project-row').hover();
+    await alphaRow.getByRole('button', { name: 'New chat in Alpha Docs' }).click();
+    assert.equal(await page.getByRole('textbox', { name: 'Message' }).inputValue(), 'Alpha team draft');
+    await page.getByRole('button', { name: 'Send message' }).click();
+    await page.getByTestId('chat-team-header').waitFor({ state: 'visible' });
+    assert.equal(sim.sessionCreateCalls.length, 2, 'Expected second team sessionCreate call');
+    const alphaReq = sim.sessionCreateCalls[1];
+    assert.equal(alphaReq.project, 'proj-alpha');
+    assert.deepEqual(alphaReq.team, { ceo: 'claude', ceoEffort: 'xhigh' });
+    assert.equal(alphaReq.provider, 'codex');
+    assert.equal(alphaReq.model, 'gpt-6.3-astra');
+    assert.equal(alphaReq.effort, 'high');
+    assert.equal(alphaReq.access, 'read');
+    assert.equal(alphaReq.text, 'Alpha team draft');
+    assert.ok((await page.getByTestId('chat-msg-ceo').innerText()).includes('Opus 5.5'));
+    assert.ok((await page.getByTestId('chat-msg-pm').innerText()).includes('Astra 6.3'));
+
+    // Verify project history isolation inside sidebar project trees.
+    const alphaHistory = await alphaRow.locator('.rail-project-chats').innerText();
+    const atlasHistory = await atlasRow.locator('.rail-project-chats').innerText();
+    assert.ok(alphaHistory.includes('Alpha docs review') && !alphaHistory.includes('Atlas team rollout'), `Alpha history leaked: ${alphaHistory}`);
+    assert.ok(atlasHistory.includes('Atlas team rollout') && !atlasHistory.includes('Alpha docs review'), `Atlas history leaked: ${atlasHistory}`);
+
+    // Verify Search dialog filters chats across projects and opens selected match.
+    await sidebar.locator('.rail-search-btn').click();
+    const searchDialog = page.getByRole('dialog', { name: 'Search' });
+    await searchDialog.waitFor({ state: 'visible' });
+    const searchInput = searchDialog.getByRole('textbox');
+    await searchInput.fill('Alpha docs');
+    assert.equal(await searchDialog.getByRole('button', { name: /Alpha docs review/ }).isVisible(), true);
+    assert.equal(await searchDialog.getByRole('button', { name: /Atlas team rollout/ }).count(), 0);
+    await searchDialog.getByRole('button', { name: 'Clear search' }).click();
+    await searchInput.fill('Atlas team');
+    const atlasHit = searchDialog.getByRole('button', { name: /Atlas team rollout/ });
+    await atlasHit.waitFor({ state: 'visible' });
+    assert.equal(await searchDialog.getByRole('button', { name: /Alpha docs review/ }).count(), 0);
+    await atlasHit.click();
+    await searchDialog.waitFor({ state: 'hidden' });
+    await page.waitForFunction(
+      () => document.querySelector('header.chat-head .chat-title')?.textContent?.trim() === 'Atlas team rollout',
+      undefined,
+      { timeout: UI_TIMEOUT_MS },
+    );
+    assert.equal((await page.locator('header.chat-head .chat-title').innerText()).trim(), 'Atlas team rollout');
+
+    // Mobile 390px team thread overflow check and screenshot.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForFunction(
+      () => {
+        const el = document.querySelector('.sidebar');
+        return Boolean(el && getComputedStyle(el).visibility === 'hidden');
+      },
+      undefined,
+      { timeout: UI_TIMEOUT_MS },
+    );
+    await page.evaluate(async () => {
+      const start = performance.now();
+      while (performance.now() - start < 1000) {
+        const running = typeof document.getAnimations === 'function'
+          ? document.getAnimations().some((a) => a.playState === 'running')
+          : false;
+        if (!running) return;
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+    });
+    await assertNoHorizontalOverflow(page, 'mobile-team-chat-390');
+    await saveScreenshot(page, 'team-mobile-390.png');
+
+    // Dark theme home screenshot with project selected and filled purple send button.
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await alphaRow.locator('.rail-project-row').hover();
+    await alphaRow.getByRole('button', { name: 'New chat in Alpha Docs' }).click();
+    await page.getByRole('heading', { name: 'What would you like to work on?' }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: 'Project folder: Alpha Docs' }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    await page.getByRole('textbox', { name: 'Message' }).fill('Dark mode prompt check');
+    await assertSendButtonPurple(page, 'home-dark-desktop');
+    await page.evaluate(async () => {
+      const start = performance.now();
+      while (performance.now() - start < 1000) {
+        const running = typeof document.getAnimations === 'function'
+          ? document.getAnimations().some((a) => a.playState === 'running')
+          : false;
+        if (!running) return;
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+    });
+    await saveScreenshot(page, 'home-dark-desktop.png');
+
+    assert.equal(sim.unexpectedActions.length, 0, `Unexpected team API action(s): ${sim.unexpectedActions.join(', ')}`);
+    assert.equal(teamPageErrors.length, 0, `Unexpected team page error(s): ${teamPageErrors.join(' | ')}`);
+  } catch (err) {
+    if (teamPageErrors.length) {
+      throw new Error(`${err instanceof Error ? err.message : String(err)} | teamPageErrors=${teamPageErrors.join(' ; ')}`);
+    }
+    throw err;
+  } finally {
+    await page?.close().catch(() => {});
+    await context.close().catch(() => {});
+  }
+}
+
 async function main() {
   const buildStat = await lstat(NEXT_BUILD_ID).catch(() => null);
   if (!buildStat || !buildStat.isFile()) {
@@ -829,7 +1295,7 @@ async function main() {
       return Boolean(el && document.activeElement === el);
     });
     assert.equal(
-      await page.locator('.sidebar').getByRole('button', { name: 'New chat' }).getAttribute('aria-current'),
+      await page.locator('.sidebar').getByRole('button', { name: 'New chat', exact: true }).getAttribute('aria-current'),
       'page',
       'Expected New chat rail action active on fresh home',
     );
@@ -876,11 +1342,15 @@ async function main() {
     assert.equal(await useFolderBtn.isEnabled(), true, 'Expected Use this folder button to be enabled for seeded subdir');
     await useFolderBtn.click();
 
-    // Explicit trust checkbox must be required before confirming.
+    // Configure project before creating (team default, access, instructions); trust checkbox stays required.
     const confirmRegion = folderDialog.getByRole('region', { name: 'Confirm selected folder' });
     await confirmRegion.waitFor({ state: 'visible' });
     const stagedPathText = (await confirmRegion.locator('.dfp-path-pill').innerText()).trim();
     assert.equal(stagedPathText, paths.projectDir, `Expected staged path ${paths.projectDir}, got ${stagedPathText}`);
+
+    await confirmRegion.getByRole('group', { name: 'Default access' }).getByRole('button', { name: 'Edit + workers' }).click();
+    await confirmRegion.getByRole('group', { name: 'Default workflow' }).getByRole('button', { name: 'CEO + Project Manager' }).click();
+    await confirmRegion.getByLabel(/^Instructions/i).fill('Initial seeded instructions.');
 
     const confirmBtn = confirmRegion.getByRole('button', { name: 'Add & use folder' });
     assert.equal(await confirmBtn.isDisabled(), true, 'Expected confirm button disabled before checking trust');
@@ -913,8 +1383,120 @@ async function main() {
     assert.ok(registered, `Expected project ${selectedProjectId} in Studio snapshot`);
     assert.equal(registered.name, PROJECT_SUBDIR, 'Registered project name mismatch');
     assert.equal(registered.path, paths.projectDir, 'Registered project path mismatch');
+    assert.equal(registered.defaultAccess, 'edit', 'Registered project defaultAccess mismatch');
+    assert.equal(registered.defaultCeo, 'codex', 'Registered project defaultCeo mismatch');
+    assert.equal(registered.instructions, 'Initial seeded instructions.', 'Registered project instructions mismatch');
 
-    // Verify New run dialog targets the same folder and exposes Choose folder.
+    // Create a second isolated empty workspace project configured with Read only + swapped Claude CEO.
+    await page.locator('.sidebar').getByRole('button', { name: 'New project' }).click();
+    const emptyDialog = page.getByRole('dialog', { name: 'Choose folder' });
+    await emptyDialog.waitFor({ state: 'visible' });
+    await emptyDialog.getByRole('button', { name: /create a new empty workspace/i }).click();
+    await emptyDialog.getByLabel('Project name').fill(EMPTY_PROJECT_NAME);
+    await emptyDialog.getByRole('group', { name: 'Default access' }).getByRole('button', { name: 'Read only' }).click();
+    await emptyDialog.getByRole('group', { name: 'Default workflow' }).getByRole('button', { name: 'CEO + Project Manager' }).click();
+    await emptyDialog.getByRole('button', { name: /Swap CEO & Project Manager/ }).click();
+    await emptyDialog.getByLabel(/^Instructions/i).fill('Keep notes read-only.');
+    await emptyDialog.getByRole('button', { name: 'Create empty workspace' }).click();
+    await emptyDialog.waitFor({ state: 'hidden' });
+
+    const twoProjSnap = await getJson(base, '/api/studio', deadline);
+    const betaProj = twoProjSnap.projects.find((p) => p.name === EMPTY_PROJECT_NAME);
+    assert.ok(betaProj, `Expected ${EMPTY_PROJECT_NAME} in Studio snapshot`);
+    assert.equal(betaProj.defaultAccess, 'read', 'Second project defaultAccess mismatch');
+    assert.equal(betaProj.defaultCeo, 'claude', 'Second project defaultCeo mismatch');
+    assert.equal(betaProj.instructions, 'Keep notes read-only.', 'Second project instructions mismatch');
+
+    // Both projects must render as separate sidebar entries.
+    const sidebar = page.locator('.sidebar');
+    const seededRow = sidebar.locator(`.rail-project[data-project-id="${selectedProjectId}"]`);
+    const betaRow = sidebar.locator(`.rail-project[data-project-id="${betaProj.id}"]`);
+    await seededRow.waitFor({ state: 'visible' });
+    await betaRow.waitFor({ state: 'visible' });
+    assert.notEqual(selectedProjectId, betaProj.id, 'Projects must have distinct IDs');
+
+    // Configure Seeded App after creation via Project settings dialog (rename, read access, swap CEO, instructions).
+    await seededRow.locator('.rail-project-row').hover();
+    await seededRow.getByRole('button', { name: `Project settings for ${PROJECT_SUBDIR}` }).click();
+    const settingsDialog = page.getByRole('dialog', { name: 'Project settings' });
+    await settingsDialog.waitFor({ state: 'visible' });
+    assert.equal(
+      (await settingsDialog.locator('.pcfg-path code').innerText()).trim(),
+      paths.projectDir,
+      'Project settings must show locked folder path',
+    );
+    await saveScreenshot(page, 'project-editor-desktop.png');
+    await settingsDialog.getByLabel('Project name').fill(PROJECT_RENAMED);
+    await settingsDialog.getByRole('group', { name: 'Default access' }).getByRole('button', { name: 'Read only' }).click();
+    await settingsDialog.getByRole('button', { name: /Swap CEO & Project Manager/ }).click();
+    await settingsDialog.getByLabel(/^Instructions/i).fill('Updated post-create instructions.');
+    await settingsDialog.getByRole('button', { name: 'Save settings' }).click();
+    await settingsDialog.waitFor({ state: 'hidden' });
+
+    // Full reload must persist updated settings and both separate sidebar projects.
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: Math.min(20_000, remainingMs(deadline)) });
+    await page.getByRole('heading', { name: 'What would you like to work on?' }).waitFor({ state: 'visible' });
+    await sidebar.locator(`.rail-project[data-project-id="${selectedProjectId}"]`).waitFor({ state: 'visible' });
+    await sidebar.locator(`.rail-project[data-project-id="${betaProj.id}"]`).waitFor({ state: 'visible' });
+    assert.equal(
+      (await sidebar.locator(`.rail-project[data-project-id="${selectedProjectId}"] .rail-project-name`).innerText()).trim(),
+      PROJECT_RENAMED,
+      'Renamed project did not persist in sidebar after reload',
+    );
+
+    const reloadedSnap = await getJson(base, '/api/studio', deadline);
+    const updatedProj = reloadedSnap.projects.find((p) => p.id === selectedProjectId);
+    assert.ok(updatedProj, 'Updated project missing after reload');
+    assert.equal(updatedProj.name, PROJECT_RENAMED, 'Updated project name did not persist');
+    assert.equal(updatedProj.path, paths.projectDir, 'Updated project path changed unexpectedly');
+    assert.equal(updatedProj.defaultAccess, 'read', 'Updated project defaultAccess did not persist');
+    assert.equal(updatedProj.defaultCeo, 'claude', 'Updated project defaultCeo did not persist');
+    assert.equal(updatedProj.instructions, 'Updated post-create instructions.', 'Updated project instructions did not persist');
+    const betaAfterReload = reloadedSnap.projects.find((p) => p.id === betaProj.id);
+    assert.ok(betaAfterReload, 'Second project missing after reload');
+    assert.equal(betaAfterReload.defaultCeo, 'claude', 'Second project defaultCeo changed unexpectedly');
+    assert.equal(betaAfterReload.defaultAccess, 'read', 'Second project defaultAccess changed unexpectedly');
+
+    // Capture 1280x720 dark focused home screenshot with Playground and Projects visible in sidebar.
+    if (SCREENSHOT_DIR) {
+      await page.setViewportSize({ width: 1280, height: 720 });
+      const wasDark = await page.evaluate(() => document.documentElement.dataset.theme === 'dark');
+      if (!wasDark) {
+        await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+        await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+      }
+      await sidebar.getByRole('region', { name: 'Projects' }).waitFor({ state: 'visible' });
+      const playgroundProj = reloadedSnap.projects.find((p) => p.name === 'Playground');
+      if (playgroundProj) {
+        await sidebar.locator(`.rail-project[data-project-id="${playgroundProj.id}"]`).waitFor({ state: 'visible' });
+      }
+      await page.getByRole('textbox', { name: 'Message' }).focus();
+      await page.waitForFunction(() => {
+        const el = document.querySelector('textarea[aria-label="Message"]');
+        return Boolean(el && document.activeElement === el);
+      });
+      await page.evaluate(async () => {
+        const start = performance.now();
+        while (performance.now() - start < 1000) {
+          const running = typeof document.getAnimations === 'function'
+            ? document.getAnimations().some((a) => a.playState === 'running')
+            : false;
+          if (!running) return;
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+      });
+      await saveScreenshot(page, 'home-dark-focused-1280x720.png');
+      if (!wasDark) {
+        await page.getByRole('button', { name: 'Switch to light mode' }).click();
+        await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+      }
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
+
+    // Return to Activity, select the real device project, and verify New run dialog targets it.
+    await sidebar.getByRole('button', { name: 'Activity' }).click();
+    await page.getByRole('heading', { name: 'Activity' }).waitFor({ state: 'visible' });
+    await page.getByLabel('Project scope').selectOption(selectedProjectId);
     await page.locator('.headline-actions').getByRole('button', { name: 'New run' }).click();
     const runDialog = page.getByRole('dialog', { name: 'New run' });
     await runDialog.waitFor({ state: 'visible' });
@@ -932,7 +1514,7 @@ async function main() {
     await page.locator('.back-chat-btn').click();
     await page.getByRole('heading', { name: 'What would you like to work on?' }).waitFor({ state: 'visible' });
 
-    const inlineFolderBtn = page.getByRole('button', { name: `Project folder: ${PROJECT_SUBDIR}` });
+    const inlineFolderBtn = page.getByRole('button', { name: `Project folder: ${PROJECT_RENAMED}` });
     await inlineFolderBtn.waitFor({ state: 'visible' });
     assert.equal(
       await inlineFolderBtn.getAttribute('title'),
@@ -943,7 +1525,7 @@ async function main() {
 
     const inlineFolderMenu = page.getByRole('menu', { name: 'Select project folder' });
     await inlineFolderMenu.waitFor({ state: 'visible' });
-    const selectedMenuItem = inlineFolderMenu.getByRole('menuitem', { name: new RegExp(PROJECT_SUBDIR) });
+    const selectedMenuItem = inlineFolderMenu.getByRole('menuitem', { name: new RegExp(PROJECT_RENAMED) });
     assert.ok(
       ((await selectedMenuItem.getAttribute('class')) || '').includes('is-selected'),
       'Expected registered project marked selected in inline composer folder menu',
@@ -978,11 +1560,14 @@ async function main() {
     // Run isolated UI regression checks with Chromium-intercepted synthetic provider/session responses.
     await runSimulatedUiChecks(browser, base, port, deadline, blockedExternal);
 
+    // Run isolated CEO/PM team mode, project isolation, Search, mobile, and dark-home checks.
+    await runTeamUiChecks(browser, base, port, deadline, blockedExternal);
+
     assert.equal(blockedExternal.length, 0, `Blocked unexpected external request(s): ${blockedExternal.join(', ')}`);
     assert.equal(pageErrors.length, 0, `Unexpected page error(s): ${pageErrors.join(' | ')}`);
 
     process.stdout.write(
-      `PASS device-browser project=${registered.id} path=${paths.projectDir} newRunChooseFolder=visible inlineComposerFolder=visible simChecks=ok screenshots=${SCREENSHOT_DIR ? 'written' : 'skipped'}\n`,
+      `PASS device-browser project=${registered.id} path=${paths.projectDir} projectConfig=ok newRunChooseFolder=visible inlineComposerFolder=visible simChecks=ok teamChecks=ok screenshots=${SCREENSHOT_DIR ? 'written' : 'skipped'}\n`,
     );
   } catch (err) {
     const snippet = await readBodySnippet(page);

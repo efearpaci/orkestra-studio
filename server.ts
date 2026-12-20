@@ -11,14 +11,15 @@ import {promisify} from 'node:util'
 import {connect} from './lib/database'
 import {active,execute,empty,clean,helium,opus,logDir} from './lib/runner'
 import {scanHelium,externalDirectory} from './lib/history'
-import {managers,validChoice,newSession,turn,info,running} from './lib/manager'
+import {managers,providerAvailability,validChoice,newSession,turn,info,running} from './lib/manager'
+import {parseClaudeAuthStatus,parseProjectOptions,stripClaudeCredentialEnv,validateProjectName,validateTeamChoice} from './lib/team'
 import {proposal,handoff} from './lib/handoff'
 import {readLessons,readAstra,parseGoogle} from './lib/telemetry'
 import {createFolderPicker,pickerCommand} from './lib/folder-picker'
 import {listDeviceFolders,validateProjectDirectory} from './lib/DeviceFolders'
 import {createEngineStudio} from './lib/engineStudio'
 import {previewGitPush,executeGitPush,executeGitCommit,DEFAULT_PUSH_LOCKS} from './lib/gitPush'
-import type {Snapshot,Run,Task,Session} from './lib/types'
+import type {Snapshot,Run,Task,Session,Project,Access,TeamPlan} from './lib/types'
 
 const port=Number(process.env.PORT||4317),host='127.0.0.1',base=process.cwd(),home=homedir()
 const realHome=await realpath(home).catch(()=>home)
@@ -57,8 +58,12 @@ for(const r of state.runs)if(r.source==='studio'&&wait(r)){
  }
  r.status='interrupted';r.warn='Studio restarted. Inspect the work folder before retrying.';r.end=Date.now();await save('runs',r)
 }
-for(const s of state.sessions)if(s.status==='running'){
- s.status='idle';s.messages.push({id:uid(),role:'error',text:'Studio restarted during this turn. Check the project folder, then continue.',at:Date.now()});await save('sessions',s)
+for(const s of state.sessions){
+ if(s.status==='running'){
+  s.status='idle';s.phase=undefined;s.messages.push({id:uid(),role:'error',text:'Studio restarted during this turn. Check the project folder, then continue.',at:Date.now()});await save('sessions',s)
+ }else if(s.phase!==undefined){
+  s.phase=undefined;await save('sessions',s)
+ }
 }
 const snap:Snapshot=Object.assign(state,{lessons:[],now:Date.now(),helium:false,claude:false,managers:managers()}) as unknown as Snapshot
 let revision=0
@@ -189,9 +194,9 @@ async function quota(){
     const report=parseGoogle(v.stdout)
     if(report){snap.google=report;snap.error=undefined}else snap.error='Google usage is currently unavailable.'
    }).catch(()=>{snap.error='Google usage unavailable. Check your Antigravity login.'}),
-   exec(claude||join(home,'.local/bin/claude'),['--safe-mode','--setting-sources','','auth','status','--json'],opts).then(async v=>{
-    const a=JSON.parse(v.stdout);await access(opus,windows?0:1)
-    snap.claude=!!(python&&a.loggedIn&&a.authMethod==='claude.ai'&&a.apiProvider==='firstParty'&&a.subscriptionType&&!a.apiKeySource)
+   exec(claude||join(home,'.local/bin/claude'),['--safe-mode','--setting-sources','','auth','status','--json'],{...opts,env:stripClaudeCredentialEnv(process.env)}).then(async v=>{
+    await access(opus,windows?0:1)
+    snap.claude=!!(python&&parseClaudeAuthStatus(v.stdout).ok)
    }).catch(()=>{snap.claude=false})
   ])
  }finally{checking=false;notify()}
@@ -279,7 +284,12 @@ function startTurn(s:Session,dir:string,text:string){
  void turn(s,dir,root,text,final=>{
   notify()
   if(final||Date.now()-saving>2000){saving=Date.now();void save('sessions',s).catch(e=>console.error('Session save failed',String(e)))}
- }).catch(async e=>{s.status='failed';s.error=String(e);s.messages.push({id:uid(),role:'error',text:'Could not start the manager: '+String(e),at:Date.now()});await save('sessions',s);notify()})
+ }).catch(async e=>{running.delete(s.id);s.status='failed';s.phase=undefined;s.error=String(e);s.messages.push({id:uid(),role:'error',text:'Could not start the manager: '+String(e),at:Date.now()});await save('sessions',s);notify()})
+}
+function validateTeamInput(teamRaw:unknown,provider:unknown,model:unknown,effort:unknown,access:unknown):TeamPlan{
+ const res=validateTeamChoice(teamRaw,provider,model,effort,access,providerAvailability())
+ if(!res.ok)throw Error(res.error)
+ return res.team
 }
 function check(v:unknown,msg:string):asserts v{if(!v)throw Error(msg)}
 function field(s:unknown,max=100){check(typeof s==='string'&&s.trim()&&s.trim().length<=max&&!s.includes('\0'),'Enter a valid value up to '+max+' characters.');return s.trim()}
@@ -383,7 +393,9 @@ async function change(b:any):Promise<any>{
  case 'listDirs':return handleListDirs(b)
  case 'pickFolder':return handlePickFolder()
  case 'project':{
-  if(b.path){
+  if(b.path!==undefined&&b.path!==''){
+   check(typeof b.path==='string','Enter a valid folder path.')
+   const opts=parseProjectOptions(b)
    const refs=await projectRefsForValidation()
    const validated=await validateProjectDirectory(b.path,{home:realHome,projects:refs,allowExisting:true})
    if(validated.existingProject){
@@ -391,17 +403,30 @@ async function change(b:any):Promise<any>{
     if(existing){notify();return {...existing,reused:true}}
    }
    check(!validated.overlapsProject,`This folder overlaps existing project "${validated.overlapsProject?.name||'another project'}".`)
-   const name=field(b.name,60)
+   const name=validateProjectName(b.name)
    check(!state.projects.some(p=>p.name.toLowerCase()===name.toLowerCase()),'Choose a unique project name.')
    const id=uid()
-   const p={id,name,path:validated.path};await save('projects',p);state.projects.push(p);notify();return p
+   const p:Project={id,name,path:validated.path,...opts};await save('projects',p);state.projects.push(p);notify();return p
   }
-  const name=field(b.name,60)
+  const opts=parseProjectOptions(b)
+  const name=validateProjectName(b.name)
   check(!state.projects.some(p=>p.name.toLowerCase()===name.toLowerCase()),'Choose a unique project name.')
   const id=uid()
   const path=join(root,'projects',id)
   await mkdir(path,{mode:0o700})
-  const p={id,name,path};await save('projects',p);state.projects.push(p);notify();return p
+  const p:Project={id,name,path,...opts};await save('projects',p);state.projects.push(p);notify();return p
+ }
+ case 'projectUpdate':{
+  check(project,'Choose a connected project.')
+  check(b.path===undefined,'Project path cannot be changed.')
+  const name=validateProjectName(b.name)
+  check(!state.projects.some(p=>p.id!==project.id&&p.name.toLowerCase()===name.toLowerCase()),'Choose a unique project name.')
+  const opts=parseProjectOptions(b)
+  const updated:Project={id:project.id,name,path:project.path,...opts}
+  await save('projects',updated)
+  const idx=state.projects.findIndex(p=>p.id===project.id)
+  if(idx>=0)state.projects[idx]=updated
+  notify();return updated
  }
  case 'settings':{
   check(choices.includes(b.effort)&&Number.isInteger(b.limit)&&b.limit>=1&&b.limit<=5&&Number.isInteger(b.budget)&&b.budget>=0&&b.budget<1e10,'Invalid settings.')
@@ -464,20 +489,43 @@ async function change(b:any):Promise<any>{
  }
  case 'sessionCreate':{
   check(project,'Choose a managed project.')
-  check(validChoice(b.provider,b.model,b.effort,b.access),'That manager, model, effort or access level is unavailable.')
+  const team=b.team!==undefined?validateTeamInput(b.team,b.provider,b.model,b.effort,b.access):undefined
+  if(!team)check(typeof b.access==='string'&&validChoice(b.provider,b.model,b.effort,b.access as Access),'That manager, model, effort or access level is unavailable.')
   check(state.sessions.length<200,'Too many sessions. Delete some first.')
+  check(running.size<4,'Four managers are already working. Wait for one to finish.')
   const text=field(b.text,12000)
-  const s=newSession({project:project.id,provider:b.provider,model:b.model,effort:b.effort,access:b.access,title:b.title?field(b.title,60):undefined},text)
-  state.sessions.push(s);await save('sessions',s)
+  const title=b.title?field(b.title,60):undefined
+  const s=newSession({
+   project:project.id,
+   provider:b.provider,
+   model:b.model,
+   effort:b.effort,
+   access:b.access,
+   title,
+   ...(team?{team}:{}),
+   ...(project.instructions?{instructions:project.instructions}:{}),
+  },text)
+  await save('sessions',s);state.sessions.push(s)
   startTurn(s,project.path,text);return {id:s.id}
  }
  case 'sessionSend':{
   const s=state.sessions.find(x=>x.id===b.id);check(s,'Session not found.')
-  check(s.status!=='running','The manager is still working. Wait or stop it first.')
+  check(!running.has(s.id)&&s.status!=='running','The manager is still working. Wait or stop it first.')
+  check(!approvingSessions.has(s.id),'An approval is already in progress for this session.')
   const p=state.projects.find(x=>x.id===s.project);check(p,'This session\'s project was removed.')
-  if(b.model||b.effort){check(validChoice(s.provider,b.model||s.model,b.effort||s.effort),'Invalid model or effort.');s.model=b.model||s.model;s.effort=b.effort||s.effort}
+  check(b.team===undefined&&b.ceoEffort===undefined,'Team settings cannot be changed on an existing session.')
+  check(b.provider===undefined||b.provider===s.provider,'Manager provider cannot be changed on an existing session.')
+  const nextModel=b.model===undefined?s.model:b.model
+  const nextEffort=b.effort===undefined?s.effort:b.effort
+  if(s.team){
+   validateTeamInput(s.team,s.provider,nextModel,nextEffort,s.access)
+  }else if(b.model!==undefined||b.effort!==undefined){
+   check(typeof nextModel==='string'&&typeof nextEffort==='string'&&validChoice(s.provider,nextModel,nextEffort,s.access),'Invalid model or effort.')
+  }
   check(running.size<4,'Four managers are already working. Wait for one to finish.')
-  startTurn(s,p.path,field(b.text,12000));break
+  const text=field(b.text,12000)
+  s.model=nextModel as string;s.effort=nextEffort as string
+  startTurn(s,p.path,text);break
  }
  case 'sessionStop':{const s=state.sessions.find(x=>x.id===b.id);check(s&&running.has(s.id),'This manager is not working.');running.get(s.id)!.cancel();break}
  case 'runPin':{
@@ -504,10 +552,21 @@ async function change(b:any):Promise<any>{
  }
  case 'sessionUpdate':{
   const s=state.sessions.find(x=>x.id===b.id);check(s,'Session not found.')
+  check(b.team===undefined&&b.ceoEffort===undefined,'Team settings cannot be changed on an existing session.')
   let touched=false
-  if(b.title){s.title=field(b.title,60);touched=true}
-  if(b.access){check(s.status!=='running'&&validChoice(s.provider,s.model,s.effort,b.access),'Invalid access level.');s.access=b.access;touched=true}
+  let nextTitle:string|undefined
+  let nextAccess:Access|undefined
+  if(b.title){nextTitle=field(b.title,60)}
+  if(b.access){
+   check(!running.has(s.id)&&s.status!=='running','Stop the manager before changing access.')
+   check(!approvingSessions.has(s.id),'An approval is already in progress for this session.')
+   if(s.team)validateTeamInput(s.team,s.provider,s.model,s.effort,b.access)
+   else check(typeof b.access==='string'&&validChoice(s.provider,s.model,s.effort,b.access as Access),'Invalid access level.')
+   nextAccess=b.access as Access
+  }
   if(b.pinned!==undefined)check(typeof b.pinned==='boolean','Invalid pin state.')
+  if(nextTitle!==undefined){s.title=nextTitle;touched=true}
+  if(nextAccess!==undefined){s.access=nextAccess;touched=true}
   if(typeof b.pinned==='boolean')s.pinned=b.pinned
   if(touched)s.updated=Date.now()
   await save('sessions',s);notify();break
@@ -522,7 +581,7 @@ async function change(b:any):Promise<any>{
   check(b.verify===undefined||typeof b.verify==='boolean','Invalid validation option.')
   check(b.project===undefined||b.project===s.project,'Proposal does not match this session project.')
   check(!approvingSessions.has(s.id),'An approval is already in progress for this session.')
-  check(!running.has(s.id)&&s.status==='idle','The manager is still working or this session is not idle.')
+  check(!running.has(s.id)&&s.status==='idle'&&s.phase===undefined,'The manager is still working or this session is not idle.')
   const p=state.projects.find(x=>x.id===s.project);check(p,'This session\'s project was removed.')
   const latest=s.messages.at(-1)
   check(latest&&latest.id===b.messageId,'This proposal is stale. Refresh the session before approving.')
@@ -551,6 +610,7 @@ async function change(b:any):Promise<any>{
     role:'assistant',
     text:`Dispatched Helium worker "${prop.name}" (${prop.mode}, ${prop.effort==='xhigh'?'XHigh':prop.effort}${verifyNote}) for this project. Run ID: ${launched.id}`,
     at:Date.now(),
+    ...(s.team?{agent:'pm' as const}:{}),
    })
    if(s.messages.length>600)s.messages.splice(0,s.messages.length-600)
    s.updated=Date.now()
@@ -563,7 +623,8 @@ async function change(b:any):Promise<any>{
  }
  case 'sessionDelete':{
   const i=state.sessions.findIndex(x=>x.id===b.id);check(i>=0,'Session not found.')
-  check(!running.has(b.id),'Stop the manager before deleting this session.')
+  check(!running.has(b.id)&&state.sessions[i].status!=='running','Stop the manager before deleting this session.')
+  check(!approvingSessions.has(b.id),'An approval is already in progress for this session.')
   await remove('sessions',b.id);state.sessions.splice(i,1)
   for(const k of approvedProposals)if(k.startsWith(b.id+':'))approvedProposals.delete(k)
   notify();break
@@ -592,11 +653,12 @@ const server=createServer(async(req,res)=>{
    if(sid){
     const s=state.sessions.find(x=>x.id===sid)
     check(s,'Session not found.')
-    const prop=running.has(s.id)||!state.projects.some(p=>p.id===s.project)?undefined:proposal(s)
+    const prop=running.has(s.id)||s.phase!==undefined||!state.projects.some(p=>p.id===s.project)?undefined:proposal(s)
     const last=s.messages.at(-1)
+    const {instructions:_instructions,...publicSession}=s
     const payload=prop&&last&&!approvedProposals.has(`${s.id}:${last.id}`)&&!approvingSessions.has(s.id)
-     ?{...s,proposal:prop,proposalMessageId:last.id}
-     :s
+     ?{...publicSession,proposal:prop,proposalMessageId:last.id}
+     :publicSession
     res.end(JSON.stringify(payload));return
    }
    const data=id?state.runs.find(r=>r.id===id):snapshot()

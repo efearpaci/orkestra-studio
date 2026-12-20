@@ -15,22 +15,24 @@ import type {Access,Message,Project,Session,Task} from './types'
 const zeroUsage=()=>({input:0,output:0,thinking:0,cached:0,total:0})
 
 function makeSession(
- messages:Array<{role:Message['role'];text:string}>,
- opts:{status?:Session['status'];access?:Access}={},
+ messages:Array<{role:Message['role'];text:string;agent?:Message['agent']}>,
+ opts:{status?:Session['status'];access?:Access;team?:Session['team'];phase?:Session['phase']}={},
 ):Session{
  return {
   id:'sess-1',
   title:'Test',
   project:'proj-1',
-  provider:'codex',
-  model:'gpt-6.3-astra',
-  effort:'medium',
+  provider:opts.team?.ceo==='codex'?'claude':'codex',
+  model:opts.team?.ceo==='codex'?'claude-opus-5-5':'gpt-6.3-astra',
+  effort:opts.team?'high':'medium',
   access:opts.access??'edit',
   status:opts.status??'idle',
+  ...(opts.team?{team:opts.team}:{}),
+  ...(opts.phase?{phase:opts.phase}:{}),
   created:1,
   updated:2,
   usage:zeroUsage(),
-  messages:messages.map((m,i)=>({id:`m-${i}`,role:m.role,text:m.text,at:i+1})),
+  messages:messages.map((m,i)=>({id:`m-${i}`,role:m.role,text:m.text,at:i+1,...(m.agent?{agent:m.agent}:{})})),
  }
 }
 
@@ -326,4 +328,64 @@ test('isDispatch and dispatchPrompt: strict prefix and tool-free JSON instructio
  assert.match(follow,/standalone raw JSON object/i)
  assert.match(follow,/"kind":"helium"/)
  assert.match(follow,/add tests/)
+})
+
+test('proposal: team mode enforces PM-only proposals after CEO framing and blocks running phase',()=>{
+ const ok=validObj()
+ const team={ceo:'codex' as const,ceoEffort:'high' as const}
+
+ // CEO-only proposal JSON must be rejected both with and without session.team
+ assert.equal(proposal(makeSession([
+  {role:'user',text:'/dispatch ship it'},
+  {role:'assistant',agent:'ceo',text:ok},
+ ],{team})),undefined)
+ assert.equal(proposal(makeSession([
+  {role:'user',text:'/dispatch ship it'},
+  {role:'assistant',agent:'ceo',text:ok},
+ ])),undefined)
+
+ // Team session with PM JSON missing a CEO assistant message must be rejected
+ assert.equal(proposal(makeSession([
+  {role:'user',text:'/dispatch ship it'},
+  {role:'assistant',agent:'pm',text:ok},
+ ],{team})),undefined)
+
+ // Team session still running (phase set) must be rejected
+ assert.equal(proposal(makeSession([
+  {role:'user',text:'/dispatch ship it'},
+  {role:'assistant',agent:'ceo',text:'framing'},
+  {role:'assistant',agent:'pm',text:ok},
+ ],{team,phase:'pm'})),undefined)
+
+ // Valid team session: CEO framing + PM standalone raw JSON on idle edit/auto session
+ const parsed=proposal(makeSession([
+  {role:'user',text:'/dispatch ship it'},
+  {role:'assistant',agent:'ceo',text:'Use edit mode and high effort.'},
+  {role:'assistant',agent:'pm',text:ok},
+ ],{team,access:'edit'}))
+ assert.deepEqual(parsed,{
+  name:'Add retry tests',
+  brief:'Scope: lib/retry.test.ts. Constraints: offline only. Acceptance: npm test passes.',
+  mode:'edit',
+  effort:'high',
+ })
+
+ // CEO error or PM tool in team /dispatch blocks proposal
+ assert.equal(proposal(makeSession([
+  {role:'user',text:'/dispatch ship it'},
+  {role:'assistant',agent:'ceo',text:'framing'},
+  {role:'error',agent:'ceo',text:'failed'},
+  {role:'assistant',agent:'pm',text:ok},
+ ],{team})),undefined)
+ assert.equal(proposal(makeSession([
+  {role:'user',text:'/dispatch ship it'},
+  {role:'assistant',agent:'ceo',text:'framing'},
+  {role:'tool',agent:'pm',text:'read_file: a.ts'},
+  {role:'assistant',agent:'pm',text:ok},
+ ],{team})),undefined)
+ assert.equal(proposal(makeSession([
+  {role:'user',text:'/dispatch ship it'},
+  {role:'assistant',agent:'ceo',text:'framing'},
+  {role:'assistant',agent:'pm',text:ok},
+ ],{team,access:'read'})),undefined)
 })

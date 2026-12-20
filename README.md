@@ -46,9 +46,9 @@ This works in macOS Terminal and Windows PowerShell or Command Prompt.
 
 You can look around Studio without signing in. To send a chat or run workers, install and sign in to at least one provider CLI using the steps in [Provider setup](#provider-setup).
 
-**5. Choose a project folder and send your first message**
+**5. Create or choose a project and send your first message**
 
-In **New chat**, pick a project folder below the message box (or choose **Browse folder…** to add one on your computer). A project folder and a connected manager are both required before you can send. Choose **Read only** to ask questions without edits, or **Edit + workers** when you want changes or worker proposals.
+In **New chat**, pick a project below the message box (or choose **Browse folder…** to add an existing folder). To create a new empty workspace, click **+** next to **Projects** in the sidebar. A project folder and a connected manager are both required before you can send. Choose **Read only** to ask questions without edits, or **Edit + workers** when you want changes or worker proposals.
 
 Try a first message like this.
 
@@ -60,7 +60,7 @@ Press **Enter** to send or **Shift+Enter** to add a new line.
 
 ![Orkestra Studio active conversation showing a fictional Billing retries plan chat, collapsed actions, a code block, sidebar history, and the bottom reply box](docs/screenshots/chat.png)
 
-Select any past chat from the left sidebar (grouped by project, with pinned chats at the top) or press **Cmd+K** / **Ctrl+K** to open **Search**. Each chat keeps its conversation history locally. You can pin, rename, or delete a chat from its menu, expand or collapse action groups in replies, and switch model or effort for your next message.
+Select a project under **Projects** in the left sidebar to start a new chat there, or expand a project to open its separate chat history (with pinned chats listed first inside that project). Each project row also has quick buttons to start a new chat in that project or open **Project settings**. Chats whose project is no longer listed appear under **Unknown project**. You can also press **Cmd+K** / **Ctrl+K** to open **Search**. Each chat keeps its conversation history locally inside its project, and **New chat** keeps unsent drafts separate per project while Studio is open. If you switch from an unscoped draft to a project that already has a saved draft, Studio asks whether to **Use current draft** or **Open saved draft** so you do not lose text. You can pin, rename, or delete a chat from its menu, expand or collapse action groups in replies, and in single-manager chats switch model or effort for your next message.
 
 - **Read only** lets the manager read files and answer questions without making edits or proposing workers.
 - **Edit + workers** lets the manager edit project files and propose Helium or Opus workers where supported. Helium work uses the Orkestra engine by default.
@@ -68,13 +68,25 @@ Select any past chat from the left sidebar (grouped by project, with pinned chat
 - The **+** menu offers **Insert handoff** to add a sanitized, fingerprinted summary of the project's tasks and recent runs without copying raw logs or paths (validation evidence in a handoff is labeled as potentially stale). It also offers **Propose Helium task**, which prepares a message starting with `/dispatch `.
 - **`/dispatch ` review** turns a message starting with `/dispatch ` into a proposal card for one Helium run with its scope, brief, mode, and effort. Nothing runs until you click **Approve & launch Helium**. This shortcut requires **Edit + workers** or **Full auto** access.
 
+### Team plan (CEO + Project Manager)
+
+Click **Team** next to the model picker in **New chat** (or switch between **Single** and **Team** inside the model menu) to run a two-provider chat.
+
+- **Models and effort** Pair **Astra 6.3** (Codex) with **Opus 5.5** (Claude). Click **Swap** or **Swap roles** to trade who acts as CEO and who acts as Project Manager. Pick **High** or **XHigh** effort for each role (both default to **High**).
+- **Two-step turn** On each message, the **CEO** runs strictly read-only first to give a short decision on scope, risks, and priorities without editing files, running commands, or launching workers. Only after a non-empty CEO decision does the **Project Manager** run within your selected access (**Read only**, **Edit + workers**, or **Full auto**) to handle execution, worker proposals, and the reply.
+- **Locked after starting** Providers, models, and roles are fixed for that chat once you send the first message. Access controls only the Project Manager, and the CEO always stays read-only. Studio never carries **Full auto** across a role swap or mode switch.
+- **Both providers receive context** On every turn, both Codex and Claude Code receive your request, project instructions, and the relevant decision/PM context, and both providers' quotas are used. Each provider may read project files directly, rather than automatically receiving all of the same accessed files.
+- **Subscription required** Both Astra 6.3 (Codex) and Opus 5.5 (Claude) must be available, and Claude Code needs an active subscription sign-in (`claude auth login --claudeai`). Studio checks that sign-in before starting either role and does not fall back to another model.
+- **Opus worker rules still apply** Selecting **Team** does not authorize an Opus worker. Opus workers still require Python, your approval for that single run, and never go through the Orkestra engine.
+- **Stopping a turn** Click **Stop** in the reply box to cancel the active CEO or Project Manager step and end the turn.
+
 ## Provider setup
 
 Install and sign in to the CLI for each provider you want to use with your own account.
 
 - **Google Antigravity CLI** runs Helium workers and Gemini managers. Place it at `~/.gemini/bin/agy` on macOS or `%USERPROFILE%\.gemini\bin\agy.exe` on Windows (or anywhere on `PATH`), run `agy login`, and run `agy models` to confirm `gemini-helium-medium` is available.
 - **Codex** (optional) populates local usage data and supports Astra manager sessions.
-- **Claude Code** (optional) supports Claude managers and Opus 5.5 Medium workers. Run `claude auth login --claudeai` if your subscription includes it. Opus workers require Python and per-run authorization in the launch dialog.
+- **Claude Code** (optional) supports Claude managers, **Team** chats, and Opus 5.5 Medium workers. Run `claude auth login --claudeai` with an active subscription. Team chats verify that subscription sign-in before starting. Opus workers also require Python and per-run authorization in the launch dialog.
 
 ## Workspace features
 
@@ -82,14 +94,21 @@ Install and sign in to the CLI for each provider you want to use with your own a
 
 Open **Activity** in the sidebar to see a live roster grouped by project, including running workers, queued jobs, active managers, connection health (`Live`, `Reconnecting`, `Stale`, or `Disconnected`), elapsed time, and recent activity.
 
-- **Pause dispatch** stops new and queued Studio workers from starting while letting currently running workers finish. Use **Resume dispatch** when you are ready for the queue to continue.
-- **Stop** cancels a single running Studio worker or active manager turn after an inline confirmation step. Imported CLI runs are read-only and cannot be stopped from Studio.
+- **Pause dispatch** stops new and queued Studio workers from starting while letting currently running workers finish. Use **Resume dispatch** when you are ready for the queue to continue. It only pauses the Studio worker queue and does not stop running workers, active manager chats, or external CLI runs.
+- **Stop** cancels a single running Studio worker or active manager turn (including the active CEO or Project Manager step in a team chat) after an inline **Confirm stop** step.
+- **External CLI work** Imported CLI runs appear as **External · read-only** in **Activity** and under **Imported runs** in the project scope menu. They are visible for tracking, but cannot be paused, stopped, or edited from Studio.
 
-### Connecting project folders
+### Projects and settings
 
-Connect a trusted local folder from **New chat**, **Choose folder** on **Activity**, or **Tools** → **Projects**. You can use the in-app folder browser or the native folder picker (safe external folders and mounted volumes are supported with no home-directory restriction, while symlinks, system, hidden, and overlapping folders are blocked), or enter an absolute path manually. Existing folders require explicit confirmation before they are added.
+Add a project from **+** next to **Projects** in the sidebar, **Browse folder…** in **New chat**, **Choose folder** on **Activity**, or **Tools** → **Projects**.
 
-Inside **Choose folder**, you can also select **Or create a new empty workspace inside Studio** if you want to start with a blank folder. On workspace pages, use the project scope menu in the top bar to switch between **All projects**, a single managed folder, or read-only **Imported runs** grouped by project label.
+- **Existing folder** Browse in the app, use the optional **System dialog** when available, or enter an absolute path. Safe external folders and mounted volumes are supported with no home-directory restriction, while symlinks, system, hidden, and overlapping folders are blocked. Review the settings and tick the confirmation box before clicking **Add & use folder**. If the folder is already connected, clicking **Use project** reuses it without changing its settings.
+- **Managed empty workspace** Select **Or create a new empty workspace inside Studio**, fill in the project settings, and click **Create empty workspace** to start with a blank folder inside Studio.
+- **Settings before and after** Set a project's name (up to 60 characters), **Default access** (**Read only** or **Edit + workers**, never **Full auto**), **Default workflow** (**Solo manager** or **CEO + Project Manager** with **Swap CEO & Project Manager**), and optional plain-text **Instructions** (up to 4,000 characters) when creating a project. You can update them later with **Save settings** from the gear icon on the project row in the sidebar or **Settings** on **Tools** → **Projects**.
+- **Defaults and fixed folder** Project defaults prefill **New chat** and stay editable before sending. They never raise access above what you choose. Once a project is added, its folder path is fixed and cannot be changed in **Project settings**.
+- **Existing chats unaffected** Changes to project settings or instructions apply only to future chats. Existing chats keep their original settings.
+
+On workspace pages, use the project scope menu in the top bar to switch between **All projects**, a single managed folder, or read-only **Imported runs** grouped by project label.
 
 ### Push to GitHub
 
@@ -112,7 +131,7 @@ Open **Tools** in the sidebar to reach the rest of the workspace.
 
 Studio stores runs, briefs, sessions, tasks, and observed diffs locally in its `.studio` database and binds to `127.0.0.1` for local use only. Detailed Orkestra engine job artifacts are stored privately under `~/.orkestra/jobs` (`%USERPROFILE%\.orkestra\jobs` on Windows, or `ORKESTRA_JOBS`). Do not expose or host Studio on a public network.
 
-When you start a worker or manager turn, the brief, conversation, and any accessed project files are sent to your chosen provider (Google Antigravity, Codex, or Claude Code) under your own account. Keep credentials and private secrets out of briefs and connected folders, and review file diffs after edit runs because scope restrictions are prompt-enforced.
+When you start a worker or manager turn, the brief, conversation, project instructions, and any accessed project files are sent to your chosen provider (Google Antigravity, Codex, or Claude Code) under your own account. In **Team** chats, they are sent to both Codex and Claude Code. Keep credentials and private secrets out of briefs and connected folders, and review file diffs after edit runs because scope restrictions are prompt-enforced.
 
 ## Validation limitations
 

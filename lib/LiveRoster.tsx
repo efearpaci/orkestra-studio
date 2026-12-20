@@ -11,6 +11,7 @@ import {
  Folder,
  FolderPlus,
  MessagesSquare,
+ Network,
  Pause,
  Play,
  RefreshCw,
@@ -21,8 +22,9 @@ import {
  X,
 } from 'lucide-react'
 import type {Project,Provider as ProviderId,Run,SessionInfo,Snapshot} from './types'
-import {active,cap,duration,label,model,statuses,time} from './view'
+import {active,accessLabel,cap,duration,label,managerKind,model,statuses,time} from './view'
 import {Provider} from './Timeline'
+import {getTeamRoles,normalizeTeamPlan,teamPhaseLabel} from './TeamChat'
 
 export type RunValidation={state:string;summary:string;attempts:number}
 export type LiveRun=Run&{
@@ -100,6 +102,94 @@ export function sessionModelLabel(s:Snapshot,provider:ProviderId,id:string):stri
   if(hit)return hit.label
  }
  return id
+}
+
+export type ActiveSessionDisplay={
+ isTeam:boolean
+ phase?:'ceo'|'pm'
+ roleLabel:string
+ roleTagClass:string
+ statusLabel:string
+ providerKind:string
+ isNeutralTeamIcon:boolean
+ modelLabel:string
+ detailLabel:string
+ secondaryLabel?:string
+ secondaryTitle?:string
+ fullSummary?:string
+ eventFallback:string
+}
+
+export function resolveManagerDisplay(s:Snapshot,sess:SessionInfo):ActiveSessionDisplay{
+ const team=normalizeTeamPlan(sess.team)
+ if(!team){
+  return {
+   isTeam:false,
+   roleLabel:'Manager',
+   roleTagClass:'live-chip live-chip-mgr',
+   statusLabel:'Running',
+   providerKind:managerKind(sess.provider),
+   isNeutralTeamIcon:false,
+   modelLabel:sessionModelLabel(s,sess.provider,sess.model),
+   detailLabel:sess.effort?cap(sess.effort):'Default',
+   eventFallback:'Turn in progress…',
+  }
+ }
+ const {ceo,pm}=getTeamRoles(team)
+ const ceoEffort=cap(team.ceoEffort)
+ const pmEffort=sess.effort?cap(sess.effort):'Default'
+ const pmAccess=accessLabel[sess.access]
+ const eventFallback=teamPhaseLabel(sess.phase,team)
+ if(sess.phase==='ceo'){
+  const otherTitle=`Next: PM ${pm.providerLabel} ${pm.modelLabel} (${pmEffort} · ${pmAccess})`
+  return {
+   isTeam:true,
+   phase:'ceo',
+   roleLabel:'CEO',
+   roleTagClass:'team-role-tag team-role-ceo',
+   statusLabel:'Running',
+   providerKind:managerKind(ceo.provider),
+   isNeutralTeamIcon:false,
+   modelLabel:ceo.modelLabel,
+   detailLabel:`${ceoEffort} · Read-only`,
+   secondaryLabel:`Next: PM ${pm.modelLabel}`,
+   secondaryTitle:otherTitle,
+   fullSummary:`Team session, CEO deciding. Active: CEO ${ceo.providerLabel} ${ceo.modelLabel}, ${ceoEffort}, Read-only. Next: PM ${pm.providerLabel} ${pm.modelLabel}, ${pmEffort}, ${pmAccess}.`,
+   eventFallback,
+  }
+ }
+ if(sess.phase==='pm'){
+  const otherTitle=`CEO: ${ceo.providerLabel} ${ceo.modelLabel} (${ceoEffort} · Read-only)`
+  return {
+   isTeam:true,
+   phase:'pm',
+   roleLabel:'PM',
+   roleTagClass:'team-role-tag team-role-pm',
+   statusLabel:'Running',
+   providerKind:managerKind(pm.provider),
+   isNeutralTeamIcon:false,
+   modelLabel:pm.modelLabel,
+   detailLabel:`${pmEffort} · ${pmAccess}`,
+   secondaryLabel:`CEO: ${ceo.modelLabel}`,
+   secondaryTitle:otherTitle,
+   fullSummary:`Team session, PM managing. Active: PM ${pm.providerLabel} ${pm.modelLabel}, ${pmEffort}, ${pmAccess}. CEO: ${ceo.providerLabel} ${ceo.modelLabel}, ${ceoEffort}, Read-only.`,
+   eventFallback,
+  }
+ }
+ return {
+  isTeam:true,
+  roleLabel:'Team',
+  roleTagClass:'team-role-tag team-role-neutral',
+  statusLabel:'Running',
+  providerKind:'team',
+  isNeutralTeamIcon:true,
+  modelLabel:`${ceo.modelLabel} → ${pm.modelLabel}`,
+  detailLabel:`CEO ${ceoEffort} · Read-only`,
+  secondaryLabel:`PM ${pm.providerLabel}: ${pmEffort} · ${pmAccess}`,
+  secondaryTitle:`PM: ${pm.providerLabel} ${pm.modelLabel} (${pmEffort} · ${pmAccess})`,
+  fullSummary:`Team session running. CEO: ${ceo.providerLabel} ${ceo.modelLabel}, ${ceoEffort}, Read-only. PM: ${pm.providerLabel} ${pm.modelLabel}, ${pmEffort}, ${pmAccess}.`,
+  eventFallback,
+ }
 }
 
 export function lastEventText(r:LiveRun):string{
@@ -457,23 +547,30 @@ export default function LiveRoster({
        const confirming=confirmKey===key
        const busy=busyKey===key
        const act=activityInfo({status:sess.status,lastActivity:sess.updated},now)
-       const mLabel=sessionModelLabel(s,sess.provider,sess.model)
+       const display=resolveManagerDisplay(s,sess)
+       const titleText=sess.title||'Untitled session'
+       const eventText=sess.preview||display.eventFallback
+       const mainAriaLabel=display.isTeam?`${titleText}. ${display.fullSummary} ${eventText}`:undefined
+       const mainTitle=display.isTeam?`${titleText} — ${display.fullSummary}`:undefined
        const elapsedMs=Math.max(0,now-sess.created)
        return <div className={'live-row live-row-mgr'+(act.stale?' is-stale':'')} role="listitem" key={key}>
-        <button type="button" className="live-main" onClick={()=>openManager(sess.id,sess.project)}>
-         <Provider kind={sess.provider==='codex'?'astra':sess.provider==='claude'?'opus':'helium'}/>
+        <button type="button" className="live-main" onClick={()=>openManager(sess.id,sess.project)} aria-label={mainAriaLabel} title={mainTitle}>
+         {display.isNeutralTeamIcon
+          ?<span className="provider team" aria-hidden="true"><Network size={15}/></span>
+          :<Provider kind={display.providerKind}/>}
          <span className="live-main-text">
           <span className="live-task-line">
-           <b>{sess.title||'Untitled session'}</b>
-           <span className="live-chip live-chip-mgr">Manager</span>
-           <span className="pill running">Running</span>
+           <b>{titleText}</b>
+           <span className={display.roleTagClass}>{display.roleLabel}</span>
+           <span className="pill running">{display.statusLabel}</span>
           </span>
-          <small className="live-event">{sess.preview||'Turn in progress…'}</small>
+          <small className="live-event">{eventText}</small>
          </span>
         </button>
-        <span className="live-cell live-model">
-         <b>{mLabel}</b>
-         <small>{sess.effort?cap(sess.effort):'Default'}</small>
+        <span className="live-cell live-model" title={display.isTeam?display.fullSummary:undefined}>
+         <b>{display.modelLabel}</b>
+         <small>{display.detailLabel}</small>
+         {display.secondaryLabel&&<small className="live-event" title={display.secondaryTitle}>{display.secondaryLabel}</small>}
         </span>
         <span className="live-cell live-elapsed" title={`Started ${new Date(sess.created).toLocaleString()}`}>
          {time(elapsedMs)}

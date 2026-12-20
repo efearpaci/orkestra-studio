@@ -22,10 +22,12 @@ test('Claude stream-json: thread, text, tools, usage and errors',()=>{
   {type:'assistant',message:{content:[{type:'tool_use',name:'Bash',input:{command:'helium -C x'}},{type:'text',text:'Done.'}]}},
   {type:'user',message:{content:[{type:'tool_result',is_error:true,content:'denied'}]}},
   {type:'result',is_error:false,usage:{input_tokens:4,cache_creation_input_tokens:96,cache_read_input_tokens:50,output_tokens:10}},
+  {type:'result',subtype:'error_max_turns',is_error:false,usage:{}},
  ])
  assert.equal(s.thread,'abc')
- assert.deepEqual(out.map(o=>o.role),['tool','assistant','tool'])
+ assert.deepEqual(out.map(o=>o.role),['tool','assistant','tool','error'])
  assert.equal(out[0].text,'Bash: helium -C x')
+ assert.equal(out[3].text,'error_max_turns')
  assert.deepEqual(usage[0],{input:100,output:10,cached:50,thinking:0})
 })
 
