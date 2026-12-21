@@ -481,7 +481,43 @@ async function readSafeRegularFile(filePath:string,maxBytes:number):Promise<stri
  }
 }
 
-async function atomicWritePrivateFile(targetPath:string,content:string):Promise<void>{
+const TRANSIENT_RENAME_CODES=new Set(['EPERM','EBUSY','EACCES'])
+
+export type RetryRenameOptions={
+ attempts?:number
+ baseDelayMs?:number
+ delay?:(ms:number)=>Promise<void>
+}
+
+export async function retryTransientRename<T>(
+ fn:()=>Promise<T>,
+ options?:RetryRenameOptions,
+):Promise<T>{
+ const attempts=Math.max(1,Math.trunc(options?.attempts??5))
+ const baseDelayMs=Math.max(0,options?.baseDelayMs??15)
+ const sleep=options?.delay??(ms=>new Promise<void>(r=>setTimeout(r,ms)))
+ let lastErr:unknown
+ for(let i=0;i<attempts;i++){
+  try{
+   return await fn()
+  }catch(err){
+   lastErr=err
+   const code=typeof err==='object'&&err!==null?(err as NodeJS.ErrnoException).code:undefined
+   if(i<attempts-1&&code&&TRANSIENT_RENAME_CODES.has(code)){
+    await sleep(baseDelayMs*(i+1))
+    continue
+   }
+   throw err
+  }
+ }
+ throw lastErr
+}
+
+export async function atomicWritePrivateFile(
+ targetPath:string,
+ content:string,
+ options?:RetryRenameOptions&{renameImpl?:(oldPath:string,newPath:string)=>Promise<void>},
+):Promise<void>{
  const dir=dirname(targetPath)
  await mkdir(dir,{recursive:true,mode:0o700})
  const dirStat=await lstat(dir)
@@ -489,6 +525,7 @@ async function atomicWritePrivateFile(targetPath:string,content:string):Promise<
  const existing=await lstat(targetPath).catch(()=>null)
  if(existing&&(existing.isSymbolicLink()||!existing.isFile()))throw Error('Tracking file must not be a symlink.')
  const tmp=join(dir,`.${basename(targetPath)}.${process.pid}.${randomUUID()}.tmp`)
+ const renameFn=options?.renameImpl??rename
  let fh:FileHandle|undefined
  try{
   fh=await open(tmp,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|O_NOFOLLOW,0o600)
@@ -496,7 +533,7 @@ async function atomicWritePrivateFile(targetPath:string,content:string):Promise<
   await fh.sync()
   await fh.close()
   fh=undefined
-  await rename(tmp,targetPath)
+  await retryTransientRename(()=>renameFn(tmp,targetPath),options)
  }catch(err){
   if(fh)await fh.close().catch(()=>{})
   await rm(tmp,{force:true}).catch(()=>{})
@@ -919,7 +956,7 @@ export function createEngineStudio(options:EngineStudioOptions){
    }
    return existing.jobId
   }
-  if(run.status!=='running')return null
+  if(run.status!=='queued'&&run.status!=='running')return null
   const found=await findMatchingJobDirByRunId(run.id)
   if(!found)return null
   setTracked({

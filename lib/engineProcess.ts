@@ -141,6 +141,7 @@ export type EngineProcessOptions = {
   jobsRoot?: string;
   appRoot?: string;
   spawnImpl?: typeof spawn;
+  killWorkerImpl?: (child: ChildProcess, pid: number) => Promise<void> | void;
   parsePlanImpl?: (raw: unknown) => EnginePlan;
   runPlanImpl?: (
     plan: EnginePlan,
@@ -690,6 +691,57 @@ async function isFileStaleByAge(
   }
 }
 
+async function isGuardStale(
+  guardPath: string,
+  opts: {
+    isPidAlive: (pid: number) => Promise<boolean>;
+    now: () => number;
+  },
+): Promise<boolean> {
+  const rawGuard = await readJsonNoFollow(guardPath, MAX_META_BYTES).catch(() => undefined);
+  if (rawGuard === undefined) return false;
+  const nowMs = opts.now();
+  if (
+    !isRecord(rawGuard) ||
+    typeof rawGuard.at !== 'number' ||
+    !Number.isFinite(rawGuard.at) ||
+    rawGuard.at < 0 ||
+    !isValidWorkerPid(rawGuard.pid)
+  ) {
+    return isFileStaleByAge(guardPath, STALE_GUARD_MS, nowMs);
+  }
+  return nowMs - rawGuard.at > STALE_GUARD_MS && !(await opts.isPidAlive(rawGuard.pid));
+}
+
+async function defaultKillDetachedWorker(child: ChildProcess, pid: number): Promise<void> {
+  if (!isValidWorkerPid(pid)) return;
+  if (isWindows) {
+    try {
+      await execFileAsync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        timeout: DEFAULT_SPAWN_TIMEOUT_MS,
+        windowsHide: true,
+      });
+      return;
+    } catch {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Best effort cleanup.
+      }
+      return;
+    }
+  }
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // Best effort cleanup.
+    }
+  }
+}
+
 async function acquireWorkspaceLock(
   canonicalRoot: string,
   canonicalWorkspace: string,
@@ -740,14 +792,7 @@ async function acquireWorkspaceLock(
   const reclaimPath = `${lockPath}.reclaim`;
   let reclaimed = await writeExclusiveJson(reclaimPath, { pid: process.pid, at: opts.now() });
   if (!reclaimed) {
-    const rawGuard = await readJsonNoFollow(reclaimPath, MAX_META_BYTES).catch(() => undefined);
-    const guardStale =
-      rawGuard !== undefined &&
-      isRecord(rawGuard) &&
-      typeof rawGuard.at === 'number' &&
-      opts.now() - rawGuard.at > STALE_GUARD_MS &&
-      (!isValidWorkerPid(rawGuard.pid) || !(await opts.isPidAlive(rawGuard.pid)));
-    if (!guardStale) {
+    if (!(await isGuardStale(reclaimPath, opts))) {
       throw busyError;
     }
     await rm(reclaimPath, { force: true }).catch(() => {});
@@ -1197,14 +1242,7 @@ async function tryFinalizeDeadJob(
   const guardPath = join(jobDir, '.finalize');
   let guarded = await writeExclusiveJson(guardPath, { pid: process.pid, at: opts.now() });
   if (!guarded) {
-    const rawGuard = await readJsonNoFollow(guardPath, MAX_META_BYTES).catch(() => undefined);
-    const guardStale =
-      rawGuard !== undefined &&
-      isRecord(rawGuard) &&
-      typeof rawGuard.at === 'number' &&
-      opts.now() - rawGuard.at > STALE_GUARD_MS &&
-      (!isValidWorkerPid(rawGuard.pid) || !(await opts.isPidAlive(rawGuard.pid)));
-    if (!guardStale) return null;
+    if (!(await isGuardStale(guardPath, opts))) return null;
     await rm(guardPath, { force: true }).catch(() => {});
     guarded = await writeExclusiveJson(guardPath, { pid: process.pid, at: opts.now() });
     if (!guarded) return null;
@@ -1358,6 +1396,7 @@ export async function submitJob(
   const leaseTimeoutMs = opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS;
   const spawnTimeoutMs = opts.spawnTimeoutMs ?? DEFAULT_SPAWN_TIMEOUT_MS;
   const spawnImpl = opts.spawnImpl ?? spawn;
+  const killWorker = opts.killWorkerImpl ?? defaultKillDetachedWorker;
 
   const absPlanPath = resolve(planPath);
   const rawPlanText = await readFileNoFollow(absPlanPath, MAX_PLAN_BYTES);
@@ -1400,6 +1439,7 @@ export async function submitJob(
   });
 
   let createdDir = false;
+  let spawnedChild: ChildProcess | undefined;
   try {
     await mkdir(jobDir, { mode: 0o700 });
     createdDir = true;
@@ -1431,6 +1471,7 @@ export async function submitJob(
         env: childEnv,
       },
     );
+    spawnedChild = child;
 
     await waitForSpawn(child, spawnTimeoutMs);
     const childPid = child.pid;
@@ -1458,6 +1499,9 @@ export async function submitJob(
     child.unref?.();
     return { jobId };
   } catch (err) {
+    if (spawnedChild && isValidWorkerPid(spawnedChild.pid)) {
+      await Promise.resolve(killWorker(spawnedChild, spawnedChild.pid)).catch(() => {});
+    }
     if (createdDir && !(await fileExistsNoFollow(join(jobDir, 'receipt.json')))) {
       const failedAt = now();
       const summary = sanitizeSingleLine(

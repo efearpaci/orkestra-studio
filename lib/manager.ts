@@ -437,6 +437,16 @@ type RoleOutcome={
  lastError:string
 }
 
+export type ResultStdinAction='close'|'grace'
+
+export function decideResultStdinAction(input:{
+ isError:boolean
+ resultsSeen:number
+ submittedCount:number
+}):ResultStdinAction{
+ return input.isError||input.resultsSeen>input.submittedCount?'close':'grace'
+}
+
 const DEFAULT_CLAUDE_RESULT_GRACE_MS=2500
 
 async function runRoleProcess(opts:{
@@ -469,7 +479,7 @@ async function runRoleProcess(opts:{
  setLiveChild(child)
  let stdinClosed=false
  let stdinErrored=false
- let injectedCount=0
+ let submittedCount=0
  let resultsSeen=0
  let graceTimer:ReturnType<typeof setTimeout>|undefined
  const pendingWrites=new Set<(ok:boolean)=>void>()
@@ -518,22 +528,24 @@ async function runRoleProcess(opts:{
      if(!payload.trim())return Promise.resolve(false)
      return new Promise<boolean>(resolveWrite=>{
       let settled=false
+      let submitted=false
+      const rollbackSubmitted=()=>{
+       if(submitted){submitted=false;submittedCount=Math.max(0,submittedCount-1)}
+      }
       const finish=(ok:boolean)=>{
        if(settled)return
        settled=true
        pendingWrites.delete(finish)
-       if(ok&&!stdinClosed&&!stdinErrored){
-        injectedCount++
-        resolveWrite(true)
-        return
-       }
-       resolveWrite(false)
+       resolveWrite(ok&&!stdinClosed&&!stdinErrored)
       }
       pendingWrites.add(finish)
       try{
        clearGrace()
+       submittedCount++
+       submitted=true
        stdin.write(formatStreamJsonUserMessage(payload),err=>{
         if(err||stdinErrored){
+         rollbackSubmitted()
          stdinErrored=true
          closeStdin()
          finish(false)
@@ -546,6 +558,7 @@ async function runRoleProcess(opts:{
         finish(true)
        })
       }catch{
+       rollbackSubmitted()
        stdinErrored=true
        closeStdin()
        finish(false)
@@ -586,7 +599,7 @@ async function runRoleProcess(opts:{
    if(ev.type==='result'){
     resultsSeen++
     const isErr=Boolean(ev.is_error||(typeof ev.subtype==='string'&&ev.subtype.startsWith('error')))
-    if(isErr||resultsSeen>injectedCount){
+    if(decideResultStdinAction({isError:isErr,resultsSeen,submittedCount})==='close'){
      closeStdin()
     }else{
      clearGrace()

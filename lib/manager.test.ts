@@ -7,7 +7,7 @@ import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,r
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {parseEvent,newSession,info,validChoice,buildPrompt,engineCmd,enginePath,heliumCmd,commandForRole,turn,running,injectIntoSession,formatStreamJsonUserMessage} from './manager'
+import {parseEvent,newSession,info,validChoice,buildPrompt,engineCmd,enginePath,heliumCmd,commandForRole,turn,running,injectIntoSession,formatStreamJsonUserMessage,decideResultStdinAction} from './manager'
 import {uploadsDirFor} from './uploads'
 import type {Message,Usage,Provider} from './types'
 
@@ -566,6 +566,133 @@ test('Claude folded single result closes stdin via grace timer and per-message r
    assert.equal(s.usage.input,11)
    assert.equal(s.usage.output,5)
    assert.equal(s.messages.filter(m=>m.role==='assistant').length,2)
+  }
+ }finally{
+  rmSync(tmp,{recursive:true,force:true})
+ }
+})
+
+test('decideResultStdinAction closes on error or exhausted submitted writes and waits during in-flight write',()=>{
+ assert.equal(decideResultStdinAction({isError:false,resultsSeen:1,submittedCount:0}),'close')
+ assert.equal(decideResultStdinAction({isError:false,resultsSeen:1,submittedCount:1}),'grace')
+ assert.equal(decideResultStdinAction({isError:false,resultsSeen:2,submittedCount:1}),'close')
+ assert.equal(decideResultStdinAction({isError:true,resultsSeen:1,submittedCount:1}),'close')
+})
+
+test('Claude result emitted while stdin.write callback is deferred keeps stdin open and avoids re-queueing',async()=>{
+ const tmp=mkdtempSync(join(tmpdir(),'orkestra-inject-race-'))
+ try{
+  // 1. In-flight write succeeds after result arrives -> stdin stays open, prompt delivered once, not re-queued
+  {
+   const s=newSession({project:'p',provider:'claude',model:'claude-opus-5-5',effort:'high',access:'edit'},'hi')
+   const queued:string[]=[]
+   let closedByGrace=false
+   const {spawnImpl,assertNoSpawnErrors}=makeStreamFakeSpawn(async fc=>{
+    fc.emit({type:'system',subtype:'init',session_id:'cl-race-ok'})
+    const origWrite=fc.rawStdin.write.bind(fc.rawStdin)
+    let deferredCb:((err?:Error|null)=>void)|undefined
+    fc.rawStdin.write=((chunk:any,...rest:any[])=>{
+     const cb=typeof rest[0]==='function'?rest[0]:typeof rest[1]==='function'?rest[1]:undefined
+     if(cb){
+      fc.writes.push(String(chunk))
+      deferredCb=cb
+      return true
+     }
+     return (origWrite as (...a:any[])=>boolean)(chunk,...rest)
+    }) as typeof fc.rawStdin.write
+
+    const injectPromise=injectIntoSession(s,{text:'in-flight note'})
+    assert.ok(deferredCb)
+    assert.equal(fc.writes.length,2)
+    fc.emit({type:'assistant',message:{content:[{type:'text',text:'First reply.'}]}})
+    fc.emit({type:'result',is_error:false,usage:{input_tokens:4,output_tokens:2}})
+    assert.equal(fc.stdinEnded(),false)
+
+    deferredCb!(null)
+    const delivered=await injectPromise
+    assert.ok(delivered)
+    assert.equal(delivered.delivery,'delivered')
+    if(!delivered)queued.push('in-flight note')
+    assert.deepEqual(queued,[])
+    assert.equal(fc.writes.length,2)
+    fc.rawStdin.once('finish',()=>{closedByGrace=true;fc.close(0)})
+   })
+   const outcome=await turn(s,tmp,tmp,'hi',()=>{},{
+    spawn:spawnImpl,
+    available:{claude:true},
+    binaries:{claude:'/fake/claude'},
+    skillDir:'/fake/skill',
+    claudeResultGraceMs:25,
+   })
+   assertNoSpawnErrors()
+   assert.equal(outcome,'completed')
+   assert.equal(closedByGrace,true)
+   assert.deepEqual(queued,[])
+  }
+  // 2. Normal single-turn close still ends stdin immediately on result
+  {
+   const s=newSession({project:'p',provider:'claude',model:'claude-opus-5-5',effort:'high',access:'edit'},'hi')
+   let closedImmediately=false
+   const {spawnImpl,assertNoSpawnErrors}=makeStreamFakeSpawn(async fc=>{
+    fc.emit({type:'system',subtype:'init',session_id:'cl-single-close'})
+    fc.emit({type:'assistant',message:{content:[{type:'text',text:'Done.'}]}})
+    fc.emit({type:'result',is_error:false,usage:{input_tokens:3,output_tokens:1}})
+    closedImmediately=fc.stdinEnded()
+    fc.close(0)
+   })
+   const outcome=await turn(s,tmp,tmp,'hi',()=>{},{
+    spawn:spawnImpl,
+    available:{claude:true},
+    binaries:{claude:'/fake/claude'},
+    skillDir:'/fake/skill',
+    claudeResultGraceMs:5000,
+   })
+   assertNoSpawnErrors()
+   assert.equal(outcome,'completed')
+   assert.equal(closedImmediately,true)
+  }
+  // 3. Deferred write callback reporting an error still closes stdin and resolves false
+  {
+   const s=newSession({project:'p',provider:'claude',model:'claude-opus-5-5',effort:'high',access:'edit'},'hi')
+   const queued:string[]=[]
+   const {spawnImpl,assertNoSpawnErrors}=makeStreamFakeSpawn(async fc=>{
+    fc.emit({type:'system',subtype:'init',session_id:'cl-race-err'})
+    const origWrite=fc.rawStdin.write.bind(fc.rawStdin)
+    let deferredCb:((err?:Error|null)=>void)|undefined
+    fc.rawStdin.write=((chunk:any,...rest:any[])=>{
+     const cb=typeof rest[0]==='function'?rest[0]:typeof rest[1]==='function'?rest[1]:undefined
+     if(cb){
+      fc.writes.push(String(chunk))
+      deferredCb=cb
+      return true
+     }
+     return (origWrite as (...a:any[])=>boolean)(chunk,...rest)
+    }) as typeof fc.rawStdin.write
+
+    const injectPromise=injectIntoSession(s,{text:'failing in-flight note'})
+    assert.ok(deferredCb)
+    fc.emit({type:'assistant',message:{content:[{type:'text',text:'First reply.'}]}})
+    fc.emit({type:'result',is_error:false,usage:{input_tokens:2,output_tokens:1}})
+    assert.equal(fc.stdinEnded(),false)
+
+    deferredCb!(new Error('EPIPE'))
+    const delivered=await injectPromise
+    assert.equal(delivered,null)
+    assert.equal(fc.stdinEnded(),true)
+    if(!delivered)queued.push('failing in-flight note')
+    fc.close(0)
+   })
+   const outcome=await turn(s,tmp,tmp,'hi',()=>{},{
+    spawn:spawnImpl,
+    available:{claude:true},
+    binaries:{claude:'/fake/claude'},
+    skillDir:'/fake/skill',
+    claudeResultGraceMs:5000,
+   })
+   assertNoSpawnErrors()
+   assert.equal(outcome,'completed')
+   assert.deepEqual(queued,['failing in-flight note'])
+   assert.equal(s.messages.some(m=>m.text==='failing in-flight note'),false)
   }
  }finally{
   rmSync(tmp,{recursive:true,force:true})

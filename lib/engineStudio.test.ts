@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
-import {chmod,lstat,mkdtemp,readFile,rm,symlink,utimes,writeFile,mkdir} from 'node:fs/promises'
+import {chmod,lstat,mkdtemp,readFile,readdir,rm,rename,symlink,utimes,writeFile,mkdir} from 'node:fs/promises'
 import {homedir,tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {describe,it} from 'node:test'
 import {
+ atomicWritePrivateFile,
  buildEnginePlan,
  createEngineStudio,
  isUuid,
  parseEventsNdjson,
  resolveJobsRoot,
+ retryTransientRename,
  writeCancelMarker,
 } from './engineStudio'
 import type {EngineProjectRef} from './engineStudio'
@@ -652,6 +654,103 @@ describe('engineStudio external skill job import',()=>{
    await chmod(join(stateDir,'engine-jobs.json'),0o600)
    await bounded.load()
    assert.equal(bounded.hasActive(),false)
+  })
+ })
+
+ it('recovers queued Helium runs with an existing job dir and plan.json after restart',async()=>{
+  await withTempDir(async dir=>{
+   const jobsRoot=join(dir,'jobs')
+   const stateDir=join(dir,'state')
+   const queuedWithPlan=makeRun({status:'queued'})
+   const queuedWithoutDir=makeRun({status:'queued'})
+   const failedWithPlan=makeRun({status:'failed'})
+
+   for(const run of [queuedWithPlan,failedWithPlan]){
+    const jobDir=join(jobsRoot,run.id)
+    await mkdir(jobDir,{recursive:true})
+    await writeFile(join(jobDir,'plan.json'),JSON.stringify({
+     version:1,
+     jobId:run.id,
+     workspaceRoot:join(dir,'ws'),
+     assignments:[{id:run.id,name:run.name,instructions:run.brief,mode:'edit',effort:'high'}],
+    }))
+   }
+
+   const studio=createEngineStudio({
+    registryPath:join(stateDir,'engine-jobs.json'),
+    planDir:join(stateDir,'briefs'),
+    cliPath:join(dir,'unused.mjs'),
+    env:envFor(jobsRoot),
+   })
+   await studio.load()
+   assert.equal(await studio.resolveExistingJob(queuedWithPlan),queuedWithPlan.id)
+   assert.equal(studio.getTrackedJobId(queuedWithPlan.id),queuedWithPlan.id)
+   assert.equal(await studio.resolveExistingJob(queuedWithoutDir),null)
+   assert.equal(await studio.resolveExistingJob(failedWithPlan),null)
+  })
+ })
+
+ it('retries transient rename errors with backoff and cleans up temp files on permanent failure',async()=>{
+  const delays:number[]=[]
+  const transientCodes=['EBUSY','EPERM','EACCES']
+  let call=0
+  const result=await retryTransientRename(async()=>{
+   const code=transientCodes[call++]
+   if(code){
+    const err=Object.assign(new Error(`transient ${code}`),{code})
+    throw err
+   }
+   return 'ok'
+  },{
+   attempts:5,
+   baseDelayMs:10,
+   delay:async ms=>{delays.push(ms)},
+  })
+  assert.equal(result,'ok')
+  assert.equal(call,4)
+  assert.deepEqual(delays,[10,20,30])
+
+  let nonTransientCalls=0
+  await assert.rejects(()=>retryTransientRename(async()=>{
+   nonTransientCalls++
+   throw Object.assign(new Error('missing'),{code:'ENOENT'})
+  },{attempts:5,baseDelayMs:10,delay:async()=>{assert.fail('should not sleep on ENOENT')}}),/missing/)
+  assert.equal(nonTransientCalls,1)
+
+  await withTempDir(async dir=>{
+   const target=join(dir,'engine-jobs.json')
+   const renameDelays:number[]=[]
+   let renameCalls=0
+   await atomicWritePrivateFile(target,'{"version":1,"jobs":[]}',{
+    attempts:4,
+    baseDelayMs:5,
+    delay:async ms=>{renameDelays.push(ms)},
+    renameImpl:async(oldPath,newPath)=>{
+     renameCalls++
+     if(renameCalls<3){
+      throw Object.assign(new Error('busy'),{code:'EBUSY'})
+     }
+     await rename(oldPath,newPath)
+    },
+   })
+   assert.equal(renameCalls,3)
+   assert.deepEqual(renameDelays,[5,10])
+   assert.equal(await readFile(target,'utf8'),'{"version":1,"jobs":[]}')
+
+   const failTarget=join(dir,'fail.json')
+   let failCalls=0
+   await assert.rejects(()=>atomicWritePrivateFile(failTarget,'{"version":1,"jobs":[]}',{
+    attempts:2,
+    baseDelayMs:1,
+    delay:async()=>{},
+    renameImpl:async()=>{
+     failCalls++
+     throw Object.assign(new Error('perm'),{code:'EPERM'})
+    },
+   }),/perm/)
+   assert.equal(failCalls,2)
+   const remaining=await readdir(dir)
+   assert.equal(remaining.some(name=>name.endsWith('.tmp')),false)
   })
  })
 })

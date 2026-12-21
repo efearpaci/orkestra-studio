@@ -12,6 +12,7 @@ import {
   readFile,
   rm,
   symlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -818,5 +819,135 @@ test('setup/engine.mjs resolves tsx via engine-root.txt from arbitrary cwd, pres
     const badPointer = await runCliProc(installedEngine, ['status', okId], { cwd: callerDir, env });
     assert.equal(badPointer.code, 1);
     assert.match(badPointer.stderr, /absolute/i);
+  });
+});
+
+test('submitJob terminates detached worker on spawn timeout before receipt and lock release', async () => {
+  await withTempDirs(async ({ base, jobsRoot, workspace }) => {
+    const canonicalRoot = await resolveJobsRoot(jobsRoot, true);
+    assert.ok(canonicalRoot);
+    const jobId = randomUUID();
+    const planFile = join(base, 'plan-timeout.json');
+    await writeFile(planFile, JSON.stringify(makePlanObject(workspace, { jobId })), 'utf8');
+
+    const hangingSpawn = (() => {
+      const emitter = new EventEmitter() as EventEmitter & {
+        pid: number;
+        exitCode: number | null;
+        signalCode: NodeJS.Signals | null;
+        unref: () => void;
+        kill: () => boolean;
+      };
+      emitter.pid = 424242;
+      emitter.exitCode = null;
+      emitter.signalCode = null;
+      emitter.unref = () => {};
+      emitter.kill = () => true;
+      return emitter as unknown as ChildProcess;
+    }) as unknown as typeof spawn;
+
+    const killCalls: number[] = [];
+    let receiptExistsAtKill = true;
+    let lockCountAtKill = 0;
+
+    await assert.rejects(
+      () =>
+        submitJob(planFile, {
+          jobsRoot,
+          spawnImpl: hangingSpawn,
+          spawnTimeoutMs: 40,
+          killWorkerImpl: async (_child, pid) => {
+            killCalls.push(pid);
+            receiptExistsAtKill = await lstat(join(canonicalRoot, jobId, 'receipt.json')).then(
+              () => true,
+              () => false,
+            );
+            lockCountAtKill = (await readdir(join(canonicalRoot, '.locks'))).filter((f) =>
+              f.endsWith('.lock'),
+            ).length;
+          },
+        }),
+      /Timed out waiting for worker process to spawn/i,
+    );
+
+    assert.deepEqual(killCalls, [424242]);
+    assert.equal(receiptExistsAtKill, false);
+    assert.equal(lockCountAtKill, 1);
+
+    const receipt = JSON.parse(
+      await readFile(join(canonicalRoot, jobId, 'receipt.json'), 'utf8'),
+    ) as Receipt;
+    assert.equal(receipt.status, 'failed');
+
+    const remainingLocks = (await readdir(join(canonicalRoot, '.locks'))).filter((f) =>
+      f.endsWith('.lock'),
+    );
+    assert.deepEqual(remainingLocks, []);
+  });
+});
+
+test('corrupt .reclaim and .finalize guards block when fresh and recover when stale', async () => {
+  await withTempDirs(async ({ base, jobsRoot, workspace }) => {
+    const plan1 = join(base, 'plan1.json');
+    const plan2 = join(base, 'plan2.json');
+    await writeFile(plan1, JSON.stringify(makePlanObject(workspace)), 'utf8');
+    await writeFile(plan2, JSON.stringify(makePlanObject(workspace)), 'utf8');
+
+    const { jobId: job1 } = await submitJob(plan1, {
+      jobsRoot,
+      spawnImpl: makeFakeSpawn(process.pid).spawnImpl,
+    });
+    const canonicalRoot = await resolveJobsRoot(jobsRoot, false);
+    assert.ok(canonicalRoot);
+
+    const locksDir = join(canonicalRoot, '.locks');
+    const lockFiles = (await readdir(locksDir)).filter((f) => f.endsWith('.lock'));
+    assert.equal(lockFiles.length, 1);
+    const reclaimPath = join(locksDir, `${lockFiles[0]}.reclaim`);
+    const oldDate = new Date(Date.now() - 20_000);
+    const corruptPayloads = ['{', JSON.stringify({ at: 0 }), JSON.stringify({ pid: 424242 })];
+
+    for (const payload of corruptPayloads) {
+      await writeFile(reclaimPath, payload, 'utf8');
+      await assert.rejects(
+        () =>
+          submitJob(plan2, {
+            jobsRoot,
+            spawnImpl: makeFakeSpawn(process.pid).spawnImpl,
+            isPidAliveImpl: async () => false,
+          }),
+        /Another engine job is active/i,
+      );
+    }
+
+    await writeFile(reclaimPath, '{', 'utf8');
+    await utimes(reclaimPath, oldDate, oldDate);
+    const { jobId: job2 } = await submitJob(plan2, {
+      jobsRoot,
+      spawnImpl: makeFakeSpawn(process.pid).spawnImpl,
+      isPidAliveImpl: async () => false,
+    });
+    assert.notEqual(job2, job1);
+
+    const finalize1 = join(canonicalRoot, job1, '.finalize');
+    for (const payload of corruptPayloads) {
+      await writeFile(finalize1, payload, 'utf8');
+      const blocked = await getJobStatus(job1, { jobsRoot, isPidAliveImpl: async () => false });
+      assert.equal('ended' in blocked, false);
+      assert.equal(blocked.status, 'queued');
+    }
+
+    await writeFile(finalize1, '{', 'utf8');
+    await utimes(finalize1, oldDate, oldDate);
+    const recovered1 = await getJobStatus(job1, { jobsRoot, isPidAliveImpl: async () => false });
+    assert.ok('ended' in recovered1);
+    assert.equal(recovered1.status, 'interrupted');
+
+    const finalize2 = join(canonicalRoot, job2, '.finalize');
+    await writeFile(finalize2, JSON.stringify({ pid: 424242 }), 'utf8');
+    await utimes(finalize2, oldDate, oldDate);
+    const recovered2 = await getJobStatus(job2, { jobsRoot, isPidAliveImpl: async () => false });
+    assert.ok('ended' in recovered2);
+    assert.equal(recovered2.status, 'interrupted');
   });
 });

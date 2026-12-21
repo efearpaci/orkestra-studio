@@ -23,6 +23,7 @@ import {readLessons,readAstra,parseGoogle} from './lib/telemetry'
 import {createFolderPicker,pickerCommand} from './lib/folder-picker'
 import {listDeviceFolders,validateProjectDirectory} from './lib/DeviceFolders'
 import {createEngineStudio} from './lib/engineStudio'
+import {safeErrorText,shutdownGracefully,startCreatedSession} from './lib/serverLifecycle'
 import {previewGitPush,executeGitPush,executeGitCommit,DEFAULT_PUSH_LOCKS} from './lib/gitPush'
 import type {Snapshot,Run,Task,Session,Project,Access,TeamPlan,QueuedMessage} from './lib/types'
 
@@ -251,7 +252,7 @@ function pump(){
   if(taken.has(r.project))continue
   taken.add(r.project)
   r.status='running';r.start=Date.now();r.lastActivity=r.start;r.events=['Worker starting']
-  void save('runs',r)
+  void save('runs',r).catch(e=>console.error('Worker start persistence failed',safeErrorText(e)))
   if(r.model==='helium'){
    const cwd=r.cwd||state.projects.find(p=>p.id===r.project)?.path
    if(!cwd){
@@ -670,7 +671,12 @@ async function change(b:any):Promise<any>{
   },text)
   await save('sessions',s);state.sessions.push(s)
   if(deferTurn){notify();return {id:s.id}}
-  startTurn(s,project.path,text);return {id:s.id}
+  return await startCreatedSession(s,project.path,text,{
+   startTurn,
+   save:sess=>save('sessions',sess),
+   notify,
+   logError:msg=>console.error(msg),
+  })
  }
  case 'sessionSend':{
   const s=state.sessions.find(x=>x.id===b.id);check(s,'Session not found.')
@@ -1041,12 +1047,22 @@ const syncTimer=setInterval(()=>void sync(),3500)
 const engineTimer=setInterval(()=>{if(engine.hasActive())void pollEngine()},1500)
 const quotaTimer=setInterval(()=>{if(ws.clients.size)void quota()},180000)
 for(const signal of ['SIGINT','SIGTERM'])process.once(signal,async()=>{
+ if(closing)return
  closing=true
- clearInterval(syncTimer);clearInterval(engineTimer);clearInterval(quotaTimer)
- for(const a of active.values())a.cancel()
- for(const m of running.values())m.cancel()
- server.close()
- for(const c of ws.clients)c.terminate()
- await new Promise(r=>setTimeout(r,2000))
- await db.close();process.exit(0)
+ const runningEntries=[...running.values()]
+ const runningChildren=runningEntries.map(m=>m.child).filter((c):c is NonNullable<typeof c>=>Boolean(c))
+ await shutdownGracefully({
+  clearTimers:()=>{clearInterval(syncTimer);clearInterval(engineTimer);clearInterval(quotaTimer)},
+  cancelActive:()=>{for(const a of active.values())a.cancel()},
+  cancelRunning:()=>{for(const m of runningEntries)m.cancel()},
+  closeServer:()=>server.close(),
+  terminateSockets:()=>{for(const c of ws.clients)c.terminate()},
+  pendingChain:chain,
+  runningChildren,
+  hasActiveWorkers:active.size>0,
+  hasRunningWithoutChild:runningEntries.some(m=>!m.child),
+  closeDb:()=>db.close(),
+  exit:code=>process.exit(code),
+  logError:msg=>console.error(msg),
+ })
 })
