@@ -31,6 +31,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { Project, Run, Status, Task } from './types';
+import { formatModelLabel, runModelId, runProvider } from './models';
 import {
   DESC_MAX,
   MAX_RECENT_UNLINKED,
@@ -2121,7 +2122,9 @@ export default function Board({
                                 {linkedRun ? (
                                   <div className="okb-run-telemetry">
                                     <span className="okb-run-telemetry-item">
-                                      {MODEL_LABEL[linkedRun.model]}{' '}
+                                      {linkedRun.modelId
+                                        ? formatModelLabel(undefined, runProvider(linkedRun), runModelId(linkedRun))
+                                        : MODEL_LABEL[linkedRun.model]}{' '}
                                       {formatEffort(linkedRun.effort)}
                                     </span>
                                     {durationMs > 0 ? (
@@ -2301,7 +2304,10 @@ export default function Board({
                             </span>
                           ) : null}
                           <span>
-                            {MODEL_LABEL[run.model]} {formatEffort(run.effort)}
+                            {run.modelId
+                              ? formatModelLabel(undefined, runProvider(run), runModelId(run))
+                              : MODEL_LABEL[run.model]}{' '}
+                            {formatEffort(run.effort)}
                           </span>
                           <span>
                             {run.mode === 'edit' ? 'Edit' : 'Read only'}

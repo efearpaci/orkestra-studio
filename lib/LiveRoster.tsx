@@ -22,7 +22,8 @@ import {
  X,
 } from 'lucide-react'
 import type {Project,Provider as ProviderId,Run,SessionInfo,Snapshot} from './types'
-import {active,accessLabel,cap,duration,label,managerKind,model,statuses,time} from './view'
+import {active,accessLabel,cap,duration,label,managerKind,model,providerIconKind,runEffort,statuses,time} from './view'
+import {effortLabel} from './models'
 import {Provider} from './Timeline'
 import {getTeamRoles,normalizeTeamPlan,teamPhaseLabel} from './TeamChat'
 
@@ -135,11 +136,11 @@ export function resolveManagerDisplay(s:Snapshot,sess:SessionInfo):ActiveSession
    eventFallback:'Turn in progress…',
   }
  }
- const {ceo,pm}=getTeamRoles(team)
- const ceoEffort=cap(team.ceoEffort)
- const pmEffort=sess.effort?cap(sess.effort):'Default'
+ const {ceo,pm}=getTeamRoles(team,{provider:sess.provider,model:sess.model},s.managers)
+ const ceoEffort=effortLabel(team.ceoEffort)
+ const pmEffort=effortLabel(sess.effort)
  const pmAccess=accessLabel[sess.access]
- const eventFallback=teamPhaseLabel(sess.phase,team)
+ const eventFallback=teamPhaseLabel(sess.phase,team,{provider:sess.provider,model:sess.model},s.managers)
  if(sess.phase==='ceo'){
   const otherTitle=`Next: PM ${pm.providerLabel} ${pm.modelLabel} (${pmEffort} · ${pmAccess})`
   return {
@@ -611,7 +612,7 @@ export default function LiveRoster({
        const vTone=v?validationTone(v.state):null
        return <div className={'live-row'+(ext?' is-ext':'')+(act.stale?' is-stale':'')+(queued?' is-queued':'')} role="listitem" key={key}>
         <button type="button" className="live-main" onClick={()=>inspect(r.id)}>
-         <Provider kind={r.model}/>
+         <Provider kind={providerIconKind(r)}/>
          <span className="live-main-text">
           <span className="live-task-line">
            <b>{label(r)}</b>
@@ -627,7 +628,7 @@ export default function LiveRoster({
         </button>
         <span className="live-cell live-model">
          <b>{model(r)}</b>
-         <small>{cap(r.effort)}</small>
+         <small>{runEffort(r)}</small>
         </span>
         <span className="live-cell live-elapsed">
          {queued?(paused?'Paused':'Queued'):elapsedMs?time(elapsedMs):'0s'}

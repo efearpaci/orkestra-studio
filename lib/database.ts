@@ -6,7 +6,7 @@ const SECRET_ACTIVITY_RE=/(?:sk-|gh[pousr]_|github_pat_|glpat-|aiza|xox[baprs]-|
 const SAFE_ACTIVITY_PATTERNS:readonly RegExp[]=[
  /^Worker starting$/,
  /^Claude Code returned a verified model result$/,
- /^init (?:helium|opus) (?:low|medium|high|xhigh) (?:plan|edit)$/,
+ /^init (?:helium|opus|codex|claude|google) (?:default|none|minimal|low|medium|high|xhigh|max) (?:plan|edit)$/,
  /^(?:error|tool|thinking)$/,
  /^[a-zA-Z][a-zA-Z0-9_.-]{0,40} [a-z_]{1,20}$/,
  /^response [a-z_]{1,20}(?: \(\d{1,12} tok\))?$/,

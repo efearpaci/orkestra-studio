@@ -1,10 +1,28 @@
 'use client'
-import {useEffect,useId,useRef,useState,type ReactNode} from 'react'
+import {useEffect,useId,useMemo,useRef,useState,type ReactNode} from 'react'
 import {X,ArrowUpRight,RotateCcw,FolderPlus,FolderOpen,Square,Play,Copy,Check,CornerDownRight} from 'lucide-react'
-import {active,api,cap,date,clock,duration,fmt,label,model,statuses,time} from './view'
-import type {Project,Run,Snapshot,Task} from './types'
+import {active,api,cap,date,clock,duration,fmt,label,model,providerIconKind,runEffort,statuses,time} from './view'
+import type {Manager,ModelEffortMemory,Project,Run,Snapshot,Task} from './types'
 import {Provider} from './Timeline'
 import {DeviceFolderDialog,DeviceFolderPicker,type SelectedProject} from './DeviceFolderPicker'
+import {ModelPicker,type ModelPickerValue} from './ModelPicker'
+import {
+ PROVIDER_LABELS,
+ addCustomModelToMap,
+ effortLabel,
+ isHeliumEngineRun,
+ isLegacyOpusLauncher,
+ loadClientModelPrefs,
+ modelSourceBadge,
+ offlineManagers,
+ parseCustomModelsMap,
+ resolveWorkerModelKind,
+ runModelId,
+ runProvider,
+ saveClientModelPrefs,
+ validateCustomModelId,
+ withCustomModels,
+} from './models'
 import {
  ProjectConfigFields,
  buildProjectFieldsPayload,
@@ -24,7 +42,42 @@ export type Draft={task?:Task;run?:Run;project?:string}
 export function Launch({draft,s,close,submit,send:sendProp,onSelectProject}:{draft:Draft;s:Snapshot;close:()=>void;submit:(v:any)=>Promise<void>;send?:(b:object)=>Promise<any>;onSelectProject?:(projectId:string)=>void}){
  const {run,task}=draft
  const sendReq=sendProp||defaultSend
- const [provider,select]=useState(run?.model||'helium'),[effort,setEffort]=useState(run&&run.effort!=='low'?run.effort:s.config.effort)
+ const savedPrefs=useMemo(()=>loadClientModelPrefs(),[])
+ const mergedCustomModels=useMemo(()=>parseCustomModelsMap({
+  codex:[...(s.config.customModels?.codex||[]),...(savedPrefs.customModels?.codex||[])],
+  claude:[...(s.config.customModels?.claude||[]),...(savedPrefs.customModels?.claude||[])],
+  agy:[...(s.config.customModels?.agy||[]),...(savedPrefs.customModels?.agy||[])],
+ }),[s.config.customModels,savedPrefs.customModels])
+ const baseManagers=useMemo(()=>{
+  const base=s.managers.length>0?s.managers:offlineManagers({agy:s.helium,claude:s.claude},mergedCustomModels)
+  return withCustomModels(base,mergedCustomModels)
+ },[s.managers,s.helium,s.claude,mergedCustomModels])
+ const [effortMemory,setEffortMemory]=useState<ModelEffortMemory>(()=>({
+  ...(s.config.workerEffortByModel||{}),
+  ...(savedPrefs.workerEffortByModel||{}),
+ }))
+ const initialWorker=():ModelPickerValue=>{
+  if(run){
+   const prov=runProvider(run)
+   const mid=runModelId(run)
+   const efRaw=run.requestedEffort!==undefined?run.requestedEffort:(run.effort==='default'?'':run.effort)
+   const ef=isHeliumEngineRun(run)&&efRaw==='low'?(s.config.effort==='low'||s.config.effort==='default'?'medium':s.config.effort):efRaw
+   const listed=baseManagers.find(m=>m.provider===prov)?.models.some(m=>m.id===mid)
+   return {provider:prov,model:mid,effort:ef,customModel:!listed}
+  }
+  const def=s.config.workerDefault||savedPrefs.workerDefault
+  if(def){
+   const listed=baseManagers.find(m=>m.provider===def.provider)?.models.some(m=>m.id===def.model)
+   return {provider:def.provider,model:def.model,effort:def.effort,customModel:!listed}
+  }
+  return {
+   provider:'agy',
+   model:'gemini-helium',
+   effort:s.config.effort==='low'||s.config.effort==='default'?'medium':s.config.effort,
+   customModel:false,
+  }
+ }
+ const [choice,setChoice]=useState<ModelPickerValue>(initialWorker)
  const [mode,setMode]=useState(run?.mode||'plan'),[error,fail]=useState(''),[sending,send]=useState(false)
  const [project,setProject]=useState(task?.project||run?.project||draft.project||'')
  const [extraProject,setExtraProject]=useState<Project|undefined>(undefined)
@@ -32,18 +85,57 @@ export function Launch({draft,s,close,submit,send:sendProp,onSelectProject}:{dra
  const [consent,agree]=useState(false),[verify,setVerify]=useState(false)
  const locked=!!task||!!run
  const selectedProject=s.projects.find(p=>p.id===project)||(extraProject&&extraProject.id===project?extraProject:undefined)
- const opus=provider==='opus'
- const canVerify=!opus&&mode==='edit'
- const cost=s.runs.filter(r=>r.model===provider&&r.effort===(opus?'medium':effort)&&r.status==='success').map(r=>r.usage.total).filter(Boolean).sort((a,b)=>a-b)
+ const isClaude=choice.provider==='claude'
+ const isCodex=choice.provider==='codex'
+ const modelKind=resolveWorkerModelKind(choice.provider,choice.model||'gemini-helium')
+ const engineEligible=isHeliumEngineRun({model:modelKind,provider:choice.provider,modelId:choice.model})
+ const canVerify=engineEligible&&mode==='edit'
+ const selectedMgr=baseManagers.find(m=>m.provider===choice.provider)
+ const isLegacyOpus=isLegacyOpusLauncher(choice.provider,choice.model,choice.effort)
+ const providerAvailable=engineEligible?s.helium:(isLegacyOpus?s.claude:Boolean(selectedMgr?.available))
+ const customCheck=choice.customModel?validateCustomModelId(choice.model,choice.provider):null
+ const customInvalid=Boolean(customCheck&&!customCheck.ok)
+ const cost=s.runs.filter(r=>runProvider(r)===choice.provider&&runModelId(r)===choice.model&&((r.requestedEffort!==undefined?r.requestedEffort:r.effort)===choice.effort)&&r.status==='success').map(r=>r.usage.total).filter(Boolean).sort((a,b)=>a-b)
  const expected=cost.length?cost[Math.floor(cost.length/2)]:0
  const today=s.runs.filter(r=>new Date(r.start).toDateString()===new Date().toDateString()).reduce((a,r)=>a+r.usage.total,0)
  const over=s.config.budget>0&&today+expected>=s.config.budget
+ const providerName=PROVIDER_LABELS[choice.provider]
+ const dispatchNote=engineEligible
+  ?'Runs via the durable Orkestra engine (minimum effort: Medium).'
+  :isClaude
+   ?'Runs directly via Claude Code (never routed through the Orkestra engine; requires subscription login and per-run consent).'
+   :isCodex
+    ?'Runs directly via Codex CLI with workspace-confined sandbox (never routed through the Orkestra engine).'
+    :'Runs directly via Google Antigravity CLI (non-Helium models are not routed through the Orkestra engine).'
  return <>
  <Dialog title={run?'Retry assignment':'New run'} close={close}><form className="stack" onSubmit={async e=>{
   e.preventDefault();if(sending)return
   if(!project){fail('Select a project or choose a folder on this device.');return}
+  if(customInvalid){fail(customCheck&&!customCheck.ok?customCheck.error:'Enter a valid custom model ID.');return}
+  if(isClaude&&!consent){fail('Authorize your Claude subscription for this run before launching.');return}
   send(true);fail('')
-  try{await submit({...Object.fromEntries(new FormData(e.currentTarget)),action:'launch',project,mode,model:provider,effort:opus?'medium':effort,authorized:opus&&consent,verify:canVerify&&verify,parent:run?.id,taskId:task?.id||s.tasks.find(t=>t.runId===run?.id)?.id})}catch(e){fail(errMsg(e));send(false)}
+  try{
+   const nextMem=choice.model?{...effortMemory,[`${choice.provider}:${choice.model}`]:choice.effort}:effortMemory
+   saveClientModelPrefs({
+    workerDefault:{provider:choice.provider,model:choice.model,effort:choice.effort},
+    workerEffortByModel:nextMem,
+    ...(choice.customModel&&choice.model?{customModels:addCustomModelToMap(savedPrefs.customModels,choice.provider,choice.model)}:{}),
+   })
+   await submit({
+    ...Object.fromEntries(new FormData(e.currentTarget)),
+    action:'launch',
+    project,
+    mode,
+    provider:choice.provider,
+    model:choice.model,
+    effort:choice.effort,
+    customModel:Boolean(choice.customModel),
+    authorized:isClaude&&consent,
+    verify:canVerify&&verify,
+    parent:run?.id,
+    taskId:task?.id||s.tasks.find(t=>t.runId===run?.id)?.id,
+   })
+  }catch(e){fail(errMsg(e));send(false)}
  }}>
  <div className="stack" style={{gap:5}}>
   <div className="spread" style={{gap:8,flexWrap:'wrap'}}>
@@ -59,16 +151,38 @@ export function Launch({draft,s,close,submit,send:sendProp,onSelectProject}:{dra
  </div>
  <label>Assignment<input autoFocus data-autofocus name="name" required maxLength={100} defaultValue={task?.title||run?.name} placeholder="Review the checkout flow"/></label>
  <label>Brief<textarea name="brief" required rows={4} maxLength={8000} placeholder="Describe the goal, files in scope and how to verify the result." defaultValue={task?.description||task?.title||run?.brief}/></label>
- <div className="split"><label>Worker<select value={provider} onChange={e=>{const next=e.target.value as Run['model'];select(next);agree(false);if(next==='opus')setVerify(false)}}><option value="helium">Gemini Helium</option><option disabled={!s.claude} value="opus">Opus 5.5{!s.claude?' (sign in)':''}</option></select></label>
- <label>Effort<select value={opus?'medium':effort} disabled={opus} onChange={e=>setEffort(e.target.value as Run['effort'])}>{['medium','high','xhigh'].map(v=><option value={v} key={v}>{cap(v)}</option>)}</select></label></div>
- <div className="tabs">{(['plan','edit'] as const).map(v=><button type="button" className={v===mode?'picked':''} key={v} onClick={()=>{setMode(v);if(v!=='edit')setVerify(false)}}>{v==='plan'?'Read only':'Allow edits'}</button>)}</div>
- <small>{mode==='edit'?'This allows local file changes. Scope is prompt-enforced. Review the diff afterward. ':'Use a trusted project. '}The brief and accessed files go to {opus?'Claude Code':'Google Antigravity'}. Avoid secrets.</small>
+ <ModelPicker
+  managers={baseManagers}
+  value={choice}
+  effortMemory={effortMemory}
+  idPrefix="launch"
+  testIdPrefix="launch"
+  providerLabel="Worker provider"
+  modelLabel="Worker model"
+  onChange={(next,patch)=>{
+   if(patch){
+    setEffortMemory(prev=>{
+     const merged={...prev,...patch}
+     saveClientModelPrefs({workerEffortByModel:merged})
+     return merged
+    })
+   }
+   if(next.provider!=='claude'||next.model!==choice.model||next.effort!==choice.effort||Boolean(next.customModel)!==Boolean(choice.customModel))agree(false)
+   const nextKind=resolveWorkerModelKind(next.provider,next.model||'gemini-helium')
+   if(!isHeliumEngineRun({model:nextKind,provider:next.provider,modelId:next.model}))setVerify(false)
+   setChoice(next)
+   fail('')
+  }}
+ />
+ <div className="tabs">{(['plan','edit'] as const).map(v=><button type="button" className={v===mode?'picked':''} key={v} onClick={()=>{if(v!==mode)agree(false);setMode(v);if(v!=='edit')setVerify(false)}}>{v==='plan'?'Read only':'Allow edits'}</button>)}</div>
+ <small>{mode==='edit'?'This allows local file changes. Scope is prompt-enforced. Review the diff afterward. ':'Use a trusted project. '}The brief and accessed files go to {providerName}. {dispatchNote} Avoid secrets.</small>
+ {!providerAvailable&&<p className="warn" role="alert">{providerName} worker is unavailable.{selectedMgr?.note?` ${selectedMgr.note}`:''}</p>}
  {canVerify&&<label className="check"><input type="checkbox" checked={verify} onChange={e=>setVerify(e.target.checked)}/>Validate changed JS/JSON syntax after edits (may run one Helium correction using extra quota).</label>}
- {opus&&<label className="check"><input type="checkbox" required checked={consent} onChange={e=>agree(e.target.checked)}/>Authorize my Claude subscription for this run only.</label>}
- {expected>0&&<small>Typical {cap(opus?'medium':effort)} usage · {fmt(expected)} tokens across {cost.length} comparable runs (median)</small>}
+ {isClaude&&<label className="check"><input type="checkbox" required checked={consent} onChange={e=>agree(e.target.checked)}/>Authorize my Claude subscription for this run only (never routed through the engine; subscription sign-in is verified on launch).</label>}
+ {expected>0&&<small>Typical {effortLabel(choice.effort)} usage · {fmt(expected)} tokens across {cost.length} comparable runs (median)</small>}
  {over&&<label className="check warn"><input type="checkbox" required/>Continue despite the daily token warning.</label>}
  {error&&<p className="warn" role="alert">{error}</p>}
- <button type="submit" className="primary full" disabled={sending||!project||!(opus?s.claude:s.helium)}><Play size={16}/>{sending?'Queueing…':'Start worker'}</button>
+ <button type="submit" className="primary full" disabled={sending||!project||!providerAvailable||customInvalid||!choice.model}><Play size={16}/>{sending?'Queueing…':'Start worker'}</button>
  </form></Dialog>
  {choosingFolder&&<DeviceFolderDialog
   send={sendReq}
@@ -84,7 +198,7 @@ export function Launch({draft,s,close,submit,send:sendProp,onSelectProject}:{dra
  />}
  </>
 }
-export function ProjectForm({submit,close,send,onSelected}:{submit?:(v:any)=>Promise<void>;close:()=>void;send:(b:object)=>Promise<any>;onSelected?:(project:SelectedProject)=>void}){
+export function ProjectForm({submit,close,send,onSelected,managers}:{submit?:(v:any)=>Promise<void>;close:()=>void;send:(b:object)=>Promise<any>;onSelected?:(project:SelectedProject)=>void;managers?:readonly Manager[]}){
  const nameId=useId(),errId=useId()
  const mounted=useRef(true)
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[])
@@ -128,6 +242,7 @@ export function ProjectForm({submit,close,send,onSelected}:{submit?:(v:any)=>Pro
        namePlaceholder="Scratch workspace"
        value={config}
        disabled={submitting}
+       managers={managers}
        onChange={next=>{setConfig(next);setErr('')}}
       />
      </div>
@@ -145,11 +260,13 @@ export function ProjectSettingsDialog({
  send,
  close,
  onSaved,
+ managers,
 }:{
  project:ProjectMeta
  send:(b:object)=>Promise<any>
  close:()=>void
  onSaved?:(project:ProjectMeta)=>void
+ managers?:readonly Manager[]
 }){
  const errId=useId()
  const mounted=useRef(true)
@@ -182,6 +299,7 @@ export function ProjectSettingsDialog({
     readOnlyPath={project.path}
     value={config}
     disabled={saving}
+    managers={managers}
     onChange={next=>{setConfig(next);setErr('')}}
    />
    {err&&<p id={errId} className="warn" role="alert">{err}</p>}
@@ -201,10 +319,12 @@ export function Inspector({id,close,s,retry,stop,inspect,compare}:{compare:()=>v
  const original=s.runs.find(a=>a.id===r?.parent)
  const valState=r?.validation?.state||''
  const valPill=/pass|ok|success|clean|valid/i.test(valState)?'success':/fail|error|invalid/i.test(valState)?'failed':''
+ const rProvider=r?PROVIDER_LABELS[runProvider(r)]:''
+ const rModelId=r?runModelId(r):''
  return <Dialog title="Run details" close={close} drawer>{error&&<p className="warn" role="alert">{error}</p>}{r&&<>
- <div className="row"><Provider kind={r.model}/>{model(r)} {cap(r.effort)}<span className={'pill '+r.status}>{statuses[r.status]}</span></div>
+ <div className="row" style={{flexWrap:'wrap'}}><Provider kind={providerIconKind(r)}/>{model(r)} {runEffort(r)}{r.modelSource&&<span className={'mp-badge mp-badge-'+r.modelSource}>{modelSourceBadge(r.modelSource)}</span>}<span className={'pill '+r.status}>{statuses[r.status]}</span></div>
  <h2 className="bigtitle">{label(r)}</h2>
- <p className="quiet">{r.name} · {date(r.start)}, {clock(r.start)} · {r.mode==='plan'?'Read only':'Edit'} · {r.source==='studio'?'Studio':'Imported CLI run'}{r.projectLabel?' · '+r.projectLabel:''}{r.verify?' · Validation requested':''}</p>
+ <p className="quiet">{r.name} · {rProvider} · {rModelId}{r.reportedModel&&r.reportedModel!==rModelId?` (reported: ${r.reportedModel})`:''} · {date(r.start)}, {clock(r.start)} · {r.mode==='plan'?'Read only':'Edit'} · {r.source==='studio'?'Studio':'Imported CLI run'}{r.projectLabel?' · '+r.projectLabel:''}{r.verify?' · Validation requested':''}</p>
  {original&&<button className="textbtn" onClick={()=>inspect(original.id)}><CornerDownRight/>Retry of {original.name} <ArrowUpRight/></button>}
  <div className="facts">{[['Total tokens',fmt(r.usage.total)],['Input',fmt(r.usage.input)],['Output',fmt(r.usage.output)],['Time',time(duration(r,Date.now()))]].map(([k,v])=><div key={k}><small>{k}</small><b>{v}</b></div>)}</div>
  <small>{fmt(r.usage.thinking)} thinking tokens · {fmt(r.usage.cached)} cache reads. Providers count cache usage differently.</small>

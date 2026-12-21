@@ -14,16 +14,23 @@ import {uploadsDirFor,verifiedUploadsDir} from './uploads'
 import {
  MAX_CEO_DECISION,
  MAX_PM_ANSWER,
- TEAM_MODEL_LABELS,
  boundCeoDecision,
  boundPmAnswer,
  formatProjectInstructions,
- oppositeProvider,
  stripClaudeCredentialEnv,
  validateTeamChoice,
  verifyClaudeSubscription,
  type EnvMap,
 } from './team'
+import {
+ buildAgyModelArg,
+ formatModelLabel,
+ isBelowMinHeliumEffort,
+ isEffortValue,
+ normalizeEffortToken,
+ offlineManagers,
+ validateModelEffortSelection,
+} from './models'
 import type {Session,SessionInfo,Manager,Message,MessageAgent,Access,Attachment,Provider,Usage,TeamPlan} from './types'
 
 export type TurnAttachments={items:Attachment[];paths:PromptImage[];uploadDir?:string}
@@ -33,28 +40,35 @@ const skill=join(home,'.agents','skills','orkestra')
 export const enginePath=join(skill,'engine.mjs')
 export const engineCmd=`node "${enginePath}"`
 export const heliumCmd=windows?`node "${join(home,'.local','bin','helium.mjs')}"`:join(home,'.local','bin','helium')
-const efforts4=['low','medium','high','xhigh'],efforts5=[...efforts4,'max']
-
-export function managers():Manager[]{
- return [
-  {provider:'codex',label:'Astra (Codex)',available:!!codex,access:['read','edit','auto'],
-   models:[{id:'gpt-6.3-astra',label:'Astra 6.3',efforts:efforts4}],
-   note:codex?undefined:'Install the ChatGPT desktop app or the Codex CLI and sign in.'},
-  {provider:'claude',label:'Claude (Claude Code)',available:!!claude,access:['read','edit','auto'],
-   models:[{id:'claude-opus-5-5',label:'Opus 5.5',efforts:efforts5},{id:'claude-sonnet-5-5',label:'Sonnet 5.5',efforts:efforts5}],
-   note:claude?undefined:'Install Claude Code and run: claude auth login --claudeai'},
-  {provider:'agy',label:'Gemini (Antigravity)',available:!!agy,access:['read','auto'],
-   models:[{id:'gemini-helium',label:'Gemini Helium',efforts:efforts4},{id:'gemini-4-neon',label:'Gemini Neon',efforts:efforts4},{id:'gemini-4-carbon',label:'Gemini Carbon',efforts:['low','medium','high']}],
-   note:agy?'Antigravity cannot allow only worker commands, so Gemini managers are Read only or Full auto.':'Install Google Antigravity CLI and run: agy login'},
- ]
+export function managers(customModels?:Partial<Record<Provider,string[]>>):Manager[]{
+ return offlineManagers(providerAvailability(),customModels)
 }
 export function providerAvailability():Partial<Record<Provider,boolean>>{
  return {codex:!!codex,claude:!!claude,agy:!!agy}
 }
-export function validChoice(provider:Provider,model:string,effort:string,access?:Access){
- const m=managers().find(m=>m.provider===provider)
- const mm=m?.models.find(x=>x.id===model)
- return !!(m&&m.available&&mm&&mm.efforts.includes(effort)&&(!access||m.access.includes(access)))
+export function validChoice(
+ provider:Provider,
+ model:string,
+ effort:string,
+ access?:Access,
+ options?:{
+  managers?:readonly Manager[]
+  customModel?:boolean
+  savedCustomModels?:Partial<Record<Provider,string[]>>
+  requireAvailable?:boolean
+ },
+){
+ const catalog=options?.managers??managers(options?.savedCustomModels)
+ return validateModelEffortSelection({
+  provider,
+  model,
+  effort,
+  ...(access!==undefined?{access}:{}),
+  customModel:options?.customModel,
+  managers:catalog,
+  savedCustomModels:options?.savedCustomModels,
+  requireAvailable:options?.requireAvailable,
+ }).ok
 }
 
 // Everyday project commands Claude may run in Edit + workers without an approval prompt
@@ -73,11 +87,16 @@ function followupReminder(access:Access,teamMode:boolean):string{
  if(access==='edit')return `Reminder: EDIT + WORKERS — management-only default; delegate via concise Helium engine plan (no polling unless asked; specific feedback to Helium); edits/project commands only if explicitly asked, inside project.\n${opusRule}`
  return `Reminder: FULL AUTO — management-only default; delegate via concise Helium engine plan (no polling unless asked; specific feedback to Helium); stay inside project and worker briefs folder.\n${opusRule}`
 }
-function ceoFollowupReminder(ceoProvider:'codex'|'claude',access:Access):string{
+function teamRoleLabel(provider:Provider,modelId?:string):string{
+ const fallback=provider==='codex'?'gpt-6.3-astra':provider==='claude'?'claude-opus-5-5':'gemini-helium'
+ return formatModelLabel(undefined,provider,modelId||fallback)
+}
+function ceoFollowupReminder(ceoProvider:Provider,ceoModel:string|undefined,access:Access):string{
+ const label=teamRoleLabel(ceoProvider,ceoModel)
  if(access==='read'){
-  return `Reminder: CEO (${TEAM_MODEL_LABELS[ceoProvider]}) READ ONLY — no edits, commands, workers, or proposals; session access is READ ONLY.\nOpus requires explicit user permission in this chat and is never routed through the engine.`
+  return `Reminder: CEO (${label}) READ ONLY — no edits, commands, workers, or proposals; session access is READ ONLY.\nOpus requires explicit user permission in this chat and is never routed through the engine.`
  }
- return `Reminder: CEO (${TEAM_MODEL_LABELS[ceoProvider]}) READ ONLY — no edits, commands, workers, or proposals; PM access is ${access.toUpperCase()}.\nTeam plan does not authorize Opus; Opus requires explicit user permission in this chat and is never routed through the engine.`
+ return `Reminder: CEO (${label}) READ ONLY — no edits, commands, workers, or proposals; PM access is ${access.toUpperCase()}.\nTeam plan does not authorize Opus; Opus requires explicit user permission in this chat and is never routed through the engine.`
 }
 export function contextHashFor(access:Access,instructions?:string,thread?:string,role:'single'|'ceo'|'pm'='single'):string{
  const inst=formatProjectInstructions(instructions)
@@ -140,7 +159,9 @@ function getLastPmAnswer(messages:readonly Message[],beforeIndex:number):string|
 export function buildCeoPrompt(s:Session,dir:string,text:string,first:boolean,lastPmAnswer?:string,images?:readonly PromptImage[]){
  if(!s.team)throw Error('Team configuration required for CEO prompt.')
  const ceoProvider=s.team.ceo
- const pmProvider=oppositeProvider(ceoProvider)
+ const pmProvider=s.provider
+ const ceoLabel=teamRoleLabel(ceoProvider,s.team.ceoModel)
+ const pmLabel=teamRoleLabel(pmProvider,s.model)
  const instBlock=formatProjectInstructions(s.instructions)
  const full=shouldSendFullContext(first,s.ceoThread,s.ceoContextHash,contextHashFor(s.access,s.instructions,s.ceoThread,'ceo'))
  const boundedPm=!first&&lastPmAnswer?boundPmAnswer(lastPmAnswer,MAX_PM_ANSWER):''
@@ -150,7 +171,7 @@ export function buildCeoPrompt(s:Session,dir:string,text:string,first:boolean,la
   boundedPm,
   'LAST_PM_ANSWER>>>',
  ].join('\n'):''
- const roleNote=`You are the CEO (${TEAM_MODEL_LABELS[ceoProvider]} via ${ceoProvider}) in a two-agent Orkestra Studio team, serving as the project decision authority directing the Project Manager (${TEAM_MODEL_LABELS[pmProvider]} via ${pmProvider}) within the user's instructions, access limits, and approval gates.`
+ const roleNote=`You are the CEO (${ceoLabel} via ${ceoProvider}) in a two-agent Orkestra Studio team, serving as the project decision authority directing the Project Manager (${pmLabel} via ${pmProvider}) within the user's instructions, access limits, and approval gates.`
  const hardRules='HARD RULES: READ ONLY — use only built-in read-only tools (Read, Glob, Grep on Claude) to issue a concise, authoritative project decision (scope, constraints, risks, priorities, acceptance criteria). Do NOT edit files, run shell commands, write plan files, spawn subagents, launch workers or jobs, invoke engine.mjs or opus-worker, or output a /dispatch JSON proposal. A Team plan does NOT authorize Opus workers; Opus workers require explicit user permission in this chat and must never go through the engine.'
  if(s.access!=='read'&&isDispatch(text)){
   const request=text.slice(DISPATCH_PREFIX.length).trim()
@@ -170,20 +191,21 @@ export function buildCeoPrompt(s:Session,dir:string,text:string,first:boolean,la
   :`Project Manager access after your decision: ${s.access.toUpperCase()}. You (the CEO) remain strictly READ ONLY.`
  const header=full
   ?`${roleNote} Project folder: ${dir}\n${sessionAccessNote}\n${hardRules}`
-  :ceoFollowupReminder(ceoProvider,s.access)
+  :ceoFollowupReminder(ceoProvider,s.team.ceoModel,s.access)
  return appendImagePrompt([header,full?instBlock:'',lastPmBlock,'Keep your decision concise and directive for the Project Manager.',`User message:\n${text}`].filter(Boolean).join('\n\n'),images,ceoProvider)
 }
 
 export function buildPmPrompt(s:Session,dir:string,briefs:string,text:string,first:boolean,ceoDecision:string,skillDir=skill,images?:readonly PromptImage[]){
  if(!s.team)throw Error('Team configuration required for PM prompt.')
  const ceoProvider=s.team.ceo
- const pmProvider=oppositeProvider(ceoProvider)
+ const pmProvider=s.provider
+ const ceoLabel=teamRoleLabel(ceoProvider,s.team.ceoModel)
  const boundedCeo=boundCeoDecision(ceoDecision,MAX_CEO_DECISION)
  const instBlock=formatProjectInstructions(s.instructions)
  const full=shouldSendFullContext(first,s.thread,s.contextHash,contextHashFor(s.access,s.instructions,s.thread,'pm'))
  const teamNote='Team mode note: A Team plan does NOT imply extra authorization for Opus workers. Opus workers require explicit user permission in this chat and must never be routed through the engine.'
  const ceoBlock=[
-  `CEO decision (authoritative project direction from ${TEAM_MODEL_LABELS[ceoProvider]} via ${ceoProvider}; follow this direction unless blocked or constrained by the user's instructions, access limits, Opus worker permissions, or user approval gates. If blocked or in conflict with any constraint, do NOT silently ignore or override it — report the specific issue clearly.):`,
+  `CEO decision (authoritative project direction from ${ceoLabel} via ${ceoProvider}; follow this direction unless blocked or constrained by the user's instructions, access limits, Opus worker permissions, or user approval gates. If blocked or in conflict with any constraint, do NOT silently ignore or override it — report the specific issue clearly.):`,
   '<<<CEO_DECISION',
   boundedCeo,
   'CEO_DECISION>>>',
@@ -253,6 +275,8 @@ export type TurnDeps={
  verifyClaudeAuth?:(claudePath:string,env:NodeJS.ProcessEnv,signal:AbortSignal)=>Promise<{ok:true}|{ok:false;error:string}>
  verifyProjectDir?:(dir:string)=>Promise<void>|void
  available?:Partial<Record<Provider,boolean>>
+ managers?:readonly Manager[]
+ savedCustomModels?:Partial<Record<Provider,string[]>>
  binaries?:Partial<Record<Provider,string>>
  env?:EnvMap
  skillDir?:string
@@ -293,9 +317,11 @@ type RoleCommandSpec={
 }
 export function commandForRole(spec:RoleCommandSpec):{cmd:string;args:string[];stdin?:string;streamInput?:boolean;env?:Record<string,string>;newThread?:string}{
  const access:Access=spec.role==='ceo'?'read':spec.access
+ const normEffort=normalizeEffortToken(spec.effort)
  if(spec.provider==='claude'){
   const assignedThread=spec.thread||randomUUID()
   const threadArgs=spec.thread?['--resume',spec.thread]:['--session-id',assignedThread]
+  const effortArgs=normEffort?['--effort',normEffort]:[]
   if(spec.role==='ceo'){
    return {
     cmd:spec.bin,
@@ -307,7 +333,7 @@ export function commandForRole(spec:RoleCommandSpec):{cmd:string;args:string[];s
      '--output-format','stream-json',
      '--verbose',
      '--model',spec.model,
-     '--effort',spec.effort,
+     ...effortArgs,
      ...threadArgs,
      '--disable-slash-commands',
      '--strict-mcp-config',
@@ -334,7 +360,7 @@ export function commandForRole(spec:RoleCommandSpec):{cmd:string;args:string[];s
    cmd:spec.bin,
    stdin:streamInput?formatStreamJsonUserMessage(spec.prompt):spec.prompt,
    ...(streamInput?{streamInput:true}:{}),
-   args:[...teamFlags,'-p',...(streamInput?['--input-format','stream-json']:[]),'--output-format','stream-json','--verbose','--model',spec.model,'--effort',spec.effort,...threadArgs,'--add-dir',spec.briefs,spec.skillDir,...(spec.uploadDir?['--add-dir',spec.uploadDir]:[]),...perm],
+   args:[...teamFlags,'-p',...(streamInput?['--input-format','stream-json']:[]),'--output-format','stream-json','--verbose','--model',spec.model,...effortArgs,...threadArgs,'--add-dir',spec.briefs,spec.skillDir,...(spec.uploadDir?['--add-dir',spec.uploadDir]:[]),...perm],
    env:{BASH_DEFAULT_TIMEOUT_MS:'1800000',BASH_MAX_TIMEOUT_MS:'3600000'},
    ...(spec.thread?{}:{newThread:assignedThread}),
   }
@@ -346,11 +372,19 @@ export function commandForRole(spec:RoleCommandSpec):{cmd:string;args:string[];s
    :access==='edit'
     ?['-c','sandbox_mode="workspace-write"','-c','sandbox_workspace_write.network_access=true','-c','sandbox_workspace_write.writable_roots='+JSON.stringify(roots)]
     :['--dangerously-bypass-approvals-and-sandbox']
-  const common=['--json','--skip-git-repo-check','-m',spec.model,'-c',`model_reasoning_effort="${spec.effort}"`,'-c','approval_policy="never"',...sandbox]
+  if(normEffort&&!isEffortValue(normEffort)){
+   throw Error(`Unsupported Codex effort "${spec.effort}".`)
+  }
+  const effortArgs=normEffort?['-c',`model_reasoning_effort="${normEffort}"`]:[]
+  const common=['--json','--skip-git-repo-check','-m',spec.model,...effortArgs,'-c','approval_policy="never"',...sandbox]
   return {cmd:spec.bin,stdin:spec.prompt,args:spec.thread?['exec','resume',spec.thread,...common,'-']:['exec','-C',spec.dir,...common,'-']}
  }
+ if(isBelowMinHeliumEffort(spec.model,normEffort)){
+  throw Error('Helium minimum effort is Medium. Low effort is not allowed.')
+ }
+ const agyModel=buildAgyModelArg(spec.model,normEffort)
  const mode=access==='read'?['--mode','plan']:['--mode','accept-edits','--dangerously-skip-permissions','--sandbox']
- return {cmd:spec.bin,args:['-p',spec.prompt,'--model',`${spec.model}-${spec.effort}`,'--output-format','stream-json','--add-dir',spec.briefs,'--add-dir',spec.skillDir,...mode,...(spec.thread?['--conversation',spec.thread]:[])]}
+ return {cmd:spec.bin,args:['-p',spec.prompt,'--model',agyModel,'--output-format','stream-json','--add-dir',spec.briefs,'--add-dir',spec.skillDir,...mode,...(spec.thread?['--conversation',spec.thread]:[])]}
 }
 
 const short=(v:unknown,n=160)=>{const t=String(v??'').replace(/\s+/g,' ').trim();return t.length>n?t.slice(0,n-1)+'…':t}
@@ -773,7 +807,12 @@ export async function turn(
  const avail=deps?.available??providerAvailability()
  let teamCheck:Extract<ReturnType<typeof validateTeamChoice>,{ok:true}>|undefined
  if(s.team!==undefined){
-  const checkRes=validateTeamChoice(s.team,s.provider,s.model,s.effort,s.access,avail)
+  const checkRes=validateTeamChoice(s.team,s.provider,s.model,s.effort,s.access,avail,{
+   ...(deps?.managers?{managers:deps.managers}:{}),
+   ...(deps?.savedCustomModels?{savedCustomModels:deps.savedCustomModels}:{}),
+   customModel:Boolean(s.team.ceoModel),
+   ceoCustomModel:Boolean(s.team.ceoModel),
+  })
   if(!checkRes.ok)throw new PreClaimError(checkRes.error)
   teamCheck=checkRes
  }
@@ -924,22 +963,24 @@ export async function turn(
    return outcome
   }
 
-  // Team mode: verify Claude subscription-only auth before launching either role.
-  const ceoProvider=teamCheck.team.ceo
+  // Team mode: verify Claude subscription-only auth before launching either role whenever Claude is used.
+  const ceoProvider=teamCheck.ceoProvider
   const pmProvider=teamCheck.pmProvider
+  const usesClaude=ceoProvider==='claude'||pmProvider==='claude'
   const claudeAgent:MessageAgent=ceoProvider==='claude'?'ceo':'pm'
-  const claudeBin=resolveBinary('claude',deps)
   const ceoBin=resolveBinary(ceoProvider,deps)
   const pmBin=resolveBinary(pmProvider,deps)
   if(!ceoBin){pushErr(`CEO provider (${ceoProvider}) is unavailable.`,'ceo');return outcome}
   if(!pmBin){pushErr(`Project Manager provider (${pmProvider}) is unavailable.`,'pm');return outcome}
-  if(!claudeBin){pushErr('Claude Code is unavailable. Team mode does not substitute or downgrade roles.',claudeAgent);return outcome}
-
-  const verifyAuth=deps?.verifyClaudeAuth??((path:string,env:NodeJS.ProcessEnv,signal:AbortSignal)=>verifyClaudeSubscription({claudePath:path,env,signal}))
-  const authRes=await verifyAuth(claudeBin,buildManagerEnv(stripClaudeCredentialEnv(sourceEnv),'claude','read'),abort.signal)
-  if(cancelled){pushStop('ceo');return outcome}
-  if(!authRes.ok){pushErr(authRes.error,claudeAgent);return outcome}
-  if(cancelled){pushStop('ceo');return outcome}
+  if(usesClaude){
+   const claudeBin=resolveBinary('claude',deps)
+   if(!claudeBin){pushErr('Claude Code is unavailable. Team mode does not substitute or downgrade roles.',claudeAgent);return outcome}
+   const verifyAuth=deps?.verifyClaudeAuth??((path:string,env:NodeJS.ProcessEnv,signal:AbortSignal)=>verifyClaudeSubscription({claudePath:path,env,signal}))
+   const authRes=await verifyAuth(claudeBin,buildManagerEnv(stripClaudeCredentialEnv(sourceEnv),'claude','read'),abort.signal)
+   if(cancelled){pushStop('ceo');return outcome}
+   if(!authRes.ok){pushErr(authRes.error,claudeAgent);return outcome}
+   if(cancelled){pushStop('ceo');return outcome}
+  }
 
   // Phase 1: CEO (always read-only).
   s.phase='ceo'
@@ -955,8 +996,8 @@ export async function turn(
    spec:{
     role:'ceo',
     provider:ceoProvider,
-    model:ceoProvider==='codex'?'gpt-6.3-astra':'claude-opus-5-5',
-    effort:teamCheck.team.ceoEffort,
+    model:teamCheck.ceoModel,
+    effort:teamCheck.ceoEffort,
     access:'read',
     thread:s.ceoThread,
     dir,
@@ -1101,7 +1142,7 @@ export function newSession(
   status:'idle',
   created:t,
   updated:t,
-  ...(b.team?{team:{ceo:b.team.ceo,ceoEffort:b.team.ceoEffort}}:{}),
+  ...(b.team?{team:{ceo:b.team.ceo,ceoEffort:b.team.ceoEffort,...(b.team.ceoModel?{ceoModel:b.team.ceoModel}:{})}}:{}),
   ...(b.instructions?{instructions:b.instructions}:{}),
   usage:empty(),
   messages:[],

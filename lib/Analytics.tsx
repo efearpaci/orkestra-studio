@@ -78,12 +78,20 @@ const TERMINAL_STATUSES = new Set<Status>([
 const MODEL_ORDER: Record<Model, number> = {
   helium: 0,
   opus: 1,
+  codex: 2,
+  claude: 3,
+  google: 4,
 };
 
 const EFFORT_ORDER: Record<Effort, number> = {
-  low: -1, medium: 0,
+  default: -4,
+  none: -3,
+  minimal: -2,
+  low: -1,
+  medium: 0,
   high: 1,
   xhigh: 2,
+  max: 3,
 };
 
 const SERIES_COLORS = {
@@ -994,7 +1002,11 @@ function fmtDateTime(ms: number): string {
 }
 
 function fmtModelLabel(model: Model): string {
-  return model === 'helium' ? 'Helium' : 'Opus';
+  if (model === 'helium') return 'Helium';
+  if (model === 'opus') return 'Opus';
+  if (model === 'codex') return 'Codex';
+  if (model === 'claude') return 'Claude';
+  return 'Google';
 }
 
 function startOfHour(ms: number): number {

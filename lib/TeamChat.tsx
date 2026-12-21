@@ -13,25 +13,43 @@ import type {
  Manager,
  ManagerModel,
  MessageAgent,
+ ModelEffortMemory,
  Project,
  ProjectDefaultCeo,
+ Provider as ProviderId,
+ RoleDefault,
  SessionPhase,
  TeamPlan,
+ TeamRoleDefaults,
 } from './types'
 import {accessLabel,cap,clock,managerKind} from './view'
+import {
+ PROVIDER_LABELS,
+ effortLabel,
+ formatModelLabel,
+ isProvider,
+ validateModelEffortSelection,
+} from './models'
+import {ModelPicker,type ModelPickerValue} from './ModelPicker'
 import {Provider} from './Timeline'
 
 export type TeamProvider=ProjectDefaultCeo
-export type TeamEffort=TeamPlan['ceoEffort']
+export type TeamEffort=string
 export type TeamPhase=SessionPhase
 export type TeamAgent=MessageAgent
 export type {TeamPlan}
 
 export type TeamRoleMeta={
- provider:TeamProvider
+ provider:ProviderId
  providerLabel:string
  model:string
  modelLabel:string
+}
+
+export type TeamPmOverride={
+ provider:ProviderId
+ model:string
+ customModel?:boolean
 }
 
 export type TeamAvailability={
@@ -47,10 +65,10 @@ export type TeamAvailability={
  ceoEffortSupported:boolean
  pmEffortSupported:boolean
  issues:string[]
- missingProviders:TeamProvider[]
+ missingProviders:ProviderId[]
 }
 
-export const TEAM_EFFORTS:readonly TeamEffort[]=['high','xhigh']
+export const TEAM_EFFORTS:readonly ('high'|'xhigh')[]=['high','xhigh']
 
 export const TEAM_MODELS:Record<TeamProvider,TeamRoleMeta>={
  codex:{
@@ -73,7 +91,7 @@ export function isTeamProvider(v:unknown):v is TeamProvider{
  return v==='codex'||v==='claude'
 }
 
-export function isTeamEffort(v:unknown):v is TeamEffort{
+export function isTeamEffort(v:unknown):v is 'high'|'xhigh'{
  return v==='high'||v==='xhigh'
 }
 
@@ -81,13 +99,22 @@ export function oppositeProvider(p:TeamProvider):TeamProvider{
  return p==='codex'?'claude':'codex'
 }
 
-export function normalizeTeamEffort(v:unknown):TeamEffort{
+export function normalizeTeamEffort(v:unknown):'high'|'xhigh'{
  return v==='xhigh'?'xhigh':'high'
 }
 
 export function normalizeTeamPlan(raw:unknown):TeamPlan|null{
  if(!raw||typeof raw!=='object')return null
- const obj=raw as {ceo?:unknown;ceoEffort?:unknown}
+ const obj=raw as {ceo?:unknown;ceoEffort?:unknown;ceoModel?:unknown}
+ if(typeof obj.ceoModel==='string'&&obj.ceoModel.trim()){
+  if(!isProvider(obj.ceo))return null
+  const ef=typeof obj.ceoEffort==='string'?(obj.ceoEffort.trim().toLowerCase()==='default'?'':obj.ceoEffort.trim().toLowerCase()):'high'
+  return {
+   ceo:obj.ceo,
+   ceoEffort:ef,
+   ceoModel:obj.ceoModel.trim(),
+  }
+ }
  if(!isTeamProvider(obj.ceo))return null
  return {
   ceo:obj.ceo,
@@ -95,31 +122,107 @@ export function normalizeTeamPlan(raw:unknown):TeamPlan|null{
  }
 }
 
-export function getTeamRoles(plan:TeamPlan):{ceo:TeamRoleMeta;pm:TeamRoleMeta}{
- return {
-  ceo:TEAM_MODELS[plan.ceo],
-  pm:TEAM_MODELS[oppositeProvider(plan.ceo)],
+export function getTeamRoles(
+ plan:TeamPlan,
+ pmOverride?:{provider?:ProviderId;model?:string},
+ managers?:readonly Manager[],
+):{ceo:TeamRoleMeta;pm:TeamRoleMeta}{
+ const legacyCeo=isTeamProvider(plan.ceo)?TEAM_MODELS[plan.ceo]:undefined
+ const ceoModel=plan.ceoModel!==undefined?plan.ceoModel:(legacyCeo?.model||'gemini-helium')
+ const ceoMeta:TeamRoleMeta={
+  provider:plan.ceo,
+  providerLabel:PROVIDER_LABELS[plan.ceo],
+  model:ceoModel,
+  modelLabel:formatModelLabel(managers,plan.ceo,ceoModel),
  }
+ const fallbackPmProvider:ProviderId=isTeamProvider(plan.ceo)?oppositeProvider(plan.ceo):'codex'
+ const pmProvider:ProviderId=pmOverride?.provider&&isProvider(pmOverride.provider)?pmOverride.provider:fallbackPmProvider
+ const legacyPm=isTeamProvider(pmProvider)?TEAM_MODELS[pmProvider]:undefined
+ const pmModel=pmOverride?.model||legacyPm?.model||'gemini-helium'
+ const pmMeta:TeamRoleMeta={
+  provider:pmProvider,
+  providerLabel:PROVIDER_LABELS[pmProvider],
+  model:pmModel,
+  modelLabel:formatModelLabel(managers,pmProvider,pmModel),
+ }
+ return {ceo:ceoMeta,pm:pmMeta}
 }
 
-export function readProjectDefaults(proj?:Project):{defaultCeo?:TeamProvider;defaultAccess?:'read'|'edit'}{
+export function readProjectDefaults(proj?:Project):{
+ defaultCeo?:TeamProvider
+ defaultAccess?:'read'|'edit'
+ defaultManager?:RoleDefault
+ defaultTeam?:TeamRoleDefaults
+}{
  if(!proj)return {}
- const out:{defaultCeo?:TeamProvider;defaultAccess?:'read'|'edit'}={}
+ const out:{defaultCeo?:TeamProvider;defaultAccess?:'read'|'edit';defaultManager?:RoleDefault;defaultTeam?:TeamRoleDefaults}={}
  if(isTeamProvider(proj.defaultCeo))out.defaultCeo=proj.defaultCeo
  if(proj.defaultAccess==='read'||proj.defaultAccess==='edit')out.defaultAccess=proj.defaultAccess
+ if(proj.defaultManager)out.defaultManager=proj.defaultManager
+ if(proj.defaultTeam)out.defaultTeam=proj.defaultTeam
  return out
 }
 
 export function resolveTeamAvailability(
  managers:Manager[],
  plan:TeamPlan,
- pmEffort:TeamEffort,
+ pmEffort:string,
+ pmOverride?:TeamPmOverride,
+ options?:{ceoCustomModel?:boolean;savedCustomModels?:Partial<Record<ProviderId,string[]>>},
 ):TeamAvailability{
- const {ceo:ceoMeta,pm:pmMeta}=getTeamRoles(plan)
+ const isExplicit=Boolean(plan.ceoModel||pmOverride)
+ const {ceo:ceoMeta,pm:pmMeta}=getTeamRoles(plan,pmOverride,managers)
  const ceoManager=managers.find(m=>m.provider===ceoMeta.provider)
  const pmManager=managers.find(m=>m.provider===pmMeta.provider)
  const ceoModelObj=ceoManager?.models.find(m=>m.id===ceoMeta.model)
  const pmModelObj=pmManager?.models.find(m=>m.id===pmMeta.model)
+
+ if(isExplicit){
+  const ceoVal=validateModelEffortSelection({
+   provider:ceoMeta.provider,
+   model:ceoMeta.model,
+   effort:plan.ceoEffort,
+   access:'read',
+   customModel:Boolean(options?.ceoCustomModel),
+   managers,
+   savedCustomModels:options?.savedCustomModels,
+   requireAvailable:true,
+  })
+  const pmVal=validateModelEffortSelection({
+   provider:pmMeta.provider,
+   model:pmMeta.model,
+   effort:pmEffort,
+   customModel:Boolean(pmOverride?.customModel),
+   managers,
+   savedCustomModels:options?.savedCustomModels,
+   requireAvailable:true,
+  })
+  const issues:string[]=[]
+  const missingProviders:ProviderId[]=[]
+  if(!ceoVal.ok){
+   if(!ceoManager?.available)missingProviders.push(ceoMeta.provider)
+   issues.push(`CEO ${ceoMeta.providerLabel}: ${ceoVal.error}`)
+  }
+  if(!pmVal.ok){
+   if(!pmManager?.available)missingProviders.push(pmMeta.provider)
+   issues.push(`PM ${pmMeta.providerLabel}: ${pmVal.error}`)
+  }
+  return {
+   ready:ceoVal.ok&&pmVal.ok,
+   ceoReady:ceoVal.ok,
+   pmReady:pmVal.ok,
+   ceoMeta,
+   pmMeta,
+   ceoManager,
+   pmManager,
+   ceoModelObj:ceoVal.ok?ceoVal.modelObj:ceoModelObj,
+   pmModelObj:pmVal.ok?pmVal.modelObj:pmModelObj,
+   ceoEffortSupported:ceoVal.ok,
+   pmEffortSupported:pmVal.ok,
+   issues,
+   missingProviders,
+  }
+ }
 
  const ceoEffortSupported=!ceoModelObj||!ceoModelObj.efforts.length||ceoModelObj.efforts.includes(plan.ceoEffort)
  const pmEffortSupported=!pmModelObj||!pmModelObj.efforts.length||pmModelObj.efforts.includes(pmEffort)
@@ -128,7 +231,7 @@ export function resolveTeamAvailability(
  const pmHasAnyTeamEffort=!pmModelObj||!pmModelObj.efforts.length||pmModelObj.efforts.some(e=>e==='high'||e==='xhigh')
 
  const issues:string[]=[]
- const missingProviders:TeamProvider[]=[]
+ const missingProviders:ProviderId[]=[]
 
  if(!ceoManager||!ceoManager.available){
   missingProviders.push(ceoMeta.provider)
@@ -182,16 +285,32 @@ export function resolveTeamAvailability(
  }
 }
 
-export function teamPhaseLabel(phase:TeamPhase|undefined,plan:TeamPlan):string{
- const {ceo,pm}=getTeamRoles(plan)
+export function teamPhaseLabel(
+ phase:TeamPhase|undefined,
+ plan:TeamPlan,
+ pmOverride?:{provider?:ProviderId;model?:string},
+ managers?:readonly Manager[],
+):string{
+ const {ceo,pm}=getTeamRoles(plan,pmOverride,managers)
  if(phase==='ceo')return `${ceo.providerLabel} (${ceo.modelLabel}) is deciding…`
  if(phase==='pm')return `${pm.providerLabel} (${pm.modelLabel}) is managing…`
  return 'Team working…'
 }
 
-export function teamButtonSummary(plan:TeamPlan):string{
- const {ceo,pm}=getTeamRoles(plan)
+export function teamButtonSummary(
+ plan:TeamPlan,
+ pmOverride?:{provider?:ProviderId;model?:string},
+ managers?:readonly Manager[],
+):string{
+ const {ceo,pm}=getTeamRoles(plan,pmOverride,managers)
  return `Team · ${ceo.providerLabel} → ${pm.providerLabel}`
+}
+
+function teamQuotaCopy(ceoProviderLabel:string,pmProviderLabel:string):string{
+ if(ceoProviderLabel===pmProviderLabel){
+  return `Both roles use ${ceoProviderLabel} and consume its quota on each request.`
+ }
+ return `Both ${ceoProviderLabel} and ${pmProviderLabel} receive each request and use quota.`
 }
 
 export function TeamModeSwitch({
@@ -234,18 +353,31 @@ export function TeamPopoverForm({
  onSwap,
  onChangeCeoEffort,
  onChangePmEffort,
+ managers,
+ effortMemory,
+ ceoCustomModel,
+ pmCustomModel,
+ onChangeCeoRole,
+ onChangePmRole,
 }:{
  plan:TeamPlan
- pmEffort:TeamEffort
+ pmEffort:string
  access:Access
  ceoEffortId:string
  pmEffortId:string
  availability:TeamAvailability
  onSwap:()=>void
- onChangeCeoEffort:(next:TeamEffort)=>void
- onChangePmEffort:(next:TeamEffort)=>void
+ onChangeCeoEffort:(next:'high'|'xhigh')=>void
+ onChangePmEffort:(next:'high'|'xhigh')=>void
+ managers?:readonly Manager[]
+ effortMemory?:ModelEffortMemory
+ ceoCustomModel?:boolean
+ pmCustomModel?:boolean
+ onChangeCeoRole?:(next:ModelPickerValue,memoryPatch?:ModelEffortMemory)=>void
+ onChangePmRole?:(next:ModelPickerValue,memoryPatch?:ModelEffortMemory)=>void
 }){
  const {ceoMeta,pmMeta}=availability
+ const fullMode=Boolean(managers&&onChangeCeoRole&&onChangePmRole)
  return <div className="team-pop-form">
   <div className="team-pop-roles">
    <div className={'team-pop-role'+(!availability.ceoReady?' is-unavailable':'')}>
@@ -253,24 +385,35 @@ export function TeamPopoverForm({
      <span className="team-role-tag team-role-ceo">CEO</span>
      <span className="team-role-perm"><Eye size={11} aria-hidden="true"/>Read-only</span>
     </div>
-    <div className="team-pop-role-model">
-     <Provider kind={managerKind(ceoMeta.provider)}/>
-     <span className="team-pop-role-copy">
-      <b>{ceoMeta.modelLabel}</b>
-      <small>{ceoMeta.providerLabel}{!availability.ceoReady?' · unavailable':''}</small>
-     </span>
-    </div>
-    <label className="team-pop-effort" htmlFor={ceoEffortId}>
-     <span>Effort</span>
-     <select
-      id={ceoEffortId}
-      data-testid="team-ceo-effort"
-      value={plan.ceoEffort}
-      onChange={e=>onChangeCeoEffort(normalizeTeamEffort(e.target.value))}
-     >
-      {TEAM_EFFORTS.map(ef=><option key={ef} value={ef}>{cap(ef)}</option>)}
-     </select>
-    </label>
+    {fullMode?<ModelPicker
+     managers={managers!}
+     value={{provider:ceoMeta.provider,model:ceoMeta.model,effort:plan.ceoEffort,customModel:ceoCustomModel}}
+     effortMemory={effortMemory}
+     onChange={onChangeCeoRole!}
+     compact
+     idPrefix={ceoEffortId}
+     testIdPrefix="team-ceo"
+     showDiscoveryNote={!availability.ceoReady}
+    />:<>
+     <div className="team-pop-role-model">
+      <Provider kind={managerKind(ceoMeta.provider)}/>
+      <span className="team-pop-role-copy">
+       <b>{ceoMeta.modelLabel}</b>
+       <small>{ceoMeta.providerLabel}{!availability.ceoReady?' · unavailable':''}</small>
+      </span>
+     </div>
+     <label className="team-pop-effort" htmlFor={ceoEffortId}>
+      <span>Effort</span>
+      <select
+       id={ceoEffortId}
+       data-testid="team-ceo-effort"
+       value={plan.ceoEffort}
+       onChange={e=>onChangeCeoEffort(normalizeTeamEffort(e.target.value))}
+      >
+       {TEAM_EFFORTS.map(ef=><option key={ef} value={ef}>{cap(ef)}</option>)}
+      </select>
+     </label>
+    </>}
    </div>
 
    <div className="team-pop-swap-row">
@@ -294,24 +437,35 @@ export function TeamPopoverForm({
       {accessLabel[access]}
      </span>
     </div>
-    <div className="team-pop-role-model">
-     <Provider kind={managerKind(pmMeta.provider)}/>
-     <span className="team-pop-role-copy">
-      <b>{pmMeta.modelLabel}</b>
-      <small>{pmMeta.providerLabel}{!availability.pmReady?' · unavailable':''}</small>
-     </span>
-    </div>
-    <label className="team-pop-effort" htmlFor={pmEffortId}>
-     <span>Effort</span>
-     <select
-      id={pmEffortId}
-      data-testid="team-pm-effort"
-      value={pmEffort}
-      onChange={e=>onChangePmEffort(normalizeTeamEffort(e.target.value))}
-     >
-      {TEAM_EFFORTS.map(ef=><option key={ef} value={ef}>{cap(ef)}</option>)}
-     </select>
-    </label>
+    {fullMode?<ModelPicker
+     managers={managers!}
+     value={{provider:pmMeta.provider,model:pmMeta.model,effort:pmEffort,customModel:pmCustomModel}}
+     effortMemory={effortMemory}
+     onChange={onChangePmRole!}
+     compact
+     idPrefix={pmEffortId}
+     testIdPrefix="team-pm"
+     showDiscoveryNote={!availability.pmReady}
+    />:<>
+     <div className="team-pop-role-model">
+      <Provider kind={managerKind(pmMeta.provider)}/>
+      <span className="team-pop-role-copy">
+       <b>{pmMeta.modelLabel}</b>
+       <small>{pmMeta.providerLabel}{!availability.pmReady?' · unavailable':''}</small>
+      </span>
+     </div>
+     <label className="team-pop-effort" htmlFor={pmEffortId}>
+      <span>Effort</span>
+      <select
+       id={pmEffortId}
+       data-testid="team-pm-effort"
+       value={pmEffort}
+       onChange={e=>onChangePmEffort(normalizeTeamEffort(e.target.value))}
+      >
+       {TEAM_EFFORTS.map(ef=><option key={ef} value={ef}>{cap(ef)}</option>)}
+      </select>
+     </label>
+    </>}
    </div>
   </div>
 
@@ -319,7 +473,7 @@ export function TeamPopoverForm({
    Access controls the Project Manager. The CEO is always read-only.
   </p>
   <p className="team-pop-quota">
-   Both {ceoMeta.providerLabel} and {pmMeta.providerLabel} receive each request and use quota.
+   {teamQuotaCopy(ceoMeta.providerLabel,pmMeta.providerLabel)}
   </p>
  </div>
 }
@@ -334,7 +488,7 @@ export function TeamSetupStrip({
  onConfigure,
 }:{
  plan:TeamPlan
- pmEffort:TeamEffort
+ pmEffort:string
  access:Access
  availability:TeamAvailability
  onSwap:()=>void
@@ -347,13 +501,13 @@ export function TeamSetupStrip({
    <button
     type="button"
     className={'team-strip-chip'+(!availability.ceoReady?' is-unavailable':'')}
-    title="Configure CEO effort"
+    title="Configure CEO model and effort"
     onClick={onConfigure}
    >
     <Provider kind={managerKind(ceoMeta.provider)}/>
     <span className="team-role-tag team-role-ceo">CEO</span>
     <span className="team-strip-name">{ceoMeta.modelLabel}</span>
-    <span className="team-strip-meta">{cap(plan.ceoEffort)} · Read-only</span>
+    <span className="team-strip-meta">{effortLabel(plan.ceoEffort)} · Read-only</span>
    </button>
 
    <button
@@ -371,13 +525,13 @@ export function TeamSetupStrip({
    <button
     type="button"
     className={'team-strip-chip'+(!availability.pmReady?' is-unavailable':'')}
-    title="Configure PM effort"
+    title="Configure PM model and effort"
     onClick={onConfigure}
    >
     <Provider kind={managerKind(pmMeta.provider)}/>
     <span className="team-role-tag team-role-pm">PM</span>
     <span className="team-strip-name">{pmMeta.modelLabel}</span>
-    <span className="team-strip-meta">{cap(pmEffort)} · {accessLabel[access]}</span>
+    <span className="team-strip-meta">{effortLabel(pmEffort)} · {accessLabel[access]}</span>
    </button>
 
    <button
@@ -391,7 +545,7 @@ export function TeamSetupStrip({
    </button>
   </div>
   <p className="team-strip-quota" data-testid="team-quota-notice">
-   Both {ceoMeta.providerLabel} and {pmMeta.providerLabel} see your message and use quota. Access applies to the PM, and the CEO stays read-only.
+   {teamQuotaCopy(ceoMeta.providerLabel,pmMeta.providerLabel)} Access applies to the PM, and the CEO stays read-only.
   </p>
  </div>
 }
@@ -400,26 +554,32 @@ export function TeamLockedPopover({
  plan,
  pmEffort,
  access,
+ pmProvider,
+ pmModel,
+ managers,
 }:{
  plan:TeamPlan
- pmEffort:TeamEffort
+ pmEffort:string
  access:Access
+ pmProvider?:ProviderId
+ pmModel?:string
+ managers?:readonly Manager[]
 }){
- const {ceo,pm}=getTeamRoles(plan)
+ const {ceo,pm}=getTeamRoles(plan,pmProvider||pmModel?{provider:pmProvider,model:pmModel}:undefined,managers)
  return <div className="team-locked-pop" data-testid="chat-team-locked-model">
   <div className="composer-pop-head">Team plan (fixed)</div>
   <div className="team-locked-row">
    <Provider kind={managerKind(ceo.provider)}/>
    <span className="team-pop-role-copy">
     <b><span className="team-role-tag team-role-ceo">CEO</span> {ceo.modelLabel}</b>
-    <small>{ceo.providerLabel} · {cap(plan.ceoEffort)} · Read-only</small>
+    <small>{ceo.providerLabel} · {effortLabel(plan.ceoEffort)} · Read-only</small>
    </span>
   </div>
   <div className="team-locked-row">
    <Provider kind={managerKind(pm.provider)}/>
    <span className="team-pop-role-copy">
     <b><span className="team-role-tag team-role-pm">PM</span> {pm.modelLabel}</b>
-    <small>{pm.providerLabel} · {cap(pmEffort)} · {accessLabel[access]}</small>
+    <small>{pm.providerLabel} · {effortLabel(pmEffort)} · {accessLabel[access]}</small>
    </span>
   </div>
   <p className="team-pop-note">
@@ -434,14 +594,20 @@ export function TeamThreadHeader({
  access,
  status,
  phase,
+ pmProvider,
+ pmModel,
+ managers,
 }:{
  plan:TeamPlan
- pmEffort:TeamEffort
+ pmEffort:string
  access:Access
  status:'idle'|'running'|'failed'|undefined
  phase?:TeamPhase
+ pmProvider?:ProviderId
+ pmModel?:string
+ managers?:readonly Manager[]
 }){
- const {ceo,pm}=getTeamRoles(plan)
+ const {ceo,pm}=getTeamRoles(plan,pmProvider||pmModel?{provider:pmProvider,model:pmModel}:undefined,managers)
  const ceoActive=status==='running'&&phase==='ceo'
  const pmActive=status==='running'&&phase==='pm'
  return <section
@@ -454,7 +620,7 @@ export function TeamThreadHeader({
     <Provider kind={managerKind(ceo.provider)}/>
     <span className="team-role-tag team-role-ceo">CEO</span>
     <b>{ceo.modelLabel}</b>
-    <small>{cap(plan.ceoEffort)} · Read-only</small>
+    <small>{effortLabel(plan.ceoEffort)} · Read-only</small>
     {ceoActive&&<span className="chat-team-phase-dot" aria-label="Deciding"/>}
    </span>
    <span className="chat-team-arrow" aria-hidden="true">→</span>
@@ -462,7 +628,7 @@ export function TeamThreadHeader({
     <Provider kind={managerKind(pm.provider)}/>
     <span className="team-role-tag team-role-pm">PM</span>
     <b>{pm.modelLabel}</b>
-    <small>{cap(pmEffort)} · {accessLabel[access]}</small>
+    <small>{effortLabel(pmEffort)} · {accessLabel[access]}</small>
     {pmActive&&<span className="chat-team-phase-dot" aria-label="Managing"/>}
    </span>
   </div>
@@ -479,6 +645,9 @@ export type TeamMessageBlockProps={
  plan:TeamPlan
  access:Access
  at:number
+ pmProvider?:ProviderId
+ pmModel?:string
+ managers?:readonly Manager[]
  children:ReactNode
 }
 
@@ -487,9 +656,12 @@ export const TeamMessageBlock=memo(function TeamMessageBlock({
  plan,
  access,
  at,
+ pmProvider,
+ pmModel,
+ managers,
  children,
 }:TeamMessageBlockProps){
- const {ceo,pm}=getTeamRoles(plan)
+ const {ceo,pm}=getTeamRoles(plan,pmProvider||pmModel?{provider:pmProvider,model:pmModel}:undefined,managers)
  const meta=agent==='ceo'?ceo:pm
  const isCeo=agent==='ceo'
  const roleTitle=isCeo?'CEO decision':'PM answer'
@@ -515,17 +687,27 @@ export const TeamMessageBlock=memo(function TeamMessageBlock({
  &&prev.at===next.at
  &&prev.plan.ceo===next.plan.ceo
  &&prev.plan.ceoEffort===next.plan.ceoEffort
+ &&prev.plan.ceoModel===next.plan.ceoModel
+ &&prev.pmProvider===next.pmProvider
+ &&prev.pmModel===next.pmModel
+ &&prev.managers===next.managers
  &&(prev.agent==='ceo'||prev.access===next.access)
  &&prev.children===next.children)
 
 export function TeamPhaseStatus({
  plan,
  phase,
+ pmProvider,
+ pmModel,
+ managers,
 }:{
  plan:TeamPlan
  phase?:TeamPhase
+ pmProvider?:ProviderId
+ pmModel?:string
+ managers?:readonly Manager[]
 }){
- const label=teamPhaseLabel(phase,plan)
+ const label=teamPhaseLabel(phase,plan,pmProvider||pmModel?{provider:pmProvider,model:pmModel}:undefined,managers)
  return <div className="chat-working chat-team-working" data-testid="chat-team-phase" role="status" aria-live="polite">
   <Loader2 size={14} className="spin"/>
   <span className={'team-role-tag '+(phase==='ceo'?'team-role-ceo':phase==='pm'?'team-role-pm':'team-role-neutral')}>

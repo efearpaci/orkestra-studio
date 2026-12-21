@@ -14,11 +14,28 @@ import {connect,MAX_RUN_CACHE,buildSnapshot,createRunLru,summarizeRun} from './l
 import {active,execute,empty,clean,helium,opus,logDir} from './lib/runner'
 import {scanHelium,externalDirectory} from './lib/history'
 import {managers,providerAvailability,validChoice,newSession,turn,info,running,injectIntoSession,PreClaimError,type Live,type TurnAttachments,type TurnOutcome} from './lib/manager'
+import {createModelDiscovery} from './lib/discovery'
+import {
+ addCustomModelToMap,
+ isHeliumEngineRun,
+ isLegacyOpusLauncher,
+ isOpusModelId,
+ isProvider,
+ parseCustomModelsMap,
+ parseModelEffortMemory,
+ parseRoleDefault,
+ parseTeamRoleDefaults,
+ resolveWorkerModelKind,
+ runModelId,
+ runProvider,
+ toRunEffort,
+ validateModelEffortSelection,
+} from './lib/models'
 import {enqueueMessage,removeQueuedMessage,restoreQueuedMessages,shiftQueuedMessage} from './lib/messageQueue'
 import {decideDelivery,restoreAfterPreClaimFailure,shouldFlushAfterEnqueue} from './lib/sessionSend'
 import {EXT_TO_MIME,MAX_IMAGE_BYTES,formatAttachmentFallbackTitle,isSafeUploadFilename,isSafeUuid} from './lib/attachments'
 import {persistImageUpload,resolveMessageAttachments,resolveUploadPath,verifiedUploadsDir} from './lib/uploads'
-import {parseClaudeAuthStatus,parseProjectOptions,stripClaudeCredentialEnv,validateProjectName,validateTeamChoice} from './lib/team'
+import {parseClaudeAuthStatus,parseProjectOptions,stripClaudeCredentialEnv,validateProjectName,validateTeamChoice,verifyClaudeSubscription} from './lib/team'
 import {proposal,handoff} from './lib/handoff'
 import {readLessons,readAstra,parseGoogle} from './lib/telemetry'
 import {createFolderPicker,pickerCommand} from './lib/folder-picker'
@@ -28,7 +45,7 @@ import {AUTH_MESSAGE,authRequiredHtml,authorize,isApiPath,isPublicAsset,resolveB
 import {isJsonContentType,safeErrorText,shutdownGracefully,startCreatedSession} from './lib/serverLifecycle'
 import {previewGitPush,executeGitPush,executeGitCommit,DEFAULT_PUSH_LOCKS} from './lib/gitPush'
 import {createProjectLocks} from './lib/projectLocks'
-import type {Snapshot,Run,Task,Session,Project,Access,TeamPlan,QueuedMessage} from './lib/types'
+import type {Snapshot,Run,Task,Session,Project,Provider,Access,TeamPlan,QueuedMessage} from './lib/types'
 
 const authToken=resolveBootToken(process.env.ORKESTRA_STUDIO_TOKEN)
 delete process.env.ORKESTRA_STUDIO_TOKEN
@@ -94,7 +111,7 @@ if(!state.projects.length){
 for(const summary of state.runs)if(summary.source==='studio'&&wait(summary)){
  const r=await getRun(summary.id)
  if(!r)continue
- if(r.model==='helium'){
+ if(isHeliumEngineRun(r)){
   const jobId=await engine.resolveExistingJob(r)
   if(jobId){
    if(r.status==='queued'){r.status='running';await saveRun(r)}
@@ -112,6 +129,13 @@ for(const s of state.sessions){
   s.phase=undefined;await save('sessions',s)
  }
 }
+const discovery=createModelDiscovery({testing})
+function currentManagers(){
+ return discovery.getManagers({
+  customModels:state.config.customModels,
+  astra:snap.astra,
+ })
+}
 const snap:Snapshot=Object.assign(state,{lessons:[],now:Date.now(),helium:false,claude:false,managers:managers()}) as unknown as Snapshot
 let revision=0
 function notify(){
@@ -125,7 +149,14 @@ const lastTurnOutcome=new Map<string,TurnOutcome>()
 const projectGitLocks=createProjectLocks()
 const GIT_OP_LOCK_ERROR='Git operation in progress for this project. Wait for it to finish and try again.'
 function snapshot(){
- return buildSnapshot(snap,state.sessions,state.runs,info,Date.now(),managers())
+ return buildSnapshot(snap,state.sessions,state.runs,info,Date.now(),currentManagers())
+}
+async function persistCustomModel(provider:Provider,modelId:string){
+ const nextMap=addCustomModelToMap(state.config.customModels,provider,modelId)
+ if(JSON.stringify(nextMap)===JSON.stringify(state.config.customModels||{}))return
+ const c={...state.config,customModels:nextMap}
+ await save('config',c)
+ state.config=c
 }
 function safeProjectLabel(raw:unknown):string|undefined{
  if(typeof raw!=='string')return undefined
@@ -262,7 +293,7 @@ async function pollEngine(){
  }catch(e){console.error('Engine polling failed',String(e))}finally{pollingEngine=false}
 }
 function runningCount(){
- return active.size+state.runs.filter(r=>r.source==='studio'&&r.model==='helium'&&r.status==='running').length
+ return active.size+state.runs.filter(r=>r.source==='studio'&&isHeliumEngineRun(r)&&r.status==='running').length
 }
 function pump(){
  if(state.config.paused||closing){notify();return}
@@ -283,7 +314,7 @@ function pump(){
   r.status='running';r.start=Date.now();r.lastActivity=r.start;r.events=['Worker starting']
   syncRunSummary(r)
   void saveRun(r).catch(e=>console.error('Worker start persistence failed',safeErrorText(e)))
-  if(r.model==='helium'){
+  if(isHeliumEngineRun(r)){
    const cwd=r.cwd||state.projects.find(p=>p.id===r.project)?.path
    if(!cwd){
     r.status='failed';r.end=Date.now();r.lastActivity=r.end;r.report='Project folder unavailable.'
@@ -309,7 +340,13 @@ function pump(){
    }).catch(e=>console.error('Worker persistence failed',String(e)))
    continue
   }
-  void execute(r,temp,()=>{syncRunSummary(r);notify()}).then(async()=>{
+  const runProv=runProvider(r)
+  const runMgr=currentManagers().find(m=>m.provider===runProv)
+  const runMdl=runMgr?.models.find(m=>m.id===runModelId(r))
+  const execOpts=runProv==='codex'&&runMdl?.source==='discovered'&&(runMdl.effortsConfirmed||runMdl.efforts.length>0)
+   ?{supportedEfforts:runMdl.efforts}
+   :undefined
+  void execute(r,temp,()=>{syncRunSummary(r);notify()},execOpts).then(async()=>{
    await saveRun(r);finalizeRun(r)
    const task=state.tasks.find(t=>t.runId===r.id)
    if(task&&task.stage==='doing'){task.stage=r.status==='success'?'done':'ready';await save('tasks',task)}
@@ -351,12 +388,27 @@ async function flushQueuedTurn(s:Session):Promise<boolean>{
  let nextModel=next.model??s.model
  let nextEffort=next.effort??s.effort
  try{
-  if(s.team)validateTeamInput(s.team,s.provider,nextModel,nextEffort,s.access)
+  if(s.team)validateTeamInput(s.team,s.provider,nextModel,nextEffort,s.access,next.customModel===true,Boolean(s.team.ceoModel))
   else if(next.model!==undefined||next.effort!==undefined){
-   check(validChoice(s.provider,nextModel,nextEffort,s.access),'Invalid model or effort.')
+   const checkRes=validateModelEffortSelection({
+    provider:s.provider,
+    model:nextModel,
+    effort:nextEffort,
+    access:s.access,
+    customModel:next.customModel===true,
+    managers:currentManagers(),
+    savedCustomModels:state.config.customModels,
+    requireAvailable:true,
+   })
+   check(checkRes.ok,checkRes.ok?'':checkRes.error)
+   nextModel=checkRes.modelObj.id
+   nextEffort=checkRes.effort
   }
- }catch{
-  nextModel=s.model;nextEffort=s.effort
+ }catch(e){
+  restoreQueuedMessages(s,[next])
+  s.error=e instanceof Error?e.message:'Queued model or effort is no longer available.'
+  await save('sessions',s);notify()
+  return false
  }
  let resolved:TurnAttachments|undefined
  if(imgList.length>0){
@@ -430,6 +482,8 @@ function startTurn(
   notify()
   if(final||Date.now()-saving>2000){saving=Date.now();void save('sessions',s).catch(e=>console.error('Session save failed',String(e)))}
  },{
+  managers:currentManagers(),
+  savedCustomModels:state.config.customModels,
   onClaim:live=>{
    claimed=true
    claimedLive=live
@@ -481,8 +535,21 @@ function startTurn(
  })
  return started
 }
-function validateTeamInput(teamRaw:unknown,provider:unknown,model:unknown,effort:unknown,access:unknown):TeamPlan{
- const res=validateTeamChoice(teamRaw,provider,model,effort,access,providerAvailability())
+function validateTeamInput(
+ teamRaw:unknown,
+ provider:unknown,
+ model:unknown,
+ effort:unknown,
+ access:unknown,
+ customModel?:boolean,
+ ceoCustomModel?:boolean,
+):TeamPlan{
+ const res=validateTeamChoice(teamRaw,provider,model,effort,access,providerAvailability(),{
+  managers:currentManagers(),
+  savedCustomModels:state.config.customModels,
+  customModel,
+  ceoCustomModel,
+ })
  if(!res.ok)throw Error(res.error)
  return res.team
 }
@@ -639,7 +706,29 @@ async function change(b:any):Promise<any>{
  }
  case 'settings':{
   check(choices.includes(b.effort)&&Number.isInteger(b.limit)&&b.limit>=1&&b.limit<=5&&Number.isInteger(b.budget)&&b.budget>=0&&b.budget<1e10,'Invalid settings.')
-  const c={...state.config,effort:b.effort,limit:b.limit,budget:b.budget};await save('config',c);state.config=c;pump();break
+  const c={...state.config,effort:b.effort,limit:b.limit,budget:b.budget}
+  if(b.workerDefault!==undefined){
+   if(b.workerDefault===null)delete c.workerDefault
+   else c.workerDefault=parseRoleDefault(b.workerDefault,'Default worker')
+  }
+  if(b.managerDefault!==undefined){
+   if(b.managerDefault===null)delete c.managerDefault
+   else c.managerDefault=parseRoleDefault(b.managerDefault,'Default manager')
+  }
+  if(b.teamDefault!==undefined){
+   if(b.teamDefault===null)delete c.teamDefault
+   else c.teamDefault=parseTeamRoleDefaults(b.teamDefault)
+  }
+  if(b.workerEffortByModel!==undefined){
+   c.workerEffortByModel=parseModelEffortMemory(b.workerEffortByModel)
+  }
+  if(b.managerEffortByModel!==undefined){
+   c.managerEffortByModel=parseModelEffortMemory(b.managerEffortByModel)
+  }
+  if(b.customModels!==undefined){
+   c.customModels=parseCustomModelsMap(b.customModels)
+  }
+  await save('config',c);state.config=c;pump();break
  }
  case 'queuePause':{
   check(typeof b.paused==='boolean','Invalid pause state.')
@@ -661,16 +750,88 @@ async function change(b:any):Promise<any>{
  }
  case 'launch':{
   check(!testing&&project,'Choose a managed project.')
-  check(b.model==='helium'?snap.helium&&choices.includes(b.effort):b.model==='opus'&&b.effort==='medium'&&snap.claude&&b.authorized===true,'Provider unavailable or permission missing.')
+  check(b.customModel===undefined||typeof b.customModel==='boolean','Invalid custom model option.')
+  let provider:Provider
+  let rawModelId:unknown
+  if(b.provider!==undefined){
+   check(isProvider(b.provider),'Choose a valid provider (codex, claude, or agy).')
+   provider=b.provider
+   rawModelId=b.model
+  }else if(b.model==='helium'){
+   provider='agy'
+   rawModelId='gemini-helium'
+  }else if(b.model==='opus'){
+   provider='claude'
+   rawModelId='claude-opus-5-5'
+  }else{
+   throw Error('Provider unavailable or permission missing.')
+  }
+  const selection=validateModelEffortSelection({
+   provider,
+   model:rawModelId,
+   effort:b.effort,
+   customModel:b.customModel===true,
+   managers:currentManagers(),
+   savedCustomModels:state.config.customModels,
+   requireAvailable:true,
+  })
+  check(selection.ok,selection.ok?'':selection.error)
+  if(provider!=='claude'&&isOpusModelId(selection.modelObj.id)){
+   throw Error('Model/provider mismatch: Claude and Opus workers must use the claude provider.')
+  }
+  const modelKind=resolveWorkerModelKind(provider,selection.modelObj.id)
+  const runEffort=toRunEffort(selection.effort)
+  const engineEligible=isHeliumEngineRun({model:modelKind,provider,modelId:selection.modelObj.id})
+  if(engineEligible){
+   check(snap.helium&&choices.includes(selection.effort),'Helium launcher unavailable or effort below Medium.')
+  }
+  if(provider==='claude'){
+   check(b.authorized===true,'Authorize your Claude subscription for this run before launching.')
+   const isLegacyOpus=isLegacyOpusLauncher(provider,selection.modelObj.id,selection.effort)
+   if(isLegacyOpus){
+    check(snap.claude,'Claude Code subscription unavailable. Run: claude auth login --claudeai')
+   }else{
+    check(selection.manager.available,'Claude Code CLI is unavailable.')
+   }
+   check(claude,'Claude Code CLI is unavailable.')
+   const authRes=await verifyClaudeSubscription({claudePath:claude,env:stripClaudeCredentialEnv(process.env)})
+   check(authRes.ok,authRes.ok?'':authRes.error)
+  }
   check(['plan','edit'].includes(b.mode),'Choose a worker mode.')
   check(b.verify===undefined||typeof b.verify==='boolean','Invalid validation option.')
   const verify=b.verify===true
-  check(!verify||(b.model==='helium'&&b.mode==='edit'),'Syntax validation is only available for Helium edit runs.')
+  check(!verify||(engineEligible&&b.mode==='edit'),'Syntax validation is only available for Helium edit runs.')
   check(state.runs.filter(wait).length<35,'Queue full.')
+  if(selection.isCustom)await persistCustomModel(provider,selection.modelObj.id)
   const task=state.tasks.find(t=>t.id===b.taskId)
   if(b.taskId)check(task&&task.project===project.id&&!state.runs.some(r=>r.id===task.runId&&wait(r)),'Task already running or project changed.')
   const parent=state.runs.find(r=>r.id===b.parent&&r.source==='studio'&&!wait(r))
-  const r:Run={id:uid(),name:field(b.name),project:project.id,model:b.model,effort:b.effort,mode:b.mode,status:'queued',start:Date.now(),end:null,usage:empty(),events:[],files:[],report:'',diff:'',source:'studio',parent:parent?.id,brief:field(b.brief,8000),cwd:project.path,...(verify?{verify:true}:{})}
+  const r:Run={
+   id:uid(),
+   name:field(b.name),
+   project:project.id,
+   model:modelKind,
+   effort:runEffort,
+   mode:b.mode,
+   status:'queued',
+   start:Date.now(),
+   end:null,
+   usage:empty(),
+   events:[],
+   files:[],
+   report:'',
+   diff:'',
+   source:'studio',
+   parent:parent?.id,
+   brief:field(b.brief,8000),
+   cwd:project.path,
+   provider,
+   modelId:selection.modelObj.id,
+   requestedEffort:selection.effort,
+   modelSource:selection.isCustom?'custom':(selection.modelObj.source??'fallback'),
+   ...(provider==='claude'?{authorized:true}:{}),
+   ...(verify?{verify:true}:{}),
+  }
   await save('runs',r);activeFullRuns.set(r.id,r);state.runs.push(summarizeRun(r))
   if(task){task.runId=r.id;task.stage='doing';await save('tasks',task)}
   pump();return {id:r.id}
@@ -684,7 +845,7 @@ async function change(b:any):Promise<any>{
    run.status='cancelled';run.end=Date.now();run.lastActivity=run.end;await saveRun(run);finalizeRun(run)
    const card=state.tasks.find(t=>t.runId===run.id&&t.stage==='doing')
    if(card){card.stage='ready';card.runId=undefined;await save('tasks',card)}
-  }else if(summary.model==='helium'){
+  }else if(isHeliumEngineRun(summary)){
    const res=await engine.cancel(summary.id)
    if(res==='missing'){
     const run=await loadRun(summary.id)
@@ -704,8 +865,31 @@ async function change(b:any):Promise<any>{
  }
  case 'sessionCreate':{
   check(project,'Choose a managed project.')
-  const team=b.team!==undefined?validateTeamInput(b.team,b.provider,b.model,b.effort,b.access):undefined
-  if(!team)check(typeof b.access==='string'&&validChoice(b.provider,b.model,b.effort,b.access as Access),'That manager, model, effort or access level is unavailable.')
+  check(b.customModel===undefined||typeof b.customModel==='boolean','Invalid custom model option.')
+  check(b.ceoCustomModel===undefined||typeof b.ceoCustomModel==='boolean','Invalid custom CEO model option.')
+  const team=b.team!==undefined?validateTeamInput(b.team,b.provider,b.model,b.effort,b.access,b.customModel===true,b.ceoCustomModel===true):undefined
+  let chosenModel=b.model
+  let chosenEffort=b.effort
+  if(!team){
+   check(typeof b.access==='string','Choose a valid access level.')
+   const checkRes=validateModelEffortSelection({
+    provider:b.provider,
+    model:b.model,
+    effort:b.effort,
+    access:b.access as Access,
+    customModel:b.customModel===true,
+    managers:currentManagers(),
+    savedCustomModels:state.config.customModels,
+    requireAvailable:true,
+   })
+   check(checkRes.ok,checkRes.ok?'':checkRes.error)
+   chosenModel=checkRes.modelObj.id
+   chosenEffort=checkRes.effort
+   if(checkRes.isCustom)await persistCustomModel(b.provider,chosenModel)
+  }else{
+   if(team.ceoModel&&b.ceoCustomModel===true)await persistCustomModel(team.ceo,team.ceoModel)
+   if(b.customModel===true&&typeof b.model==='string')await persistCustomModel(b.provider,b.model.trim())
+  }
   check(state.sessions.length<200,'Too many sessions. Delete some first.')
   check(running.size<4,'Four managers are already working. Wait for one to finish.')
   const deferTurn=b.deferTurn===true
@@ -722,8 +906,8 @@ async function change(b:any):Promise<any>{
   const s=newSession({
    project:project.id,
    provider:b.provider,
-   model:b.model,
-   effort:b.effort,
+   model:chosenModel,
+   effort:chosenEffort,
    access:b.access,
    title:title||(deferTurn&&!text?'New chat':undefined),
    ...(team?{team}:{}),
@@ -744,13 +928,27 @@ async function change(b:any):Promise<any>{
   const p=state.projects.find(x=>x.id===s.project);check(p,'This session\'s project was removed.')
   check(b.team===undefined&&b.ceoEffort===undefined,'Team settings cannot be changed on an existing session.')
   check(b.provider===undefined||b.provider===s.provider,'Manager provider cannot be changed on an existing session.')
-  const nextModel=b.model===undefined?s.model:b.model
-  const nextEffort=b.effort===undefined?s.effort:b.effort
+  check(b.customModel===undefined||typeof b.customModel==='boolean','Invalid custom model option.')
+  let nextModel=b.model===undefined?s.model:b.model
+  let nextEffort=b.effort===undefined?s.effort:b.effort
   const modelOrEffortChanged=(b.model!==undefined&&nextModel!==s.model)||(b.effort!==undefined&&nextEffort!==s.effort)
   if(s.team){
-   validateTeamInput(s.team,s.provider,nextModel,nextEffort,s.access)
+   validateTeamInput(s.team,s.provider,nextModel,nextEffort,s.access,b.customModel===true,Boolean(s.team.ceoModel))
   }else if(b.model!==undefined||b.effort!==undefined){
-   check(typeof nextModel==='string'&&typeof nextEffort==='string'&&validChoice(s.provider,nextModel,nextEffort,s.access),'Invalid model or effort.')
+   const checkRes=validateModelEffortSelection({
+    provider:s.provider,
+    model:nextModel,
+    effort:nextEffort,
+    access:s.access,
+    customModel:b.customModel===true,
+    managers:currentManagers(),
+    savedCustomModels:state.config.customModels,
+    requireAvailable:true,
+   })
+   check(checkRes.ok,checkRes.ok?'':checkRes.error)
+   nextModel=checkRes.modelObj.id
+   nextEffort=checkRes.effort
+   if(checkRes.isCustom)await persistCustomModel(s.provider,nextModel)
   }
   const attachments=await resolveMessageAttachments(root,s.id,b.attachments)
   let text:string
@@ -787,6 +985,7 @@ async function change(b:any):Promise<any>{
     ...(attachments.items.length>0?{images:attachments.items}:{}),
     ...(b.model!==undefined?{model:nextModel as string}:{}),
     ...(b.effort!==undefined?{effort:nextEffort as string}:{}),
+    ...(b.customModel===true?{customModel:true}:{}),
    }
    const enq=enqueueMessage(s,qItem)
    check(enq.ok,enq.ok?'':enq.error)
@@ -890,8 +1089,8 @@ async function change(b:any):Promise<any>{
   if(b.access){
    check(!running.has(s.id)&&!flushingSessions.has(s.id)&&s.status!=='running','Stop the manager before changing access.')
    check(!approvingSessions.has(s.id),'An approval is already in progress for this session.')
-   if(s.team)validateTeamInput(s.team,s.provider,s.model,s.effort,b.access)
-   else check(typeof b.access==='string'&&validChoice(s.provider,s.model,s.effort,b.access as Access),'Invalid access level.')
+   if(s.team)validateTeamInput(s.team,s.provider,s.model,s.effort,b.access,true,Boolean(s.team.ceoModel))
+   else check(typeof b.access==='string'&&validChoice(s.provider,s.model,s.effort,b.access as Access,{managers:currentManagers(),savedCustomModels:state.config.customModels,customModel:true}),'Invalid access level.')
    nextAccess=b.access as Access
   }
   if(b.pinned!==undefined)check(typeof b.pinned==='boolean','Invalid pin state.')
@@ -965,7 +1164,7 @@ async function change(b:any):Promise<any>{
   }
   notify();break
  }
- case 'refresh':void quota();void sync();break
+ case 'refresh':void quota();void sync();void discovery.refresh(true).then(()=>notify());break
  default:throw Error('Unknown command.')
  }
  return {ok:true}
@@ -1149,6 +1348,7 @@ await pollEngine()
 await sync()
 server.listen(port,host,()=>console.log(`Studio URL: http://${host}:${port}/?token=${authToken}`))
 void quota()
+void discovery.refresh(false).then(()=>notify())
 const syncTimer=setInterval(()=>void sync(),3500)
 const engineTimer=setInterval(()=>{if(engine.hasActive())void pollEngine()},1500)
 const quotaTimer=setInterval(()=>{if(ws.clients.size)void quota()},180000)

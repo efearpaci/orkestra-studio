@@ -7,6 +7,7 @@ import {basename,dirname,isAbsolute,join,resolve} from 'node:path'
 import {promisify} from 'node:util'
 import {windows} from './platform'
 import {redactSecrets} from './redact'
+import {isHeliumEngineRun} from './models'
 import type {Effort,Mode,Run,Status,Usage} from './types'
 
 const execFileAsync=promisify(execFile)
@@ -350,11 +351,13 @@ export function resolveJobsRoot(env:NodeJS.ProcessEnv=process.env):string{
 }
 
 export function buildEnginePlan(
- run:Pick<Run,'id'|'name'|'brief'|'model'|'effort'|'mode'|'verify'>,
+ run:Pick<Run,'id'|'name'|'brief'|'model'|'effort'|'mode'|'verify'|'provider'|'modelId'>,
  workspaceRoot:string,
  options?:{wallMs?:number;tokenBudget?:number},
 ):EnginePlan{
- if(run.model!=='helium')throw Error('Only Helium runs may be submitted to the engine.')
+ if(!isHeliumEngineRun(run)){
+  throw Error('Only Helium runs may be submitted to the engine.')
+ }
  if(!isUuid(run.id))throw Error('Run ID must be a valid UUID.')
  if(!isAbsPath(workspaceRoot))throw Error('Workspace root must be an absolute path.')
  const absRoot=resolve(workspaceRoot)
@@ -937,8 +940,8 @@ export function createEngineStudio(options:EngineStudioOptions){
   return null
  }
 
- async function resolveExistingJob(run:Pick<Run,'id'|'project'|'start'|'status'|'model'>):Promise<string|null>{
-  if(run.model!=='helium'||!isUuid(run.id))return null
+ async function resolveExistingJob(run:Pick<Run,'id'|'project'|'start'|'status'|'model'|'provider'|'modelId'>):Promise<string|null>{
+  if(!isHeliumEngineRun(run)||!isUuid(run.id))return null
   const existing=trackedByRun.get(run.id)
   if(existing){
    if(existing.completed&&(run.status==='queued'||run.status==='running')){
@@ -963,7 +966,7 @@ export function createEngineStudio(options:EngineStudioOptions){
  }
 
  async function submit(run:Run,workspaceRoot:string):Promise<string>{
-  if(run.model!=='helium')throw Error('Only Helium runs may be submitted to the engine.')
+  if(!isHeliumEngineRun(run))throw Error('Only Helium runs may be submitted to the engine.')
   if(!isUuid(run.id))throw Error('Run ID must be a valid UUID.')
   if(submitting.has(run.id))throw Error('Run submission already in progress.')
   const existing=trackedByRun.get(run.id)

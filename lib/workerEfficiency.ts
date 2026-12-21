@@ -155,13 +155,20 @@ const TERMINAL_STATUSES = new Set<Status>([
 const MODEL_ORDER: Record<Model, number> = {
   helium: 0,
   opus: 1,
+  codex: 2,
+  claude: 3,
+  google: 4,
 };
 
 const EFFORT_ORDER: Record<Effort, number> = {
+  default: -3,
+  none: -2,
+  minimal: -1,
   low: 0,
   medium: 1,
   high: 2,
   xhigh: 3,
+  max: 4,
 };
 
 const MIN_ADEQUATE_RUNS = 10;

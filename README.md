@@ -14,7 +14,7 @@ Screenshots show the real Studio interface with fictional sample data.
 |---|---|---|
 | [Node.js 24 LTS](https://nodejs.org/) (includes npm) | Required | Required |
 | [Git](https://git-scm.com/downloads) | Required | Required |
-| [Python 3.11+](https://www.python.org/downloads/) | Optional (Opus workers and lessons) | Optional (tick **Add python.exe to PATH**) |
+| [Python 3.11+](https://www.python.org/downloads/) | Optional (legacy Opus 5.5 Medium launcher workers and lessons) | Optional (tick **Add python.exe to PATH**) |
 
 **2. Download the app**
 
@@ -72,21 +72,41 @@ Select a project under **Projects** in the left sidebar to start a new chat ther
 
 Click **Team** next to the model picker in **New chat** (or switch between **Single** and **Team** inside the model menu) to run a two-provider chat.
 
-- **Models and effort** Pair **Astra 6.3** (Codex) with **Opus 5.5** (Claude). Click **Swap** or **Swap roles** to trade who acts as CEO and who acts as Project Manager. Pick **High** or **XHigh** effort for each role (both default to **High**).
+- **Models and effort** Pick any available Codex, Claude, or Google model (including validated custom model IDs) and supported effort (or **Default (provider)** where supported) independently for the CEO and the Project Manager. Click **Swap** or **Swap roles** to trade full role configurations. Legacy two-field plans continue to pair **Astra 6.3** (Codex) and **Opus 5.5** (Claude) with **High** or **XHigh** effort.
 - **Two-step turn** On each message, the **CEO** runs strictly read-only first to give a short decision on scope, risks, and priorities without editing files, running commands, or launching workers. Only after a non-empty CEO decision does the **Project Manager** run within your selected access (**Read only**, **Edit + workers**, or **Full auto**) to handle execution, worker proposals, and the reply.
 - **Locked after starting** Providers, models, and roles are fixed for that chat once you send the first message. Access controls only the Project Manager, and the CEO always stays read-only. Studio never carries **Full auto** across a role swap or mode switch.
-- **Both providers receive context** On every turn, both Codex and Claude Code receive your request, project instructions, and the relevant decision/PM context, and both providers' quotas are used. Each provider may read project files directly, rather than automatically receiving all of the same accessed files.
-- **Subscription required** Both Astra 6.3 (Codex) and Opus 5.5 (Claude) must be available, and Claude Code needs an active subscription sign-in (`claude auth login --claudeai`). Studio checks that sign-in before starting either role and does not fall back to another model.
-- **Opus worker rules still apply** Selecting **Team** does not authorize an Opus worker. Opus workers still require Python, your approval for that single run, and never go through the Orkestra engine.
+- **Both providers receive context** On every turn, both selected providers receive your request, project instructions, and the relevant decision/PM context, and quota is used for each role. Each provider may read project files directly, rather than automatically receiving all of the same accessed files.
+- **Availability and subscription checks** Both selected CEO and PM models must be available (no silent substitution). Whenever Claude is used in either role, Claude Code needs an active subscription sign-in (`claude auth login --claudeai`), checked before starting either role.
+- **Claude / Opus worker rules still apply** Selecting **Team** does not authorize a Claude or Opus worker. All Claude workers require per-run authorization, subscription sign-in, and never go through the Orkestra engine.
 - **Stopping a turn** Click **Stop** in the reply box to cancel the active CEO or Project Manager step and end the turn.
+
+## Per-role models, discovery, and limitations
+
+You can choose a Codex, Claude, or Google model and supported effort independently for **single managers**, **Team CEO and PM**, **workers**, **project defaults**, **Studio defaults** (**Settings**), and **single-manager chat overrides**. Studio remembers your selections across reloads and remembers the last effort used per model when switching. Validated **Custom model ID…** entries let you target newly released or unlisted models without flag injection (letters, numbers, `.`, `_`, and `-` only).
+
+**Discovery vs fallback vs custom status**
+
+- **Google (`agy`)**: runs bounded, read-only `agy models` discovery (cached, 15s refresh cooldown) and strips `gemini-helium-low`. Models returned by `agy models` are marked **Confirmed**; otherwise offline entries are marked **Fallback**.
+- **Codex (`codex`)**: the CLI does not expose a guaranteed read-only local model catalog across versions. Studio optionally reads Codex's local `models_cache.json` (`CODEX_HOME` or `~/.codex`, fixed filename, bounded to 2 MB, read-only, no symlink following, no raw metadata exposed) when present and valid, validating each model `slug`, visible/selectable status (`visibility: "list"` and not API-unsupported/hidden), `supported_reasoning_levels` (including `effort` entries), and `default_reasoning_level`. Absent or malformed caches are tolerated safely and merged with the latest observed local session model metadata, **Fallback** options, and saved **Custom** IDs.
+- **Claude (`claude`)**: no read-only local model list exists without running a live generation. Studio shows **Fallback** options plus **Custom model ID…** and verifies subscription auth without listing secrets.
+- **Custom**: saved custom model IDs are marked **Custom** (unconfirmed until run). Studio never silently substitutes another model or effort if a CLI rejects a selection.
+
+**Real provider and policy limitations**
+
+- **No silent substitutions or hidden downgrades**: unsupported efforts, unavailable providers, and rejected custom IDs show actionable errors instead of falling back.
+- **Codex effort options**: offline/custom Codex models default to `low`–`xhigh`. Efforts such as `none`, `minimal`, or `max` are accepted only when explicitly confirmed for the selected Codex model in `models_cache.json` and are passed verbatim to Codex without silent substitution.
+- **Google Antigravity (`agy`)**: effort is passed as a model-ID suffix (so suffixed custom IDs must use **Default** effort). Antigravity managers support only **Read only** or **Full auto** (not **Edit + workers**).
+- **Minimum Helium effort**: `gemini-helium` requires **Medium**, **High**, or **XHigh** (`low` and `gemini-helium-low` are rejected).
+- **Orkestra engine scope**: only exact `gemini-helium` workers run through the durable Orkestra engine (with optional post-edit syntax validation). `claude-opus-5-5` at **Medium** runs via the legacy `opus-worker` launcher (requiring Python), while other Claude workers run directly via Claude Code CLI with strict model/alias verification. Codex workers run directly via `codex exec --json` and verify reported model/effort whenever stdout emits model metadata (warning if stdout omits it). Non-Helium Google workers run directly via `agy` and verify `init.model`.
+- **Claude auth & consent**: every Claude worker run (including custom IDs and aliases) requires explicit per-run consent and verified subscription-only sign-in (`claude auth login --claudeai`), and strips API-key/auth-token credential env vars from subprocesses. Team chats using Claude verify subscription-only sign-in and strip those env vars before either role runs; single-manager Claude chats use your existing Claude Code sign-in directly.
 
 ## Provider setup
 
 Install and sign in to the CLI for each provider you want to use with your own account.
 
-- **Google Antigravity CLI** runs Helium workers and Gemini managers. Place it at `~/.gemini/bin/agy` on macOS or `%USERPROFILE%\.gemini\bin\agy.exe` on Windows (or anywhere on `PATH`), run `agy login`, and run `agy models` to confirm `gemini-helium-medium` is available.
-- **Codex** (optional) populates local usage data and supports Astra manager sessions.
-- **Claude Code** (optional) supports Claude managers, **Team** chats, and Opus 5.5 Medium workers. Run `claude auth login --claudeai` with an active subscription. Team chats verify that subscription sign-in before starting. Opus workers also require Python and per-run authorization in the launch dialog.
+- **Google Antigravity CLI** runs Helium workers, non-Helium Google workers, and Gemini managers. Place it at `~/.gemini/bin/agy` on macOS or `%USERPROFILE%\.gemini\bin\agy.exe` on Windows (or anywhere on `PATH`), run `agy login`, and run `agy models` to confirm available models (including `gemini-helium-medium`).
+- **Codex** (optional) populates local usage data and supports Codex manager sessions and direct Codex workers.
+- **Claude Code** (optional) supports Claude managers, **Team** chats, Opus 5.5 Medium launcher workers, and direct Claude workers. Run `claude auth login --claudeai` with an active subscription. Team chats using Claude and all Claude worker runs verify that subscription-only sign-in before starting. Legacy Opus 5.5 Medium launcher workers also require Python; all Claude workers require per-run authorization in the launch dialog.
 
 ## Workspace features
 
@@ -104,7 +124,7 @@ Add a project from **+** next to **Projects** in the sidebar, **Browse folder…
 
 - **Existing folder** Browse in the app, use the optional **System dialog** when available, or enter an absolute path. Safe external folders and mounted volumes are supported with no home-directory restriction, while symlinks, system, hidden, and overlapping folders are blocked. Review the settings and tick the confirmation box before clicking **Add & use folder**. If the folder is already connected, clicking **Use project** reuses it without changing its settings.
 - **Managed empty workspace** Select **Or create a new empty workspace inside Studio**, fill in the project settings, and click **Create empty workspace** to start with a blank folder inside Studio.
-- **Settings before and after** Set a project's name (up to 60 characters), **Default access** (**Read only** or **Edit + workers**, never **Full auto**), **Default workflow** (**Solo manager** or **CEO + Project Manager** with **Swap CEO & Project Manager**), and optional plain-text **Instructions** (up to 4,000 characters) when creating a project. You can update them later with **Save settings** from the gear icon on the project row in the sidebar or **Settings** on **Tools** → **Projects**.
+- **Settings before and after** Set a project's name (up to 60 characters), **Default access** (**Read only** or **Edit + workers**, never **Full auto**), **Default workflow** (**Solo manager** or **CEO + Project Manager** with per-role model/effort defaults and **Swap CEO & Project Manager**), and optional plain-text **Instructions** (up to 4,000 characters) when creating a project. You can update them later with **Save settings** from the gear icon on the project row in the sidebar or **Settings** on **Tools** → **Projects**.
 - **Defaults and fixed folder** Project defaults prefill **New chat** and stay editable before sending. They never raise access above what you choose. Once a project is added, its folder path is fixed and cannot be changed in **Project settings**.
 - **Existing chats unaffected** Changes to project settings or instructions apply only to future chats. Existing chats keep their original settings.
 
@@ -133,7 +153,7 @@ Studio stores runs, briefs, sessions, tasks, and observed diffs locally in its `
 
 **Local access token.** Each time Studio starts, it requires a fresh per-boot token (generated by the launcher and passed via `ORKESTRA_STUDIO_TOKEN`, which the server deletes from `process.env` immediately after reading so child processes do not inherit it). Opening the launcher URL (or the `Studio URL: http://127.0.0.1:<port>/?token=<token>` printed in the terminal) exchanges the token for an `HttpOnly`, `SameSite=Strict` session cookie (`orkestra_auth`) and redirects to the page without the token in the URL. All `/api/studio*` requests, uploaded image fetches, and the `/live` WebSocket require that cookie alongside the existing host, origin, fetch-site, and client header checks; if Studio is restarted, reopen it from **Start Studio** or the new Studio URL.
 
-When you start a worker or manager turn, the brief, conversation, project instructions, and any accessed project files are sent to your chosen provider (Google Antigravity, Codex, or Claude Code) under your own account. In **Team** chats, they are sent to both Codex and Claude Code. Keep credentials and private secrets out of briefs and connected folders, and review file diffs after edit runs because scope restrictions are prompt-enforced.
+When you start a worker or manager turn, the brief, conversation, project instructions, and any accessed project files are sent to your chosen provider (Google Antigravity, Codex, or Claude Code) under your own account. In **Team** chats, they are sent to both selected role providers (Codex, Claude Code, and/or Google Antigravity). Keep credentials and private secrets out of briefs and connected folders, and review file diffs after edit runs because scope restrictions are prompt-enforced.
 
 ## Validation limitations
 
@@ -183,7 +203,7 @@ node "$env:USERPROFILE\.agents\skills\orkestra\engine.mjs" run C:\absolute\priva
 - **`submit PLAN.json`** starts a detached job and prints `{"jobId":"..."}` immediately. Use **`wait JOBID`**, **`status JOBID`**, or **`cancel JOBID`** when detached control is needed.
 - **Plan schema** `{ version: 1, jobId?, workspaceRoot, wallMs?, tokenBudget?, assignments: [{ id, name, instructions, mode: "plan" | "edit", effort: "medium" | "high" | "xhigh", verify?, checks?: [{ path, contains }] }] }`. `workspaceRoot` must be an absolute path, and `jobId` is an optional UUID used by Studio.
 - **Durable job folder** stores detailed artifacts (`plan.json`, `progress.json`, `events.ndjson`, `receipt.json`, and an optional `cancel` marker file) privately under `~/.orkestra/jobs/<jobId>/` (`%USERPROFILE%\.orkestra\jobs\<jobId>\` on Windows). Override with an absolute `ORKESTRA_JOBS` path.
-- Plans cannot execute arbitrary shell commands (`checks` inspect relative files only). `tokenBudget` is best-effort stop control between assignments or retries, not hard provider-side token enforcement. Claude Opus workers are never routed through the engine. Scope restrictions are prompt-enforced, not an OS-level sandbox.
+- Plans cannot execute arbitrary shell commands (`checks` inspect relative files only). `tokenBudget` is best-effort stop control between assignments or retries, not hard provider-side token enforcement. Claude workers (including Opus), Codex workers, and non-Helium Google workers are never routed through the engine. Scope restrictions are prompt-enforced, not an OS-level sandbox.
 
 ## Development checks
 

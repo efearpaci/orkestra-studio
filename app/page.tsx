@@ -32,7 +32,7 @@ import {
  X,
 } from 'lucide-react'
 import type {Manager,Project,SessionInfo,Snapshot} from '../lib/types'
-import {AUTH_REQUIRED_MESSAGE,active,api,cap,label,model} from '../lib/view'
+import {AUTH_REQUIRED_MESSAGE,active,api,label,model,providerIconKind,runEffort} from '../lib/view'
 import {createRefreshThrottle} from '../lib/refreshThrottle'
 import Timeline,{Provider} from '../lib/Timeline'
 import {Dialog,Inspector,Launch,ProjectForm,ProjectSettingsDialog,type Draft} from '../lib/Dialogs'
@@ -923,9 +923,9 @@ export default function Studio(){
    {visibleRuns.length>0&&<>
     <div className="cmd-group-label">Runs</div>
     {visibleRuns.map(r=><button key={r.id} type="button" onClick={()=>{find(false);inspect(r.id)}}>
-     <Provider kind={r.model}/>
+     <Provider kind={providerIconKind(r)}/>
      <span>{label(r)}</span>
-     <small>{projectLabelForRun(r,s.projects)} · {model(r)} {cap(r.effort)}</small>
+     <small>{projectLabelForRun(r,s.projects)} · {model(r)} {runEffort(r)}</small>
     </button>)}
    </>}
 
@@ -933,7 +933,7 @@ export default function Studio(){
   </div>
  </Dialog>}
 
- {newProjectOrigin&&<ProjectForm send={send} close={()=>setNewProjectOrigin(null)} onSelected={p=>{
+ {newProjectOrigin&&<ProjectForm managers={s.managers} send={send} close={()=>setNewProjectOrigin(null)} onSelected={p=>{
   const fromSidebar=newProjectOrigin==='sidebar'
   setNewProjectOrigin(null)
   if(p?.id){
@@ -953,6 +953,7 @@ export default function Studio(){
  {editingProject&&<ProjectSettingsDialog
   key={editingProject.id}
   project={editingProject}
+  managers={s.managers}
   send={send}
   close={()=>setEditingProjectId('')}
   onSaved={updated=>{

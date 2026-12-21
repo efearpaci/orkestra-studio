@@ -1,7 +1,15 @@
 // Pure validation, formatting, and Claude subscription auth helpers for team sessions and project settings.
 import {execFile} from 'node:child_process'
 import {redactSecrets as baseRedactSecrets} from './redact'
-import type {Access,Project,Provider,TeamPlan} from './types'
+import {
+ PROVIDER_LABELS,
+ isProvider,
+ offlineManagers,
+ parseRoleDefault,
+ parseTeamRoleDefaults,
+ validateModelEffortSelection,
+} from './models'
+import type {Access,Manager,Project,Provider,TeamPlan} from './types'
 
 export type TeamProvider='codex'|'claude'
 export type TeamEffort='high'|'xhigh'
@@ -10,9 +18,10 @@ export const TEAM_MODELS:Record<TeamProvider,string>={
  codex:'gpt-6.3-astra',
  claude:'claude-opus-5-5',
 }
-export const TEAM_MODEL_LABELS:Record<TeamProvider,string>={
+export const TEAM_MODEL_LABELS:Record<Provider,string>={
  codex:'Astra 6.3',
  claude:'Opus 5.5',
+ agy:'Gemini',
 }
 export type EnvMap=Record<string,string|undefined>
 export const MAX_PROJECT_INSTRUCTIONS=4000
@@ -36,7 +45,8 @@ export const CLAUDE_CREDENTIAL_ENV_KEYS=[
  'AWS_BEARER_TOKEN_BEDROCK',
 ] as const
 
-const TEAM_PLAN_KEYS=new Set(['ceo','ceoEffort'])
+const LEGACY_TEAM_PLAN_KEYS=new Set(['ceo','ceoEffort'])
+const EXPLICIT_TEAM_PLAN_KEYS=new Set(['ceo','ceoEffort','ceoModel'])
 const INSTRUCTIONS_CTRL_RE=/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/
 const PROJECT_NAME_CTRL_RE=/[\x00-\x1f\x7f]/
 const CLAUDE_SESSION_ENV_KEYS=['CLAUDECODE','CLAUDE_CODE_ENTRYPOINT','CLAUDE_CODE_SSE_PORT'] as const
@@ -66,19 +76,46 @@ export function teamModelFor(provider:TeamProvider):string{
  return TEAM_MODELS[provider]
 }
 
-export function validateTeamPlan(raw:unknown):{ok:true;team:TeamPlan}|{ok:false;error:string}{
+export function validateTeamPlan(raw:unknown):{ok:true;team:TeamPlan;explicit:boolean}|{ok:false;error:string}{
  if(!isPlainObject(raw))return {ok:false,error:'Team plan must be an object with ceo and ceoEffort.'}
  const keys=Object.getOwnPropertyNames(raw)
- if(keys.length!==TEAM_PLAN_KEYS.size||!keys.every(k=>TEAM_PLAN_KEYS.has(k))){
-  return {ok:false,error:'Team plan must contain only ceo and ceoEffort.'}
+ if(keys.length===LEGACY_TEAM_PLAN_KEYS.size&&keys.every(k=>LEGACY_TEAM_PLAN_KEYS.has(k))){
+  if(!isTeamProvider(raw.ceo)){
+   return {ok:false,error:'Team CEO must be codex or claude.'}
+  }
+  if(!isTeamEffort(raw.ceoEffort)){
+   return {ok:false,error:'Team CEO effort must be high or xhigh.'}
+  }
+  return {ok:true,team:{ceo:raw.ceo,ceoEffort:raw.ceoEffort},explicit:false}
  }
- if(!isTeamProvider(raw.ceo)){
-  return {ok:false,error:'Team CEO must be codex or claude.'}
+ if(keys.length===EXPLICIT_TEAM_PLAN_KEYS.size&&keys.every(k=>EXPLICIT_TEAM_PLAN_KEYS.has(k))){
+  if(!isProvider(raw.ceo)){
+   return {ok:false,error:'Team CEO provider must be codex, claude, or agy.'}
+  }
+  if(typeof raw.ceoModel!=='string'||!raw.ceoModel.trim()){
+   return {ok:false,error:'Team CEO model is required.'}
+  }
+  if(typeof raw.ceoEffort!=='string'){
+   return {ok:false,error:'Team CEO effort must be text or empty for provider default.'}
+  }
+  return {
+   ok:true,
+   team:{
+    ceo:raw.ceo,
+    ceoEffort:raw.ceoEffort.trim().toLowerCase()==='default'?'':raw.ceoEffort.trim().toLowerCase(),
+    ceoModel:raw.ceoModel.trim(),
+   },
+   explicit:true,
+  }
  }
- if(!isTeamEffort(raw.ceoEffort)){
-  return {ok:false,error:'Team CEO effort must be high or xhigh.'}
- }
- return {ok:true,team:{ceo:raw.ceo,ceoEffort:raw.ceoEffort}}
+ return {ok:false,error:'Team plan must contain only ceo and ceoEffort (or ceo, ceoModel, and ceoEffort).'}
+}
+
+export type TeamChoiceOptions={
+ managers?:readonly Manager[]
+ savedCustomModels?:Partial<Record<Provider,string[]>>
+ customModel?:boolean
+ ceoCustomModel?:boolean
 }
 
 export function validateTeamChoice(
@@ -88,31 +125,100 @@ export function validateTeamChoice(
  effort:unknown,
  access:unknown,
  available:Partial<Record<Provider,boolean>>,
-):{ok:true;team:TeamPlan;pmProvider:TeamProvider;pmModel:string;pmEffort:TeamEffort;access:Access}|{ok:false;error:string}{
+ options?:TeamChoiceOptions,
+):{ok:true;team:TeamPlan;ceoProvider:Provider;ceoModel:string;ceoEffort:string;pmProvider:Provider;pmModel:string;pmEffort:string;access:Access}|{ok:false;error:string}{
  const plan=validateTeamPlan(teamRaw)
  if(!plan.ok)return plan
- const {team}=plan
- const pmProvider=oppositeProvider(team.ceo)
- const pmModel=TEAM_MODELS[pmProvider]
- if(provider!==pmProvider){
-  return {ok:false,error:`Project Manager provider must be ${pmProvider} (opposite of CEO ${team.ceo}).`}
+ const {team,explicit}=plan
+
+ // Legacy 2-field team schema preserves strict original Astra/Opus pairing and high|xhigh effort.
+ if(!explicit){
+  const legacyCeo=team.ceo as TeamProvider
+  const pmProvider=oppositeProvider(legacyCeo)
+  const pmModel=TEAM_MODELS[pmProvider]
+  const ceoModel=TEAM_MODELS[legacyCeo]
+  if(provider!==pmProvider){
+   return {ok:false,error:`Project Manager provider must be ${pmProvider} (opposite of CEO ${legacyCeo}).`}
+  }
+  if(model!==pmModel){
+   return {ok:false,error:`Project Manager model for ${pmProvider} in team mode must be ${pmModel}.`}
+  }
+  if(!isTeamEffort(effort)){
+   return {ok:false,error:'Project Manager effort in team mode must be high or xhigh.'}
+  }
+  if(!isAccess(access)){
+   return {ok:false,error:'Choose a valid access level (read, edit, or auto).'}
+  }
+  if(available[legacyCeo]!==true){
+   return {ok:false,error:`CEO provider (${legacyCeo}) is unavailable. Team mode does not substitute or downgrade roles.`}
+  }
+  if(available[pmProvider]!==true){
+   return {ok:false,error:`Project Manager provider (${pmProvider}) is unavailable. Team mode does not substitute or downgrade roles.`}
+  }
+  return {
+   ok:true,
+   team,
+   ceoProvider:legacyCeo,
+   ceoModel,
+   ceoEffort:team.ceoEffort,
+   pmProvider,
+   pmModel,
+   pmEffort:effort,
+   access,
+  }
  }
- if(model!==pmModel){
-  return {ok:false,error:`Project Manager model for ${pmProvider} in team mode must be ${pmModel}.`}
- }
- if(!isTeamEffort(effort)){
-  return {ok:false,error:'Project Manager effort in team mode must be high or xhigh.'}
- }
+
+ // Explicit per-role team selection allows any available Codex, Claude, or Google model and supported effort per role.
  if(!isAccess(access)){
   return {ok:false,error:'Choose a valid access level (read, edit, or auto).'}
  }
+ const catalog=options?.managers??offlineManagers(available,options?.savedCustomModels)
+ const ceoCheck=validateModelEffortSelection({
+  provider:team.ceo,
+  model:team.ceoModel,
+  effort:team.ceoEffort,
+  access:'read',
+  customModel:options?.ceoCustomModel??options?.customModel,
+  managers:catalog,
+  savedCustomModels:options?.savedCustomModels,
+  requireAvailable:false,
+ })
+ if(!ceoCheck.ok){
+  return {ok:false,error:`CEO selection invalid: ${ceoCheck.error}`}
+ }
  if(available[team.ceo]!==true){
-  return {ok:false,error:`CEO provider (${team.ceo}) is unavailable. Team mode does not substitute or downgrade roles.`}
+  return {ok:false,error:`CEO provider (${PROVIDER_LABELS[team.ceo]}) is unavailable. Team mode does not substitute or downgrade roles.`}
  }
- if(available[pmProvider]!==true){
-  return {ok:false,error:`Project Manager provider (${pmProvider}) is unavailable. Team mode does not substitute or downgrade roles.`}
+ if(!isProvider(provider)){
+  return {ok:false,error:'Choose a valid Project Manager provider (codex, claude, or agy).'}
  }
- return {ok:true,team,pmProvider,pmModel,pmEffort:effort,access}
+ const pmCheck=validateModelEffortSelection({
+  provider,
+  model,
+  effort,
+  access,
+  customModel:options?.customModel,
+  managers:catalog,
+  savedCustomModels:options?.savedCustomModels,
+  requireAvailable:false,
+ })
+ if(!pmCheck.ok){
+  return {ok:false,error:`Project Manager selection invalid: ${pmCheck.error}`}
+ }
+ if(available[provider]!==true){
+  return {ok:false,error:`Project Manager provider (${PROVIDER_LABELS[provider]}) is unavailable. Team mode does not substitute or downgrade roles.`}
+ }
+ return {
+  ok:true,
+  team:{ceo:team.ceo,ceoEffort:ceoCheck.effort,ceoModel:ceoCheck.modelObj.id},
+  ceoProvider:team.ceo,
+  ceoModel:ceoCheck.modelObj.id,
+  ceoEffort:ceoCheck.effort,
+  pmProvider:provider,
+  pmModel:pmCheck.modelObj.id,
+  pmEffort:pmCheck.effort,
+  access,
+ }
 }
 
 export function validateProjectName(raw:unknown):string{
@@ -124,8 +230,8 @@ export function validateProjectName(raw:unknown):string{
  return trimmed
 }
 
-export function parseProjectOptions(raw:Record<string,unknown>):Pick<Project,'instructions'|'defaultAccess'|'defaultCeo'>{
- const out:Pick<Project,'instructions'|'defaultAccess'|'defaultCeo'>={}
+export function parseProjectOptions(raw:Record<string,unknown>):Pick<Project,'instructions'|'defaultAccess'|'defaultCeo'|'defaultManager'|'defaultTeam'>{
+ const out:Pick<Project,'instructions'|'defaultAccess'|'defaultCeo'|'defaultManager'|'defaultTeam'>={}
  if(raw.instructions!==undefined&&raw.instructions!==''){
   if(typeof raw.instructions!=='string'){
    throw Error('Project instructions must be plain text.')
@@ -150,6 +256,12 @@ export function parseProjectOptions(raw:Record<string,unknown>):Pick<Project,'in
    throw Error('Default CEO must be codex or claude, or empty for single manager.')
   }
   out.defaultCeo=raw.defaultCeo
+ }
+ if(raw.defaultManager!==undefined&&raw.defaultManager!==null&&raw.defaultManager!==''){
+  out.defaultManager=parseRoleDefault(raw.defaultManager,'Default manager')
+ }
+ if(raw.defaultTeam!==undefined&&raw.defaultTeam!==null&&raw.defaultTeam!==''){
+  out.defaultTeam=parseTeamRoleDefaults(raw.defaultTeam)
  }
  return out
 }

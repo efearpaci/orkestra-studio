@@ -48,14 +48,18 @@ import type {
  Access,
  Attachment,
  Manager,
+ ManagerModel,
  Message,
  MessageDelivery,
+ ModelEffortMemory,
  Project,
  Provider as ProviderId,
  QueuedMessage,
+ RoleDefault,
  Session,
  SessionInfo,
  Snapshot,
+ TeamRoleDefaults,
 } from './types'
 import {
  accessLabel,
@@ -66,6 +70,21 @@ import {
  session as loadSession,
  uploadImage,
 } from './view'
+import {
+ addCustomModelToMap,
+ buildCustomModelOption,
+ effortLabel,
+ isEffortSupportedByModel,
+ loadClientModelPrefs,
+ loadSessionModelOverrides,
+ recallEffortForModel,
+ saveClientModelPrefs,
+ saveSessionModelOverrides,
+ validateCustomModelId,
+ withCustomModels,
+ type SessionModelOverride,
+} from './models'
+import {ModelPicker,type ModelPickerValue} from './ModelPicker'
 import {
  IMAGE_ACCEPT,
  formatAttachmentFallbackTitle,
@@ -121,6 +140,9 @@ export type DraftSnapshot={
  access:Access|''
  mode?:'single'|'team'
  team?:TeamPlan|null
+ customModel?:boolean
+ ceoCustomModel?:boolean
+ pmCustomModel?:boolean
  userTouchedModel?:boolean
  userTouchedAccess?:boolean
 }
@@ -137,6 +159,11 @@ export type HomeComposerState={
  error:string
  mode?:'single'|'team'
  team?:TeamPlan|null
+ customModel?:boolean
+ ceoCustomModel?:boolean
+ pmCustomModel?:boolean
+ effortMemory?:ModelEffortMemory
+ customModels?:Partial<Record<ProviderId,string[]>>
  defaultsForProject?:string
  userTouchedModel?:boolean
  userTouchedAccess?:boolean
@@ -164,6 +191,8 @@ export function stripProjectMeta(p:Project):Project{
   path:p.path,
   ...(defaults.defaultAccess?{defaultAccess:defaults.defaultAccess}:{}),
   ...(defaults.defaultCeo?{defaultCeo:defaults.defaultCeo}:{}),
+  ...(defaults.defaultManager?{defaultManager:defaults.defaultManager}:{}),
+  ...(defaults.defaultTeam?{defaultTeam:defaults.defaultTeam}:{}),
  }
 }
 
@@ -178,6 +207,9 @@ function snapshotFromHome(home:HomeComposerState):DraftSnapshot{
   access:safeAccess,
   mode:home.mode,
   team:home.team??undefined,
+  ...(home.customModel?{customModel:true}:{}),
+  ...(home.ceoCustomModel?{ceoCustomModel:true}:{}),
+  ...(home.pmCustomModel?{pmCustomModel:true}:{}),
   userTouchedModel:home.userTouchedModel,
   userTouchedAccess:home.userTouchedAccess,
  }
@@ -214,13 +246,36 @@ export function findUnscopedDraftConflict(
  return null
 }
 
+function isExplicitTeamDraft(
+ plan:TeamPlan,
+ pmProvider:ProviderId|'',
+ pmModel:string,
+ pmEffort:string,
+ ceoCustom?:boolean,
+ pmCustom?:boolean,
+):boolean{
+ if(plan.ceoModel||ceoCustom||pmCustom)return true
+ if(plan.ceo!=='codex'&&plan.ceo!=='claude')return true
+ if(plan.ceoEffort!=='high'&&plan.ceoEffort!=='xhigh')return true
+ if(pmEffort!=='high'&&pmEffort!=='xhigh')return true
+ const legacyRoles=getTeamRoles({ceo:plan.ceo,ceoEffort:plan.ceoEffort})
+ if(pmProvider&&pmProvider!==legacyRoles.pm.provider)return true
+ if(pmModel&&pmModel!==legacyRoles.pm.model)return true
+ return false
+}
+
 export type ResolvedHomeDraft={
  mode:'single'|'team'
  team:TeamPlan
  pmEffort:TeamEffort
+ pmProvider:ProviderId|''
+ pmModel:string
  singleProvider:ProviderId|''
  singleModel:string
  singleEffort:string
+ customModel:boolean
+ ceoCustomModel:boolean
+ pmCustomModel:boolean
  access:Access
  hasExplicitAccess:boolean
  explicitAccess:Access|''
@@ -231,6 +286,7 @@ export function resolveEffectiveHomeDraft(
  effectiveProject:string,
  selectedProject:Project|undefined,
  managers:Manager[],
+ studioDefaults?:{managerDefault?:RoleDefault;teamDefault?:TeamRoleDefaults},
 ):ResolvedHomeDraft{
  const projectChanged=home.defaultsForProject!==undefined&&home.defaultsForProject!==effectiveProject
  const fromNoProject=home.defaultsForProject===''
@@ -274,6 +330,21 @@ export function resolveEffectiveHomeDraft(
   :projectChanged&&(!fromNoProject||!sourceTouchedModel)
    ?''
    :home.effort
+ const sourceCustomModel=saved
+  ?Boolean(saved.customModel)
+  :projectChanged&&(!fromNoProject||!sourceTouchedModel)
+   ?false
+   :Boolean(home.customModel)
+ const sourceCeoCustomModel=saved
+  ?Boolean(saved.ceoCustomModel)
+  :projectChanged&&(!fromNoProject||!sourceTouchedModel)
+   ?false
+   :Boolean(home.ceoCustomModel)
+ const sourcePmCustomModel=saved
+  ?Boolean(saved.pmCustomModel)
+  :projectChanged&&(!fromNoProject||!sourceTouchedModel)
+   ?false
+   :Boolean(home.pmCustomModel)
  const sourceAccess:Access|''=saved
   ?(saved.access==='auto'?'':saved.access)
   :projectChanged&&(!fromNoProject||!sourceTouchedAccess)
@@ -286,20 +357,56 @@ export function resolveEffectiveHomeDraft(
  let mode:'single'|'team'='single'
  let team:TeamPlan=DEFAULT_TEAM_PLAN
  let pmEffort:TeamEffort='high'
+ let pmProvider:ProviderId|''=''
+ let pmModel=''
+ let singleProvider:ProviderId|''=sourceProvider
+ let singleModel=sourceModel
+ let singleEffort=sourceEffort
+ let customModel=sourceCustomModel
+ let ceoCustomModel=sourceCeoCustomModel
+ let pmCustomModel=sourcePmCustomModel
 
  if(sourceMode==='team'||(sourceMode!=='single'&&normalizedSourceTeam)){
   mode='team'
   team=normalizedSourceTeam||DEFAULT_TEAM_PLAN
-  pmEffort=normalizeTeamEffort(sourceEffort)
+  const fallbackRoles=getTeamRoles(team,sourceProvider||sourceModel?{provider:sourceProvider||undefined,model:sourceModel||undefined}:undefined,managers)
+  pmProvider=sourceProvider||fallbackRoles.pm.provider
+  pmModel=sourcePmCustomModel?sourceModel:(sourceModel||fallbackRoles.pm.model)
+  const explicit=isExplicitTeamDraft(team,pmProvider,pmModel,sourceEffort,sourceCeoCustomModel,sourcePmCustomModel)
+  pmEffort=explicit?sourceEffort:normalizeTeamEffort(sourceEffort)
+ }else if(!hasExplicitModel&&defaults.defaultTeam){
+  mode='team'
+  team={ceo:defaults.defaultTeam.ceo.provider,ceoEffort:defaults.defaultTeam.ceo.effort,ceoModel:defaults.defaultTeam.ceo.model}
+  pmProvider=defaults.defaultTeam.pm.provider
+  pmModel=defaults.defaultTeam.pm.model
+  pmEffort=defaults.defaultTeam.pm.effort
+  ceoCustomModel=false
+  pmCustomModel=false
  }else if(!hasExplicitModel&&defaults.defaultCeo){
   mode='team'
   team={ceo:defaults.defaultCeo,ceoEffort:'high'}
+  const legacyRoles=getTeamRoles(team,undefined,managers)
+  pmProvider=legacyRoles.pm.provider
+  pmModel=legacyRoles.pm.model
   pmEffort='high'
+  ceoCustomModel=false
+  pmCustomModel=false
+ }else if(!hasExplicitModel&&defaults.defaultManager){
+  singleProvider=defaults.defaultManager.provider
+  singleModel=defaults.defaultManager.model
+  singleEffort=defaults.defaultManager.effort
+  customModel=false
+ }else if(!hasExplicitModel&&!singleProvider&&studioDefaults?.managerDefault){
+  singleProvider=studioDefaults.managerDefault.provider
+  singleModel=studioDefaults.managerDefault.model
+  singleEffort=studioDefaults.managerDefault.effort
+  customModel=false
  }
 
+ const resolvedPmProvider=pmProvider||(team.ceo==='codex'?'claude':'codex')
  const activeAccessList=mode==='team'
-  ?(managers.find(m=>m.provider===oppositeProvider(team.ceo))?.access||['read'])
-  :(resolveHomeManager(managers,sourceProvider).selectedManager?.access||[])
+  ?(managers.find(m=>m.provider===resolvedPmProvider)?.access||(resolvedPmProvider==='agy'?['read','auto']:['read']))
+  :(resolveHomeManager(managers,singleProvider).selectedManager?.access||[])
 
  const hasExplicitAccess=Boolean(sourceAccess&&(sourceTouchedAccess||!projectChanged||Boolean(saved)||fromNoProject))
  const access:Access=(sourceAccess&&activeAccessList.includes(sourceAccess))
@@ -310,9 +417,14 @@ export function resolveEffectiveHomeDraft(
   mode,
   team,
   pmEffort,
-  singleProvider:sourceProvider,
-  singleModel:sourceModel,
-  singleEffort:sourceEffort,
+  pmProvider,
+  pmModel,
+  singleProvider,
+  singleModel,
+  singleEffort,
+  customModel,
+  ceoCustomModel,
+  pmCustomModel,
   access,
   hasExplicitAccess,
   explicitAccess:sourceAccess,
@@ -349,6 +461,9 @@ export function switchHomeProjectState(
  let nextProvider:ProviderId|''=''
  let nextModel=''
  let nextEffort=''
+ let nextCustomModel=false
+ let nextCeoCustomModel=false
+ let nextPmCustomModel=false
  let nextAccess:Access|''=''
  let nextTouchedModel=false
  let nextTouchedAccess=false
@@ -359,6 +474,9 @@ export function switchHomeProjectState(
   nextProvider=saved.provider
   nextModel=saved.model
   nextEffort=saved.effort
+  nextCustomModel=Boolean(saved.customModel)
+  nextCeoCustomModel=Boolean(saved.ceoCustomModel)
+  nextPmCustomModel=Boolean(saved.pmCustomModel)
   // Never restore 'auto' on project switch.
   nextAccess=saved.access==='auto'?'':saved.access
   nextTouchedModel=Boolean(saved.userTouchedModel)
@@ -370,7 +488,16 @@ export function switchHomeProjectState(
    nextProvider=prev.provider
    nextModel=prev.model
    nextEffort=prev.effort
+   nextCustomModel=Boolean(prev.customModel)
+   nextCeoCustomModel=Boolean(prev.ceoCustomModel)
+   nextPmCustomModel=Boolean(prev.pmCustomModel)
    nextTouchedModel=true
+  }else if(defaults.defaultTeam){
+   nextMode='team'
+   nextTeam={ceo:defaults.defaultTeam.ceo.provider,ceoEffort:defaults.defaultTeam.ceo.effort,ceoModel:defaults.defaultTeam.ceo.model}
+   nextProvider=defaults.defaultTeam.pm.provider
+   nextModel=defaults.defaultTeam.pm.model
+   nextEffort=defaults.defaultTeam.pm.effort
   }else if(defaults.defaultCeo){
    const roles=getTeamRoles({ceo:defaults.defaultCeo,ceoEffort:'high'})
    nextMode='team'
@@ -378,27 +505,43 @@ export function switchHomeProjectState(
    nextProvider=roles.pm.provider
    nextModel=roles.pm.model
    nextEffort='high'
+  }else if(defaults.defaultManager){
+   nextProvider=defaults.defaultManager.provider
+   nextModel=defaults.defaultManager.model
+   nextEffort=defaults.defaultManager.effort
   }
   if(prev.userTouchedAccess&&prev.access!=='auto'){
    nextAccess=prev.access
    nextTouchedAccess=true
   }else{
+   const pmProv=nextProvider||(nextTeam&&nextTeam.ceo==='codex'?'claude':'codex')
    const allowed=nextMode==='team'
-    ?(managers.find(m=>m.provider===oppositeProvider((nextTeam||DEFAULT_TEAM_PLAN).ceo))?.access||['read'])
+    ?(managers.find(m=>m.provider===pmProv)?.access||(pmProv==='agy'?['read','auto']:['read']))
     :(resolveHomeManager(managers,nextProvider).selectedManager?.access||[])
    nextAccess=nextProjectObj&&allowed.length?pickSafeAccess(allowed,defaults.defaultAccess):''
   }
  }else{
-  if(defaults.defaultCeo){
+  if(defaults.defaultTeam){
+   nextMode='team'
+   nextTeam={ceo:defaults.defaultTeam.ceo.provider,ceoEffort:defaults.defaultTeam.ceo.effort,ceoModel:defaults.defaultTeam.ceo.model}
+   nextProvider=defaults.defaultTeam.pm.provider
+   nextModel=defaults.defaultTeam.pm.model
+   nextEffort=defaults.defaultTeam.pm.effort
+  }else if(defaults.defaultCeo){
    const roles=getTeamRoles({ceo:defaults.defaultCeo,ceoEffort:'high'})
    nextMode='team'
    nextTeam={ceo:defaults.defaultCeo,ceoEffort:'high'}
    nextProvider=roles.pm.provider
    nextModel=roles.pm.model
    nextEffort='high'
+  }else if(defaults.defaultManager){
+   nextProvider=defaults.defaultManager.provider
+   nextModel=defaults.defaultManager.model
+   nextEffort=defaults.defaultManager.effort
   }
+  const pmProv=nextProvider||(nextTeam&&nextTeam.ceo==='codex'?'claude':'codex')
   const allowed=nextMode==='team'
-   ?(managers.find(m=>m.provider===oppositeProvider((nextTeam||DEFAULT_TEAM_PLAN).ceo))?.access||['read'])
+   ?(managers.find(m=>m.provider===pmProv)?.access||(pmProv==='agy'?['read','auto']:['read']))
    :(resolveHomeManager(managers,nextProvider).selectedManager?.access||[])
   nextAccess=nextProjectObj&&allowed.length?pickSafeAccess(allowed,defaults.defaultAccess):''
  }
@@ -412,6 +555,9 @@ export function switchHomeProjectState(
   provider:nextProvider,
   model:nextModel,
   effort:nextEffort,
+  customModel:nextCustomModel,
+  ceoCustomModel:nextCeoCustomModel,
+  pmCustomModel:nextPmCustomModel,
   access:nextAccess,
   error:'',
   mode:nextMode,
@@ -453,16 +599,27 @@ export function applyProjectDefaultsToHome(
  let nextProvider:ProviderId|''=''
  let nextModel=''
  let nextEffort=''
- if(defaults.defaultCeo){
+ if(defaults.defaultTeam){
+  nextMode='team'
+  nextTeam={ceo:defaults.defaultTeam.ceo.provider,ceoEffort:defaults.defaultTeam.ceo.effort,ceoModel:defaults.defaultTeam.ceo.model}
+  nextProvider=defaults.defaultTeam.pm.provider
+  nextModel=defaults.defaultTeam.pm.model
+  nextEffort=defaults.defaultTeam.pm.effort
+ }else if(defaults.defaultCeo){
   const roles=getTeamRoles({ceo:defaults.defaultCeo,ceoEffort:'high'})
   nextMode='team'
   nextTeam={ceo:defaults.defaultCeo,ceoEffort:'high'}
   nextProvider=roles.pm.provider
   nextModel=roles.pm.model
   nextEffort='high'
+ }else if(defaults.defaultManager){
+  nextProvider=defaults.defaultManager.provider
+  nextModel=defaults.defaultManager.model
+  nextEffort=defaults.defaultManager.effort
  }
+ const pmProv=nextProvider||(nextTeam&&nextTeam.ceo==='codex'?'claude':'codex')
  const allowed=nextMode==='team'
-  ?(managers.find(m=>m.provider===oppositeProvider((nextTeam||DEFAULT_TEAM_PLAN).ceo))?.access||['read'])
+  ?(managers.find(m=>m.provider===pmProv)?.access||(pmProv==='agy'?['read','auto']:['read']))
   :(resolveHomeManager(managers,nextProvider).selectedManager?.access||[])
  const nextAccess=allowed.length?pickSafeAccess(allowed,defaults.defaultAccess):''
  return {
@@ -475,6 +632,9 @@ export function applyProjectDefaultsToHome(
   provider:nextProvider,
   model:nextModel,
   effort:nextEffort,
+  customModel:false,
+  ceoCustomModel:false,
+  pmCustomModel:false,
   access:nextAccess,
   error:'',
   defaultsForProject:project.id,
@@ -619,23 +779,34 @@ export function formatQueuedRemoveLabel(index:number,text:string,imageCount=0):s
 }
 
 export function resolveSessionSendModel(
- models:readonly {id:string;efforts:readonly string[]}[],
+ models:readonly {id:string;efforts:readonly string[];supportsDefaultEffort?:boolean}[],
  candidateModel:string,
  candidateEffort:string,
  fallbackModel:string,
  fallbackEffort:string,
-):{model:string;effort:string}{
+ customModel?:boolean,
+):{model:string;effort:string;customModel?:boolean}{
+ if(customModel){
+  const id=candidateModel.trim()
+  const normEf=candidateEffort.trim().toLowerCase()==='default'?'':candidateEffort.trim().toLowerCase()
+  return {model:id,effort:normEf,customModel:true}
+ }
  const matchedCandidate=candidateModel?models.find(m=>m.id===candidateModel):undefined
  const matchedFallback=fallbackModel?models.find(m=>m.id===fallbackModel):undefined
  const chosen=matchedCandidate||matchedFallback
  const model=chosen?chosen.id:(fallbackModel||'')
  const efforts=chosen?.efforts||[]
+ const allowCandidateDefault=Boolean(matchedCandidate&&candidateEffort===''&&matchedCandidate.supportsDefaultEffort)
+ const normFallbackEffort=fallbackEffort==='default'?'':fallbackEffort
+ const allowFallbackDefault=Boolean(!matchedCandidate&&candidateEffort===''&&normFallbackEffort===''&&chosen?.supportsDefaultEffort)
  const allowCandidateEffort=Boolean(candidateEffort)&&(!candidateModel||Boolean(matchedCandidate))
- const effort=(allowCandidateEffort&&efforts.includes(candidateEffort))
-  ?candidateEffort
-  :(fallbackEffort&&(efforts.length===0||efforts.includes(fallbackEffort)))
-   ?fallbackEffort
-   :pickEffort([...efforts],fallbackEffort)
+ const effort=allowCandidateDefault||allowFallbackDefault
+  ?''
+  :(allowCandidateEffort&&efforts.includes(candidateEffort))
+   ?candidateEffort
+   :(normFallbackEffort&&(efforts.length===0||efforts.includes(normFallbackEffort)))
+    ?normFallbackEffort
+    :pickEffort([...efforts],normFallbackEffort)
  return {model,effort}
 }
 
@@ -835,7 +1006,7 @@ function areAttachmentsEqual(a?:readonly Attachment[],b?:readonly Attachment[]):
 function areTeamPlansEqual(a?:TeamPlan|null,b?:TeamPlan|null):boolean{
  if(a===b)return true
  if(!a||!b)return false
- return a.ceo===b.ceo&&a.ceoEffort===b.ceoEffort
+ return a.ceo===b.ceo&&a.ceoEffort===b.ceoEffort&&a.ceoModel===b.ceoModel
 }
 
 function areToolItemsEqual(a:readonly Message[],b:readonly Message[]):boolean{
@@ -890,6 +1061,9 @@ export type ChatMessageRowProps={
  isRunning:boolean
  access?:Access
  teamPlan:TeamPlan|null
+ pmProvider?:ProviderId
+ pmModel?:string
+ managers?:readonly Manager[]
  onRender?:(id:string)=>void
 }
 
@@ -902,6 +1076,9 @@ function areChatMessageRowPropsEqual(prev:ChatMessageRowProps,next:ChatMessageRo
   &&prev.delivery===next.delivery
   &&prev.isRunning===next.isRunning
   &&prev.access===next.access
+  &&prev.pmProvider===next.pmProvider
+  &&prev.pmModel===next.pmModel
+  &&prev.managers===next.managers
   &&prev.onRender===next.onRender
   &&areTeamPlansEqual(prev.teamPlan,next.teamPlan)
   &&areAttachmentsEqual(prev.images,next.images)
@@ -918,6 +1095,9 @@ export const ChatMessageRow=memo(function ChatMessageRow({
  isRunning,
  access,
  teamPlan,
+ pmProvider,
+ pmModel,
+ managers,
  onRender,
 }:ChatMessageRowProps){
  onRender?.(id)
@@ -950,7 +1130,7 @@ export const ChatMessageRow=memo(function ChatMessageRow({
  }
  if(role==='error')return <p className="chat-msg-error">{text}</p>
  if(teamPlan&&agent){
-  return <TeamMessageBlock agent={agent} plan={teamPlan} access={access||'read'} at={at}>
+  return <TeamMessageBlock agent={agent} plan={teamPlan} access={access||'read'} at={at} pmProvider={pmProvider} pmModel={pmModel} managers={managers}>
    <Markdown text={text}/>
   </TeamMessageBlock>
  }
@@ -964,6 +1144,9 @@ export type ChatTranscriptProps={
  isRunning:boolean
  access?:Access
  teamPlan:TeamPlan|null
+ pmProvider?:ProviderId
+ pmModel?:string
+ managers?:readonly Manager[]
  onRowRender?:(id:string)=>void
 }
 
@@ -972,6 +1155,9 @@ export const ChatTranscript=memo(function ChatTranscript({
  isRunning,
  access,
  teamPlan,
+ pmProvider,
+ pmModel,
+ managers,
  onRowRender,
 }:ChatTranscriptProps){
  return <>{blocks.map(b=>{
@@ -992,12 +1178,18 @@ export const ChatTranscript=memo(function ChatTranscript({
    isRunning={rowIsRunning}
    access={rowAccess}
    teamPlan={rowTeamPlan}
+   pmProvider={rowTeamPlan?pmProvider:undefined}
+   pmModel={rowTeamPlan?pmModel:undefined}
+   managers={rowTeamPlan?managers:undefined}
    onRender={onRowRender}
   />
  })}</>
 },(prev,next)=>prev.blocks===next.blocks
  &&prev.isRunning===next.isRunning
  &&prev.access===next.access
+ &&prev.pmProvider===next.pmProvider
+ &&prev.pmModel===next.pmModel
+ &&prev.managers===next.managers
  &&prev.onRowRender===next.onRowRender
  &&areTeamPlansEqual(prev.teamPlan,next.teamPlan))
 
@@ -1453,7 +1645,13 @@ export default function Chat({
  const [dispatchError,setDispatchError]=useState('')
  const [dispatchNotice,setDispatchNotice]=useState('')
  const [deliveryAnnouncement,setDeliveryAnnouncement]=useState('')
- const [modelOverrideByKey,setModelOverrideByKey]=useState<Record<string,{model?:string;effort?:string}>>({})
+ const [modelOverrideByKey,setModelOverrideByKey]=useState<Record<string,SessionModelOverride>>({})
+ const [clientPrefs,setClientPrefs]=useState<{
+  managerEffortByModel:ModelEffortMemory
+  customModels:Partial<Record<ProviderId,string[]>>
+  managerDefault?:RoleDefault
+  teamDefault?:TeamRoleDefaults
+ }>({managerEffortByModel:{},customModels:{}})
  const [pendingByKey,setPendingByKey]=useState<Record<string,PendingImage[]>>({})
  const [attachErrorsByKey,setAttachErrorsByKey]=useState<Record<string,string>>({})
  const [dragOver,setDragOver]=useState(false)
@@ -1560,9 +1758,74 @@ export default function Chat({
   setAttachErrorsByKey(prev=>reconcilePerChatErrors(prev,key,message))
  }
 
- const providerSelectId=useId()
- const modelSelectId=useId()
- const effortSelectId=useId()
+ useEffect(()=>{
+  const prefs=loadClientModelPrefs()
+  setClientPrefs({
+   managerEffortByModel:prefs.managerEffortByModel||{},
+   customModels:prefs.customModels||{},
+   managerDefault:prefs.managerDefault,
+   teamDefault:prefs.teamDefault,
+  })
+  const savedOverrides=loadSessionModelOverrides()
+  if(Object.keys(savedOverrides).length>0){
+   setModelOverrideByKey(prev=>({...savedOverrides,...prev}))
+  }
+ },[])
+
+ const mergedCustomModels=useMemo<Partial<Record<ProviderId,string[]>>>(()=>{
+  const out:Partial<Record<ProviderId,string[]>>={}
+  const sources=[s.config.customModels,clientPrefs.customModels,home.customModels]
+  for(const p of ['codex','claude','agy'] as const){
+   const seen=new Set<string>()
+   const list:string[]=[]
+   for(const src of sources){
+    for(const raw of src?.[p]||[]){
+     const check=validateCustomModelId(raw,p)
+     if(!check.ok)continue
+     const key=check.id.toLowerCase()
+     if(seen.has(key))continue
+     seen.add(key)
+     list.push(check.id)
+    }
+   }
+   if(list.length)out[p]=list
+  }
+  return out
+ },[s.config.customModels,clientPrefs.customModels,home.customModels])
+
+ const effectiveManagers=useMemo(
+  ()=>withCustomModels(s.managers,mergedCustomModels),
+  [s.managers,mergedCustomModels],
+ )
+
+ const effortMemory=useMemo<ModelEffortMemory>(
+  ()=>({
+   ...(s.config.managerEffortByModel||{}),
+   ...(clientPrefs.managerEffortByModel||{}),
+   ...(home.effortMemory||{}),
+  }),
+  [s.config.managerEffortByModel,clientPrefs.managerEffortByModel,home.effortMemory],
+ )
+
+ const persistEffortMemory=useCallback((patch?:ModelEffortMemory)=>{
+  if(!patch||!Object.keys(patch).length)return
+  setClientPrefs(prev=>({
+   ...prev,
+   managerEffortByModel:{...prev.managerEffortByModel,...patch},
+  }))
+  saveClientModelPrefs({managerEffortByModel:patch})
+ },[])
+
+ const persistCustomModelId=useCallback((provider:ProviderId,rawId:string)=>{
+  const check=validateCustomModelId(rawId,provider)
+  if(!check.ok)return
+  setClientPrefs(prev=>({
+   ...prev,
+   customModels:addCustomModelToMap(prev.customModels,provider,check.id),
+  }))
+  saveClientModelPrefs({customModels:{[provider]:[check.id]}})
+ },[])
+
  const teamCeoEffortId=useId()
  const teamPmEffortId=useId()
 
@@ -1686,9 +1949,17 @@ export default function Chat({
   dragDepthRef.current=0
  },[imageKey])
 
+ const studioDefaults=useMemo(
+  ()=>({
+   managerDefault:s.config.managerDefault||clientPrefs.managerDefault,
+   teamDefault:s.config.teamDefault||clientPrefs.teamDefault,
+  }),
+  [s.config.managerDefault,clientPrefs.managerDefault,s.config.teamDefault,clientPrefs.teamDefault],
+ )
+
  const resolvedHome=useMemo(
-  ()=>resolveEffectiveHomeDraft(home,effectiveHomeProject,selectedHomeProject,s.managers),
-  [home,effectiveHomeProject,selectedHomeProject,s.managers],
+  ()=>resolveEffectiveHomeDraft(home,effectiveHomeProject,selectedHomeProject,s.managers,studioDefaults),
+  [home,effectiveHomeProject,selectedHomeProject,s.managers,studioDefaults],
  )
  const homeMode=resolvedHome.mode
  const effectiveTeam=resolvedHome.team
@@ -1698,9 +1969,34 @@ export default function Chat({
   ?(home.draftsByProject?.[effectiveHomeProject]?.text||'')
   :home.text
 
+ const homeTeamPmOverride=useMemo(()=>{
+  if(homeMode!=='team')return undefined
+  const isExplicit=isExplicitTeamDraft(
+   effectiveTeam,
+   resolvedHome.pmProvider,
+   resolvedHome.pmModel,
+   effectiveTeamPmEffort,
+   resolvedHome.ceoCustomModel,
+   resolvedHome.pmCustomModel,
+  )
+  if(!isExplicit)return undefined
+  const baseRoles=getTeamRoles(effectiveTeam,resolvedHome.pmProvider||resolvedHome.pmModel?{provider:resolvedHome.pmProvider||undefined,model:resolvedHome.pmModel||undefined}:undefined,effectiveManagers)
+  return {
+   provider:resolvedHome.pmProvider||baseRoles.pm.provider,
+   model:resolvedHome.pmCustomModel?resolvedHome.pmModel:(resolvedHome.pmModel||baseRoles.pm.model),
+   ...(resolvedHome.pmCustomModel?{customModel:true}:{}),
+  }
+ },[homeMode,effectiveTeam,resolvedHome.pmProvider,resolvedHome.pmModel,effectiveTeamPmEffort,resolvedHome.ceoCustomModel,resolvedHome.pmCustomModel,effectiveManagers])
+
  const teamAvailability=useMemo(
-  ()=>resolveTeamAvailability(s.managers,effectiveTeam,effectiveTeamPmEffort),
-  [s.managers,effectiveTeam,effectiveTeamPmEffort],
+  ()=>resolveTeamAvailability(
+   homeTeamPmOverride?effectiveManagers:s.managers,
+   effectiveTeam,
+   effectiveTeamPmEffort,
+   homeTeamPmOverride,
+   {ceoCustomModel:resolvedHome.ceoCustomModel,savedCustomModels:mergedCustomModels},
+  ),
+  [homeTeamPmOverride,effectiveManagers,s.managers,effectiveTeam,effectiveTeamPmEffort,resolvedHome.ceoCustomModel,mergedCustomModels],
  )
 
  const {
@@ -1709,10 +2005,42 @@ export default function Chat({
   explicitUnavailable:explicitProviderUnavailable,
   hasAvailableManager,
  }=useMemo(()=>resolveHomeManager(s.managers,resolvedHome.singleProvider),[s.managers,resolvedHome.singleProvider])
- const homeModels=homeManager?.models||[]
- const homeModel=homeModels.find(m=>m.id===resolvedHome.singleModel)||homeModels[0]
- const homeEfforts=homeModel?.efforts||[]
- const effectiveHomeEffort=pickEffort(homeEfforts,resolvedHome.singleEffort)
+ const homeEffectiveMgr=useMemo(
+  ()=>homeManager?effectiveManagers.find(m=>m.provider===homeManager.provider)||homeManager:undefined,
+  [effectiveManagers,homeManager],
+ )
+ const homeModels=homeEffectiveMgr?.models||[]
+ const isHomeCustomModel=Boolean(resolvedHome.customModel)
+ const homeListedModel=resolvedHome.singleModel?homeModels.find(m=>m.id===resolvedHome.singleModel):undefined
+ const homeCustomCheck=isHomeCustomModel&&homeEffectiveMgr
+  ?validateCustomModelId(resolvedHome.singleModel,homeEffectiveMgr.provider)
+  :null
+ const homeModel:ManagerModel|undefined=isHomeCustomModel
+  ?(homeCustomCheck&&homeCustomCheck.ok
+   ?(homeListedModel||buildCustomModelOption(homeEffectiveMgr!.provider,homeCustomCheck.id))
+   :undefined)
+  :(resolvedHome.singleModel
+   ?homeListedModel
+   :homeModels[0])
+ const effectiveHomeEffort:string=useMemo(()=>{
+  if(!homeModel)return resolvedHome.singleEffort
+  const raw=resolvedHome.singleEffort==='default'?'':resolvedHome.singleEffort
+  if(raw!=='')return raw
+  if(home.userTouchedModel||isHomeCustomModel||Boolean(studioDefaults.managerDefault)||Boolean(selectedHomeProject?.defaultManager)){
+   if(homeModel.supportsDefaultEffort)return ''
+  }
+  return recallEffortForModel(effortMemory,homeEffectiveMgr!.provider,homeModel.id,homeModel)
+ },[homeModel,resolvedHome.singleEffort,home.userTouchedModel,isHomeCustomModel,studioDefaults.managerDefault,selectedHomeProject?.defaultManager,effortMemory,homeEffectiveMgr])
+ const homeEffortSupported=homeModel?isEffortSupportedByModel(homeModel,effectiveHomeEffort):false
+ const homeSelectionError:string=homeMode!=='single'||!homeManager?.available||explicitProviderUnavailable
+  ?''
+  :isHomeCustomModel&&homeCustomCheck&&!homeCustomCheck.ok
+   ?homeCustomCheck.error
+   :!homeModel&&resolvedHome.singleModel
+    ?`Model "${resolvedHome.singleModel}" is not in the ${homeManager.label} catalog. Pick a listed model or use Custom model ID.`
+    :homeModel&&!homeEffortSupported
+     ?`Effort "${effortLabel(effectiveHomeEffort)}" is not supported for ${homeModel.label}.`
+     :''
  const effectiveHomeAccess:Access=resolvedHome.access
 
  const homeTextRef=useRef(displayedHomeText)
@@ -1722,20 +2050,23 @@ export default function Chat({
  // Also isolate per-project drafts and prevent role/permission carryover if project changes externally.
  const managersRef=useRef(s.managers)
  managersRef.current=s.managers
+ const studioDefaultsRef=useRef(studioDefaults)
+ studioDefaultsRef.current=studioDefaults
  useEffect(()=>{
   if(selected)return
   if(home.defaultsForProject===effectiveHomeProject)return
   const projObj=selectedHomeProject
   const mgrs=managersRef.current
+  const stDef=studioDefaultsRef.current
   setHome(prev=>{
    if(prev.defaultsForProject===effectiveHomeProject)return prev
    if(prev.defaultsForProject!==undefined){
     return switchHomeProjectState(prev,prev.defaultsForProject,effectiveHomeProject,projObj,mgrs)
    }
-   const resolved=resolveEffectiveHomeDraft(prev,effectiveHomeProject,projObj,mgrs)
+   const resolved=resolveEffectiveHomeDraft(prev,effectiveHomeProject,projObj,mgrs,stDef)
    const defaults=readProjectDefaults(projObj)
    if(resolved.mode==='team'){
-    const roles=getTeamRoles(resolved.team)
+    const roles=getTeamRoles(resolved.team,resolved.pmProvider||resolved.pmModel?{provider:resolved.pmProvider||undefined,model:resolved.pmModel||undefined}:undefined,mgrs)
     return {
      ...prev,
      mode:'team',
@@ -1749,7 +2080,7 @@ export default function Chat({
    }
    return {
     ...prev,
-    mode:prev.mode||(defaults.defaultCeo?'team':'single'),
+    mode:prev.mode||(defaults.defaultCeo||defaults.defaultTeam?'team':'single'),
     team:prev.team??null,
     access:prev.access||(defaults.defaultAccess?resolved.access:''),
     defaultsForProject:effectiveHomeProject,
@@ -1769,12 +2100,13 @@ export default function Chat({
  const composerValue=selected?sessionDraft:displayedHomeText
  const rawTeamCeo=headerData?.team?.ceo
  const rawTeamCeoEffort=headerData?.team?.ceoEffort
+ const rawTeamCeoModel=headerData?.team?.ceoModel
  const sessionTeam=useMemo(
-  ()=>rawTeamCeo?normalizeTeamPlan({ceo:rawTeamCeo,ceoEffort:rawTeamCeoEffort}):null,
-  [rawTeamCeo,rawTeamCeoEffort],
+  ()=>rawTeamCeo?normalizeTeamPlan({ceo:rawTeamCeo,ceoEffort:rawTeamCeoEffort,...(rawTeamCeoModel?{ceoModel:rawTeamCeoModel}:{})}):null,
+  [rawTeamCeo,rawTeamCeoEffort,rawTeamCeoModel],
  )
  const sessionPhase:TeamPhase|undefined=headerData?.phase
- const sessionTeamPmEffort:TeamEffort=normalizeTeamEffort(headerData?.effort)
+ const sessionTeamPmEffort:TeamEffort=sessionTeam?.ceoModel?(headerData?.effort??''):normalizeTeamEffort(headerData?.effort)
 
  const activeProposal=useMemo(()=>{
   if(!activeSession||!activeSession.proposal||!activeSession.proposalMessageId)return null
@@ -1866,7 +2198,7 @@ export default function Chat({
   setDispatchError('')
  },[activeProposalId])
 
- const sessionManager=headerData?s.managers.find(m=>m.provider===headerData.provider):undefined
+ const sessionManager=headerData?effectiveManagers.find(m=>m.provider===headerData.provider):undefined
  const composerModels=sessionManager?.models||[]
  const headerModel=headerData?.model
  const headerEffort=headerData?.effort
@@ -1875,17 +2207,26 @@ export default function Chat({
   ()=>resolveSessionSendModel(
    composerModels,
    sessionModelOverride?.model||'',
-   sessionModelOverride?.effort||'',
+   sessionModelOverride?.effort??'',
    headerModel||'',
-   headerEffort||'medium',
+   headerEffort??'',
+   sessionModelOverride?.customModel,
   ),
-  [composerModels,sessionModelOverride?.model,sessionModelOverride?.effort,headerModel,headerEffort],
+  [composerModels,sessionModelOverride?.model,sessionModelOverride?.effort,sessionModelOverride?.customModel,headerModel,headerEffort],
  )
  const effectiveSessionModel=resolvedSessionModel.model
  const effectiveSessionEffort=resolvedSessionModel.effort
+ const isSessionCustomModel=Boolean(resolvedSessionModel.customModel)
+ const sessionCustomCheck=isSessionCustomModel&&headerData
+  ?validateCustomModelId(effectiveSessionModel,headerData.provider)
+  :null
 
- const activeComposerModel=composerModels.find(m=>m.id===effectiveSessionModel)||composerModels[0]
- const composerEfforts=activeComposerModel?.efforts||[]
+ const activeComposerModel=isSessionCustomModel
+  ?(sessionCustomCheck&&sessionCustomCheck.ok&&headerData?buildCustomModelOption(headerData.provider,sessionCustomCheck.id):undefined)
+  :(composerModels.find(m=>m.id===effectiveSessionModel)||composerModels[0])
+ const sessionOverrideError=!sessionTeam&&isSessionCustomModel&&sessionCustomCheck&&!sessionCustomCheck.ok
+  ?sessionCustomCheck.error
+  :''
 
  const messages=useMemo(()=>activeSession?.messages||EMPTY_MESSAGES,[activeSession?.messages])
  activeQueueRef.current=activeSession?.queue
@@ -2016,12 +2357,14 @@ export default function Chat({
    :(hasAvailableManager
     &&!explicitProviderUnavailable
     &&Boolean(homeManager?.available)
-    &&Boolean(homeModel)))
+    &&Boolean(homeModel)
+    &&homeEffortSupported))
 
  const canSendSession=!isSending
   &&Boolean(selected)
   &&(Boolean(sessionDraft.trim())||pendingImages.length>0)
   &&!emptyDispatch
+  &&!sessionOverrideError
 
  function addPendingImages(files:File[],targetKey=imageKey){
   if(!files.length)return
@@ -2140,17 +2483,26 @@ export default function Chat({
     ?switchHomeProjectState(prev,prev.defaultsForProject,effectiveHomeProject,selectedHomeProject,s.managers)
     :prev
    if(nextMode==='team'){
-    const plan=normalizeTeamPlan(base.team)||DEFAULT_TEAM_PLAN
-    const roles=getTeamRoles(plan)
-    const pmMgr=s.managers.find(m=>m.provider===roles.pm.provider)
+    const defTeam=studioDefaults.teamDefault
+    const existingPlan=normalizeTeamPlan(base.team)
+    const plan=existingPlan||(defTeam?{ceo:defTeam.ceo.provider,ceoEffort:defTeam.ceo.effort,ceoModel:defTeam.ceo.model}:DEFAULT_TEAM_PLAN)
+    const roles=getTeamRoles(plan,defTeam&&!existingPlan?defTeam.pm:undefined,effectiveManagers)
+    const pmProvider=roles.pm.provider
+    const pmModel=roles.pm.model
+    const pmEffort=existingPlan
+     ?(base.mode==='team'?base.effort:'high')
+     :(defTeam?defTeam.pm.effort:'high')
+    const pmMgr=effectiveManagers.find(m=>m.provider===pmProvider)
     const safePrevAccess:Access|''=base.access&&base.access!=='auto'&&pmMgr?.access.includes(base.access)?base.access:''
     return {
      ...base,
      mode:'team',
      team:plan,
-     provider:roles.pm.provider,
-     model:roles.pm.model,
-     effort:normalizeTeamEffort(base.mode==='team'?base.effort:'high'),
+     provider:pmProvider,
+     model:pmModel,
+     effort:pmEffort,
+     ceoCustomModel:existingPlan?Boolean(base.ceoCustomModel):false,
+     pmCustomModel:existingPlan?Boolean(base.pmCustomModel):false,
      access:safePrevAccess,
      userTouchedModel:true,
      defaultsForProject:effectiveHomeProject,
@@ -2158,14 +2510,17 @@ export default function Chat({
     }
    }
    const fallbackMgr=pickAvailable
-    ?s.managers.find(m=>m.available)
-    :(s.managers.find(m=>m.provider===base.provider&&m.available)||s.managers.find(m=>m.available))
+    ?effectiveManagers.find(m=>m.available)
+    :(effectiveManagers.find(m=>m.provider===base.provider&&m.available)||effectiveManagers.find(m=>m.available))
    const mdl=fallbackMgr?.models[0]
-   const keepCurrent=!pickAvailable&&base.provider&&s.managers.some(m=>m.provider===base.provider&&m.available)
+   const keepCurrent=!pickAvailable&&base.provider&&effectiveManagers.some(m=>m.provider===base.provider&&m.available)
    const nextProvider:ProviderId|''=keepCurrent?base.provider:(fallbackMgr?.provider||'')
    const nextModel=keepCurrent?(base.model||mdl?.id||''):(mdl?.id||'')
-   const nextMgr=s.managers.find(m=>m.provider===nextProvider)
-   const nextEfforts=nextMgr?.models.find(m=>m.id===nextModel)?.efforts||[]
+   const nextMgr=effectiveManagers.find(m=>m.provider===nextProvider)
+   const nextObj=nextMgr?.models.find(m=>m.id===nextModel)
+   const nextEffort=nextProvider&&nextModel
+    ?recallEffortForModel(effortMemory,nextProvider,nextModel,nextObj,keepCurrent?base.effort:undefined)
+    :''
    const safeAccess:Access|''=base.access&&base.access!=='auto'&&nextMgr?.access.includes(base.access)?base.access:''
    return {
     ...base,
@@ -2173,7 +2528,10 @@ export default function Chat({
     team:null,
     provider:nextProvider,
     model:nextModel,
-    effort:pickEffort(nextEfforts,keepCurrent?base.effort:''),
+    effort:nextEffort,
+    customModel:keepCurrent?Boolean(base.customModel):false,
+    ceoCustomModel:false,
+    pmCustomModel:false,
     access:safeAccess,
     userTouchedModel:true,
     defaultsForProject:effectiveHomeProject,
@@ -2184,22 +2542,32 @@ export default function Chat({
 
  function handleHomeTeamSwap(){
   setHome(prev=>{
-   const resolved=resolveEffectiveHomeDraft(prev,effectiveHomeProject,selectedHomeProject,s.managers)
-   const nextCeo=oppositeProvider(resolved.team.ceo)
+   const resolved=resolveEffectiveHomeDraft(prev,effectiveHomeProject,selectedHomeProject,s.managers,studioDefaults)
+   const curRoles=getTeamRoles(resolved.team,resolved.pmProvider||resolved.pmModel?{provider:resolved.pmProvider||undefined,model:resolved.pmModel||undefined}:undefined,effectiveManagers)
+   const nextCeoProvider=curRoles.pm.provider
+   const nextCeoModel=curRoles.pm.model
    const nextCeoEffort=resolved.pmEffort
+   const nextPmProvider=curRoles.ceo.provider
+   const nextPmModel=curRoles.ceo.model
    const nextPmEffort=resolved.team.ceoEffort
-   const nextTeam:TeamPlan={ceo:nextCeo,ceoEffort:nextCeoEffort}
-   const roles=getTeamRoles(nextTeam)
-   const nextPmMgr=s.managers.find(m=>m.provider===roles.pm.provider)
+   const nextCeoCustom=resolved.pmCustomModel
+   const nextPmCustom=resolved.ceoCustomModel
+   const explicit=isExplicitTeamDraft({ceo:nextCeoProvider,ceoEffort:nextCeoEffort,ceoModel:nextCeoModel},nextPmProvider,nextPmModel,nextPmEffort,nextCeoCustom,nextPmCustom)
+   const nextTeam:TeamPlan=explicit
+    ?{ceo:nextCeoProvider,ceoEffort:nextCeoEffort,ceoModel:nextCeoModel}
+    :{ceo:nextCeoProvider as 'codex'|'claude',ceoEffort:normalizeTeamEffort(nextCeoEffort)}
+   const nextPmMgr=effectiveManagers.find(m=>m.provider===nextPmProvider)
    // Never carry 'auto' across a CEO/PM swap.
    const safeAccess:Access|''=prev.access&&prev.access!=='auto'&&nextPmMgr?.access.includes(prev.access)?prev.access:''
    return {
     ...prev,
     mode:'team',
     team:nextTeam,
-    provider:roles.pm.provider,
-    model:roles.pm.model,
+    provider:nextPmProvider,
+    model:nextPmModel,
     effort:nextPmEffort,
+    ceoCustomModel:nextCeoCustom,
+    pmCustomModel:nextPmCustom,
     access:safeAccess,
     userTouchedModel:true,
     defaultsForProject:effectiveHomeProject,
@@ -2211,11 +2579,11 @@ export default function Chat({
  function handleHomeTeamEffort(role:'ceo'|'pm',next:TeamEffort){
   const safeEffort=normalizeTeamEffort(next)
   setHome(prev=>{
-   const resolved=resolveEffectiveHomeDraft(prev,effectiveHomeProject,selectedHomeProject,s.managers)
+   const resolved=resolveEffectiveHomeDraft(prev,effectiveHomeProject,selectedHomeProject,s.managers,studioDefaults)
    const nextTeam:TeamPlan=role==='ceo'
-    ?{ceo:resolved.team.ceo,ceoEffort:safeEffort}
+    ?{...resolved.team,ceoEffort:safeEffort}
     :resolved.team
-   const roles=getTeamRoles(nextTeam)
+   const roles=getTeamRoles(nextTeam,resolved.pmProvider||resolved.pmModel?{provider:resolved.pmProvider||undefined,model:resolved.pmModel||undefined}:undefined,effectiveManagers)
    const nextPmEffort=role==='pm'?safeEffort:resolved.pmEffort
    return {
     ...prev,
@@ -2231,37 +2599,76 @@ export default function Chat({
   })
  }
 
- function handleHomeProviderChange(next:ProviderId){
-  const mgr=s.managers.find(m=>m.provider===next)
-  const mdl=mgr?.models[0]
+ function handleHomeTeamRoleChange(role:'ceo'|'pm',next:ModelPickerValue,memoryPatch?:ModelEffortMemory){
+  persistEffortMemory(memoryPatch)
+  setHome(prev=>{
+   const resolved=resolveEffectiveHomeDraft(prev,effectiveHomeProject,selectedHomeProject,s.managers,studioDefaults)
+   const curRoles=getTeamRoles(resolved.team,resolved.pmProvider||resolved.pmModel?{provider:resolved.pmProvider||undefined,model:resolved.pmModel||undefined}:undefined,effectiveManagers)
+   const ceoProvider=role==='ceo'?next.provider:curRoles.ceo.provider
+   const ceoModel=role==='ceo'?next.model:curRoles.ceo.model
+   const ceoEffort=role==='ceo'?next.effort:resolved.team.ceoEffort
+   const ceoCustom=role==='ceo'?Boolean(next.customModel):resolved.ceoCustomModel
+   const pmProvider=role==='pm'?next.provider:curRoles.pm.provider
+   const pmModel=role==='pm'?next.model:curRoles.pm.model
+   const pmEffort=role==='pm'?next.effort:resolved.pmEffort
+   const pmCustom=role==='pm'?Boolean(next.customModel):resolved.pmCustomModel
+   const nextPmMgr=effectiveManagers.find(m=>m.provider===pmProvider)
+   const safeAccess:Access|''=prev.access&&prev.access!=='auto'&&nextPmMgr?.access.includes(prev.access)?prev.access:''
+   return {
+    ...prev,
+    mode:'team',
+    team:{ceo:ceoProvider,ceoEffort,ceoModel},
+    provider:pmProvider,
+    model:pmModel,
+    effort:pmEffort,
+    ceoCustomModel:ceoCustom,
+    pmCustomModel:pmCustom,
+    access:safeAccess,
+    effortMemory:memoryPatch?{...(prev.effortMemory||{}),...memoryPatch}:prev.effortMemory,
+    userTouchedModel:true,
+    defaultsForProject:effectiveHomeProject,
+    error:'',
+   }
+  })
+ }
+
+ function handleHomeSinglePickerChange(next:ModelPickerValue,memoryPatch?:ModelEffortMemory){
+  persistEffortMemory(memoryPatch)
+  const mgr=effectiveManagers.find(m=>m.provider===next.provider)
   setHome(prev=>({
    ...prev,
    mode:'single',
    team:null,
-   provider:next,
-   model:mdl?.id||'',
-   effort:pickEffort(mdl?.efforts||[]),
+   provider:next.provider,
+   model:next.model,
+   effort:next.effort,
+   customModel:Boolean(next.customModel),
+   ceoCustomModel:false,
+   pmCustomModel:false,
+   effortMemory:memoryPatch?{...(prev.effortMemory||{}),...memoryPatch}:prev.effortMemory,
    // Never carry over or default to 'auto' when changing provider.
-   access:prev.access&&prev.access!=='auto'&&mgr?.access.includes(prev.access)?prev.access:'',
+   access:prev.provider!==next.provider
+    ?(prev.access&&prev.access!=='auto'&&mgr?.access.includes(prev.access)?prev.access:'')
+    :prev.access,
    userTouchedModel:true,
    defaultsForProject:effectiveHomeProject,
    error:'',
   }))
  }
 
+ function handleHomeProviderChange(next:ProviderId){
+  const mgr=effectiveManagers.find(m=>m.provider===next)
+  const mdl=mgr?.models[0]
+  const nextEffort=mdl?recallEffortForModel(effortMemory,next,mdl.id,mdl):''
+  handleHomeSinglePickerChange({provider:next,model:mdl?.id||'',effort:nextEffort,customModel:false})
+ }
+
  function handleHomeModelChange(next:string){
-  const mdl=homeManager?.models.find(m=>m.id===next)
-  setHome(prev=>({
-   ...prev,
-   mode:'single',
-   team:null,
-   provider:prev.provider||homeManager?.provider||'',
-   model:next,
-   effort:pickEffort(mdl?.efforts||[],prev.effort),
-   userTouchedModel:true,
-   defaultsForProject:effectiveHomeProject,
-   error:'',
-  }))
+  const prov=homeManager?.provider
+  if(!prov)return
+  const mdl=homeModels.find(m=>m.id===next)
+  const nextEffort=recallEffortForModel(effortMemory,prov,next,mdl,resolvedHome.singleEffort)
+  handleHomeSinglePickerChange({provider:prov,model:next,effort:nextEffort,customModel:mdl?.source==='custom'})
  }
 
  function handleHomeSelectProject(nextId:string){
@@ -2373,6 +2780,14 @@ export default function Chat({
   setHome(prev=>({...prev,error:''}))
   let createdSessionId=''
   try{
+   const isExplicitTeam=homeMode==='team'&&isExplicitTeamDraft(
+    effectiveTeam,
+    teamAvailability.pmMeta.provider,
+    teamAvailability.pmMeta.model,
+    effectiveTeamPmEffort,
+    resolvedHome.ceoCustomModel,
+    resolvedHome.pmCustomModel,
+   )
    const basePayload=homeMode==='team'
     ?{
      action:'sessionCreate',
@@ -2381,10 +2796,18 @@ export default function Chat({
      model:teamAvailability.pmMeta.model,
      effort:effectiveTeamPmEffort,
      access:effectiveHomeAccess,
-     team:{
-      ceo:effectiveTeam.ceo,
-      ceoEffort:effectiveTeam.ceoEffort,
-     },
+     ...(resolvedHome.pmCustomModel?{customModel:true}:{}),
+     ...(isExplicitTeam&&resolvedHome.ceoCustomModel?{ceoCustomModel:true}:{}),
+     team:isExplicitTeam
+      ?{
+       ceo:effectiveTeam.ceo,
+       ceoEffort:effectiveTeam.ceoEffort,
+       ceoModel:teamAvailability.ceoMeta.model,
+      }
+      :{
+       ceo:effectiveTeam.ceo,
+       ceoEffort:effectiveTeam.ceoEffort,
+      },
      text,
     }
     :{
@@ -2394,6 +2817,7 @@ export default function Chat({
      model:homeModel!.id,
      effort:effectiveHomeEffort,
      access:effectiveHomeAccess,
+     ...(isHomeCustomModel?{customModel:true}:{}),
      text,
     }
    let res:any
@@ -2416,6 +2840,7 @@ export default function Chat({
      attachments:uploaded,
      model:basePayload.model,
      effort:basePayload.effort,
+     ...(basePayload.customModel?{customModel:true}:{}),
     })
     res={id:createdSessionId}
     createdSessionId=''
@@ -2424,6 +2849,12 @@ export default function Chat({
    }
    if(!mountedRef.current)return
    if(sentImages.length>0)clearSentImages(sentImageKey,new Set(sentImages.map(x=>x.key)))
+   if(homeMode==='team'){
+    if(resolvedHome.pmCustomModel)persistCustomModelId(teamAvailability.pmMeta.provider,teamAvailability.pmMeta.model)
+    if(isExplicitTeam&&resolvedHome.ceoCustomModel)persistCustomModelId(teamAvailability.ceoMeta.provider,teamAvailability.ceoMeta.model)
+   }else if(isHomeCustomModel&&homeModel){
+    persistCustomModelId(homeManager!.provider,homeModel.id)
+   }
    if(homeTextRef.current===sentRaw)setHomeHandoffNotice('')
    setHome(prev=>{
     const drafts=prev.draftsByProject?{...prev.draftsByProject}:undefined
@@ -2471,15 +2902,16 @@ export default function Chat({
   const sentRaw=sessionDraft
   const text=sentRaw.trim()
   const sentImages=[...(pendingByKeyRef.current[sentKey]||[])]
-  if(sendingKeysRef.current.has(sentKey)||!targetSession||(!text&&sentImages.length===0)||emptyDispatch||sendingByKey[sentKey])return
+  if(sendingKeysRef.current.has(sentKey)||!targetSession||(!text&&sentImages.length===0)||emptyDispatch||sendingByKey[sentKey]||sessionOverrideError)return
   const validatedChoice=sessionTeam
-   ?{model:headerData!.model,effort:headerData!.effort}
+   ?{model:headerData!.model,effort:headerData!.effort,customModel:false}
    :resolveSessionSendModel(
     composerModels,
     modelOverrideByKey[targetSession]?.model||'',
-    modelOverrideByKey[targetSession]?.effort||'',
+    modelOverrideByKey[targetSession]?.effort??'',
     headerData?.model||'',
-    headerData?.effort||'medium',
+    headerData?.effort??'',
+    modelOverrideByKey[targetSession]?.customModel,
    )
   setChatSending(sentKey,true)
   setOpenPop('')
@@ -2498,9 +2930,13 @@ export default function Chat({
     ...(uploaded.length>0?{attachments:uploaded}:{}),
     model:validatedChoice.model,
     effort:validatedChoice.effort,
+    ...(validatedChoice.customModel?{customModel:true}:{}),
    })
    if(!mountedRef.current)return
    if(sentImages.length>0)clearSentImages(sentKey,new Set(sentImages.map(x=>x.key)))
+   if(!sessionTeam&&validatedChoice.customModel&&headerData){
+    persistCustomModelId(headerData.provider,validatedChoice.model)
+   }
    setSessionDrafts(prev=>reconcileSessionDraftsAfterSend(prev,targetSession,sentRaw))
    if(selectedRef.current===targetSession&&sessionDraftRef.current===sentRaw)setHandoffNotice('')
    if(mountedRef.current&&selectedRef.current===targetSession){
@@ -2725,18 +3161,22 @@ export default function Chat({
   const currentModelObj=isHome?homeModel:activeComposerModel
   const currentEffort=isHome?effectiveHomeEffort:effectiveSessionEffort
   const modelButtonText=isTeamHome
-   ?teamButtonSummary(effectiveTeam)
+   ?teamButtonSummary(effectiveTeam,homeTeamPmOverride,effectiveManagers)
    :isTeamSession
-    ?teamButtonSummary(sessionTeam!)
+    ?teamButtonSummary(sessionTeam!,{provider:headerData!.provider,model:headerData!.model},effectiveManagers)
     :isHome&&explicitProviderUnavailable
      ?`${homeManager?.label||resolvedHome.singleProvider} (unavailable)`
      :currentModelObj
-      ?`${currentModelObj.label}${currentEffort?' · '+cap(currentEffort):''}`
-      :isHome
-       ?(homeManager?.label||'Model')
-       :modelLabel(s.managers,headerData!.provider,headerData!.model)
+      ?`${currentModelObj.label}${currentModelObj.source==='custom'?' (custom)':''} · ${effortLabel(currentEffort)}`
+      :isHome&&isHomeCustomModel&&resolvedHome.singleModel
+       ?`${resolvedHome.singleModel} (invalid)`
+       :!isHome&&isSessionCustomModel&&effectiveSessionModel
+        ?`${effectiveSessionModel} (invalid)`
+        :isHome
+         ?(homeManager?.label||'Model')
+         :modelLabel(effectiveManagers,headerData!.provider,headerData!.model)
   const accessOptions:Access[]=isTeamHome
-   ?(teamAvailability.pmManager?.access||['read'])
+   ?(teamAvailability.pmManager?.access||(teamAvailability.pmMeta.provider==='agy'?['read','auto']:['read']))
    :(homeManager?.access||['read'])
   const canInsertHandoff=Boolean(isHome?effectiveHomeProject:headerData?.project)&&!insertingHandoff&&!isSending
   const canSubmit=isHome?canSendHome:canSendSession
@@ -2749,7 +3189,7 @@ export default function Chat({
    :isHome?homeHandoffNotice:handoffNotice
   const isContextWarn=isDispatchDraft&&(readOnlyDispatch||emptyDispatch)
   const isContextOk=!isDispatchDraft&&Boolean(contextNote)
-  const activeError=isHome?home.error:actionError
+  const activeError=isHome?(home.error||homeSelectionError):(actionError||sessionOverrideError)
   const sendActionLabel=getSendButtonLabel({
    isHome,
    status,
@@ -2814,7 +3254,7 @@ export default function Chat({
    {isTeamHome&&!teamAvailability.ready&&<div className="composer-guidance composer-guidance-warn" role="alert" data-testid="team-missing-alert">
     <div className="team-missing-copy">
      {teamAvailability.issues.map((issue,i)=><span key={i}>{issue}</span>)}
-     <small>Team mode requires both Astra 6.3 (Codex) and Opus 5.5 (Claude) and will not switch automatically.</small>
+     <small>Team mode requires both selected CEO and PM models to be available and will not switch automatically.</small>
     </div>
     {hasAvailableManager?<button
      type="button"
@@ -3103,6 +3543,9 @@ export default function Chat({
          plan={sessionTeam!}
          pmEffort={sessionTeamPmEffort}
          access={headerData!.access}
+         pmProvider={headerData!.provider}
+         pmModel={headerData!.model}
+         managers={effectiveManagers}
         />:<div className="composer-pop-form">
          {isHome&&<TeamModeSwitch mode={homeMode} onChange={next=>handleHomeModeChange(next)}/>}
          {isTeamHome?<TeamPopoverForm
@@ -3115,72 +3558,55 @@ export default function Chat({
           onSwap={handleHomeTeamSwap}
           onChangeCeoEffort={next=>handleHomeTeamEffort('ceo',next)}
           onChangePmEffort={next=>handleHomeTeamEffort('pm',next)}
-         />:<>
-          {isHome?<label className="composer-pop-field" htmlFor={providerSelectId}>Provider
-           <select
-            id={providerSelectId}
-            value={resolvedHome.singleProvider||homeManager?.provider||''}
-            onChange={e=>handleHomeProviderChange(e.target.value as ProviderId)}
-           >
-            {resolvedHome.singleProvider&&!s.managers.some(m=>m.provider===resolvedHome.singleProvider)&&<option value={resolvedHome.singleProvider} disabled>
-             {resolvedHome.singleProvider} (unavailable)
-            </option>}
-            {s.managers.map(m=><option key={m.provider} value={m.provider} disabled={!m.available}>
-             {m.label}{!m.available?' (unavailable)':''}
-            </option>)}
-           </select>
-           {homeManager?.note&&<span className="composer-pop-note">{homeManager.note}</span>}
-          </label>:<div className="composer-pop-field">
-           <span>Provider</span>
-           <span className="composer-pop-readonly">{sessionManager?.label||headerData!.provider}</span>
-          </div>}
-          <label className="composer-pop-field" htmlFor={modelSelectId}>Model
-           {isHome?<select
-            id={modelSelectId}
-            value={homeModel?.id||''}
-            disabled={!homeModels.length}
-            onChange={e=>handleHomeModelChange(e.target.value)}
-           >
-            {homeModels.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}
-           </select>:<select
-            id={modelSelectId}
-            value={activeComposerModel?.id||effectiveSessionModel}
-            disabled={!composerModels.length}
-            onChange={e=>{
-             const next=e.target.value
-             const mdl=composerModels.find(x=>x.id===next)
-             const nextEf=pickEffort(mdl?.efforts||[],effectiveSessionEffort)
-             setModelOverrideByKey(prev=>({...prev,[selected]:{model:next,effort:nextEf}}))
-            }}
-           >
-            {composerModels.length
-             ?composerModels.map(m=><option key={m.id} value={m.id}>{m.label}</option>)
-             :<option value={headerData!.model}>{modelLabel(s.managers,headerData!.provider,headerData!.model)}</option>}
-           </select>}
-          </label>
-          <label className="composer-pop-field" htmlFor={effortSelectId}>Effort
-           {isHome?<select
-            id={effortSelectId}
-            value={effectiveHomeEffort}
-            disabled={!homeEfforts.length}
-            onChange={e=>setHome(prev=>({...prev,mode:'single',team:null,provider:prev.provider||homeManager?.provider||'',effort:e.target.value,userTouchedModel:true,defaultsForProject:effectiveHomeProject,error:''}))}
-           >
-            {homeEfforts.map(ef=><option key={ef} value={ef}>{cap(ef)}</option>)}
-           </select>:<select
-            id={effortSelectId}
-            value={effectiveSessionEffort}
-            disabled={!composerEfforts.length}
-            onChange={e=>{
-             const nextEf=e.target.value
-             setModelOverrideByKey(prev=>({...prev,[selected]:{model:effectiveSessionModel,effort:nextEf}}))
-            }}
-           >
-            {composerEfforts.length
-             ?composerEfforts.map(ef=><option key={ef} value={ef}>{cap(ef)}</option>)
-             :<option value={headerData!.effort}>{headerData!.effort?cap(headerData!.effort):'Default'}</option>}
-           </select>}
-          </label>
-         </>}
+          managers={effectiveManagers}
+          effortMemory={effortMemory}
+          ceoCustomModel={resolvedHome.ceoCustomModel}
+          pmCustomModel={resolvedHome.pmCustomModel}
+          onChangeCeoRole={(next,patch)=>handleHomeTeamRoleChange('ceo',next,patch)}
+          onChangePmRole={(next,patch)=>handleHomeTeamRoleChange('pm',next,patch)}
+         />:isHome?<ModelPicker
+          managers={effectiveManagers}
+          value={{
+           provider:resolvedHome.singleProvider||homeManager?.provider||'codex',
+           model:homeModel?.id||resolvedHome.singleModel,
+           effort:effectiveHomeEffort,
+           customModel:isHomeCustomModel,
+          }}
+          effortMemory={effortMemory}
+          onChange={handleHomeSinglePickerChange}
+          compact
+          idPrefix={teamCeoEffortId}
+          testIdPrefix="home-single"
+         />:<ModelPicker
+          managers={effectiveManagers}
+          value={{
+           provider:headerData!.provider,
+           model:effectiveSessionModel,
+           effort:effectiveSessionEffort,
+           customModel:isSessionCustomModel,
+          }}
+          effortMemory={effortMemory}
+          lockProvider
+          providerReadOnlyLabel={sessionManager?.label||headerData!.provider}
+          compact
+          idPrefix={teamPmEffortId}
+          testIdPrefix="session-single"
+          onChange={(next,patch)=>{
+           persistEffortMemory(patch)
+           setModelOverrideByKey(prev=>{
+            const updated={
+             ...prev,
+             [selected]:{
+              model:next.model,
+              effort:next.effort,
+              ...(next.customModel?{customModel:true}:{}),
+             },
+            }
+            saveSessionModelOverrides(updated)
+            return updated
+           })
+          }}
+         />}
         </div>}
        </div>}
       </div>
@@ -3414,6 +3840,9 @@ export default function Chat({
     access={headerData.access}
     status={status}
     phase={sessionPhase}
+    pmProvider={headerData.provider}
+    pmModel={headerData.model}
+    managers={effectiveManagers}
    />}
 
    {confirmHeadDelete&&<div className="chat-head-delete-bar" role="alertdialog" aria-label="Confirm delete chat">
@@ -3434,9 +3863,12 @@ export default function Chat({
       isRunning={status==='running'}
       access={headerData.access}
       teamPlan={sessionTeam}
+      pmProvider={headerData.provider}
+      pmModel={headerData.model}
+      managers={effectiveManagers}
      />
      {sessionErr&&!lastIsSameErr&&<p className="chat-msg-error" role="alert">{sessionErr}</p>}
-     {status==='running'&&(sessionTeam?<TeamPhaseStatus plan={sessionTeam} phase={sessionPhase}/>:<div className="chat-working" role="status" aria-live="polite">
+     {status==='running'&&(sessionTeam?<TeamPhaseStatus plan={sessionTeam} phase={sessionPhase} pmProvider={headerData.provider} pmModel={headerData.model} managers={effectiveManagers}/>:<div className="chat-working" role="status" aria-live="polite">
       <Loader2 size={14} className="spin"/>
       <span>Working…</span>
      </div>)}

@@ -758,10 +758,15 @@ const EFFICIENCY_LAB_CSS = `
 `;
 
 function fmtModel(model: Model): string {
-  return model === 'helium' ? 'Helium' : 'Opus';
+  if (model === 'helium') return 'Helium';
+  if (model === 'opus') return 'Opus';
+  if (model === 'codex') return 'Codex';
+  if (model === 'claude') return 'Claude';
+  return 'Google';
 }
 
 function fmtEffort(effort: Effort): string {
+  if (effort === 'default') return 'Default';
   return effort === 'xhigh' ? 'XHigh' : effort.charAt(0).toUpperCase() + effort.slice(1);
 }
 

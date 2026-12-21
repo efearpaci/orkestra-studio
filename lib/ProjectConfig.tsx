@@ -1,7 +1,23 @@
 'use client'
 import {useId,useState} from 'react'
 import {ArrowLeftRight,Eye,Folder,Shield} from 'lucide-react'
-import type {Project,ProjectDefaultAccess,ProjectDefaultCeo} from './types'
+import {ModelPicker} from './ModelPicker'
+import {
+ PROVIDER_LABELS,
+ effortLabel,
+ formatModelLabel,
+ offlineManagers,
+ validateCustomModelId,
+} from './models'
+import type {
+ Manager,
+ ModelEffortMemory,
+ Project,
+ ProjectDefaultAccess,
+ ProjectDefaultCeo,
+ RoleDefault,
+ TeamRoleDefaults,
+} from './types'
 
 export type ProjectAccess=ProjectDefaultAccess
 export type ProjectCeo=ProjectDefaultCeo
@@ -15,6 +31,8 @@ export type ProjectConfigDraft={
  defaultAccess:ProjectAccess
  workflow:ProjectWorkflowMode
  defaultCeo:ProjectCeo
+ defaultManager?:RoleDefault
+ defaultTeam?:TeamRoleDefaults
 }
 
 export const PROJECT_NAME_MAX=60
@@ -37,14 +55,25 @@ export function teamRoles(ceo:ProjectCeo){
  }
 }
 
+function defaultTeamForCeo(ceo:ProjectCeo):TeamRoleDefaults{
+ const pm=oppositeProvider(ceo)
+ return {
+  ceo:{provider:ceo,model:MODEL_INFO[ceo].modelId,effort:'high'},
+  pm:{provider:pm,model:MODEL_INFO[pm].modelId,effort:'high'},
+ }
+}
+
 export function projectConfigFrom(project?:ProjectMeta,fallbackName=''):ProjectConfigDraft{
  const defaultCeo:ProjectCeo=project?.defaultCeo==='claude'?'claude':'codex'
+ const hasTeam=Boolean(project?.defaultTeam)||project?.defaultCeo==='codex'||project?.defaultCeo==='claude'
  return {
   name:project?.name||fallbackName||'',
   instructions:typeof project?.instructions==='string'?project.instructions:'',
   defaultAccess:project?.defaultAccess==='read'?'read':'edit',
-  workflow:project?.defaultCeo==='codex'||project?.defaultCeo==='claude'?'team':'solo',
+  workflow:hasTeam?'team':'solo',
   defaultCeo,
+  ...(project?.defaultManager?{defaultManager:{...project.defaultManager}}:{}),
+  ...(project?.defaultTeam?{defaultTeam:{ceo:{...project.defaultTeam.ceo},pm:{...project.defaultTeam.pm}}}:{}),
  }
 }
 
@@ -54,38 +83,61 @@ export function validateProjectConfig(draft:ProjectConfigDraft):string{
  if(name.length>PROJECT_NAME_MAX)return `Project name must be ${PROJECT_NAME_MAX} characters or fewer.`
  const instructions=draft.instructions.trim()
  if(instructions.length>PROJECT_INSTRUCTIONS_MAX)return `Instructions must be ${PROJECT_INSTRUCTIONS_MAX.toLocaleString('en-US')} characters or fewer.`
+ if(draft.workflow==='solo'&&draft.defaultManager){
+  const check=validateCustomModelId(draft.defaultManager.model,draft.defaultManager.provider)
+  if(!check.ok)return `Default manager: ${check.error}`
+ }
+ if(draft.workflow==='team'&&draft.defaultTeam){
+  const ceoCheck=validateCustomModelId(draft.defaultTeam.ceo.model,draft.defaultTeam.ceo.provider)
+  if(!ceoCheck.ok)return `CEO: ${ceoCheck.error}`
+  const pmCheck=validateCustomModelId(draft.defaultTeam.pm.model,draft.defaultTeam.pm.provider)
+  if(!pmCheck.ok)return `Project Manager: ${pmCheck.error}`
+ }
  return ''
 }
 
 export function buildProjectFieldsPayload(
  draft:ProjectConfigDraft,
  mode:'create'|'update',
-):Record<string,string>{
+):Record<string,unknown>{
  const name=draft.name.trim()
  const instructions=draft.instructions.trim()
  const defaultAccess:ProjectAccess=draft.defaultAccess==='read'?'read':'edit'
+ const teamCeo=draft.workflow==='team'?draft.defaultTeam?.ceo.provider??draft.defaultCeo:undefined
+ const legacyCeo=teamCeo==='codex'||teamCeo==='claude'?teamCeo:''
  if(mode==='update'){
   return {
    name,
    instructions,
    defaultAccess,
-   defaultCeo:draft.workflow==='team'?draft.defaultCeo:'',
+   defaultCeo:legacyCeo,
+   defaultManager:draft.workflow==='solo'&&draft.defaultManager?draft.defaultManager:'',
+   defaultTeam:draft.workflow==='team'&&draft.defaultTeam?draft.defaultTeam:'',
   }
  }
- const payload:Record<string,string>={name,defaultAccess}
+ const payload:Record<string,unknown>={name,defaultAccess}
  if(instructions)payload.instructions=instructions
- if(draft.workflow==='team')payload.defaultCeo=draft.defaultCeo
+ if(draft.workflow==='team'){
+  if(legacyCeo)payload.defaultCeo=legacyCeo
+  if(draft.defaultTeam)payload.defaultTeam=draft.defaultTeam
+ }else if(draft.defaultManager){
+  payload.defaultManager=draft.defaultManager
+ }
  return payload
 }
 
 export function projectSummaryLine(project:ProjectMeta):string{
  const access=project.defaultAccess==='read'?'Read only':'Edit + workers'
- const mode=project.defaultCeo==='codex'||project.defaultCeo==='claude'
-  ?(()=>{
-   const roles=teamRoles(project.defaultCeo)
-   return `Team (${roles.ceo.model} → ${roles.pm.model})`
-  })()
-  :'Solo'
+ const mode=project.defaultTeam
+  ?`Team (${formatModelLabel(undefined,project.defaultTeam.ceo.provider,project.defaultTeam.ceo.model)} → ${formatModelLabel(undefined,project.defaultTeam.pm.provider,project.defaultTeam.pm.model)})`
+  :project.defaultCeo==='codex'||project.defaultCeo==='claude'
+   ?(()=>{
+    const roles=teamRoles(project.defaultCeo)
+    return `Team (${roles.ceo.model} → ${roles.pm.model})`
+   })()
+   :project.defaultManager
+    ?`Solo (${formatModelLabel(undefined,project.defaultManager.provider,project.defaultManager.model)})`
+    :'Solo'
  const parts=[mode,access]
  if(typeof project.instructions==='string'&&project.instructions.trim())parts.push('Instructions')
  return parts.join(' · ')
@@ -100,6 +152,7 @@ export function ProjectConfigFields({
  compact=false,
  namePlaceholder='My project',
  autoFocusName=false,
+ managers:rawManagers,
 }:{
  value:ProjectConfigDraft
  onChange:(next:ProjectConfigDraft)=>void
@@ -109,17 +162,27 @@ export function ProjectConfigFields({
  compact?:boolean
  namePlaceholder?:string
  autoFocusName?:boolean
+ managers?:readonly Manager[]
 }){
  const autoId=useId()
  const nameId=nameIdProp||`${autoId}-name`
  const instrId=`${autoId}-instructions`
  const instrHelpId=`${autoId}-instructions-help`
- const roles=teamRoles(value.defaultCeo)
+ const managers=rawManagers&&rawManagers.length>0?rawManagers:offlineManagers({})
+ const [effortMemory,setEffortMemory]=useState<ModelEffortMemory>({})
+ const isListedRole=(role:RoleDefault)=>Boolean(managers.find(m=>m.provider===role.provider)?.models.some(m=>m.id===role.model))
  const trimmedLen=value.instructions.trim().length
  const overLimit=trimmedLen>PROJECT_INSTRUCTIONS_MAX
  const isTeam=value.workflow==='team'
+ const activeTeam:TeamRoleDefaults=value.defaultTeam??defaultTeamForCeo(value.defaultCeo)
  const [pathExpanded,setPathExpanded]=useState(false)
  const canExpandPath=Boolean(readOnlyPath&&readOnlyPath.length>36)
+ const agyEditWarn=(isTeam&&activeTeam.pm.provider==='agy'&&value.defaultAccess==='edit')
+  ||(!isTeam&&value.defaultManager?.provider==='agy'&&value.defaultAccess==='edit')
+
+ const mergeMem=(patch?:ModelEffortMemory)=>{
+  if(patch)setEffortMemory(prev=>({...prev,...patch}))
+ }
 
  return <div className={'pcfg'+(compact?' pcfg-compact':'')}>
   {readOnlyPath&&<div className="pcfg-path" role="group" aria-label="Folder path (cannot be changed)">
@@ -184,7 +247,10 @@ export function ProjectConfigFields({
    {!isTeam&&<small className="pcfg-note">
     {value.defaultAccess==='read'
      ?'Answers questions without editing files or launching workers.'
-     :'Can edit files and propose Helium workers.'}
+     :'Can edit files and propose workers.'}
+   </small>}
+   {agyEditWarn&&<small className="pcfg-note mp-note-warn">
+    Google (Antigravity) supports only Read only or Full auto. New chats will start Read only unless you pick Full auto.
    </small>}
   </div>
 
@@ -210,6 +276,35 @@ export function ProjectConfigFields({
      CEO + Project Manager
     </button>
    </div>
+   {!isTeam&&<div className="pcfg-panel">
+    <div className="spread" style={{gap:8,flexWrap:'wrap'}}>
+     <small className="pcfg-note">
+      {value.defaultManager
+       ?`Override: ${PROVIDER_LABELS[value.defaultManager.provider]} · ${formatModelLabel(managers,value.defaultManager.provider,value.defaultManager.model)} (${effortLabel(value.defaultManager.effort)})`
+       :'Using Studio default manager model and effort.'}
+     </small>
+     {value.defaultManager
+      ?<button type="button" className="textbtn" disabled={disabled} onClick={()=>onChange({...value,defaultManager:undefined})}>Use Studio default</button>
+      :<button type="button" className="textbtn" disabled={disabled} onClick={()=>{
+       const first=managers.find(m=>m.available)||managers[0]
+       const mdl=first?.models[0]
+       onChange({...value,defaultManager:{provider:first?.provider||'codex',model:mdl?.id||'gpt-6.3-astra',effort:mdl?.efforts.includes('medium')?'medium':(mdl?.efforts[0]||'')}})
+      }}>Customize model</button>}
+    </div>
+    {value.defaultManager&&<ModelPicker
+     managers={managers}
+     value={{...value.defaultManager,customModel:!isListedRole(value.defaultManager)}}
+     effortMemory={effortMemory}
+     disabled={disabled}
+     compact
+     idPrefix={`${autoId}-solo`}
+     showDiscoveryNote={false}
+     onChange={(next,patch)=>{
+      mergeMem(patch)
+      onChange({...value,defaultManager:{provider:next.provider,model:next.model,effort:next.effort}})
+     }}
+    />}
+   </div>}
    {isTeam&&<div className="pcfg-team-box">
     <div className="pcfg-roles">
      <div className="pcfg-role-card">
@@ -217,23 +312,64 @@ export function ProjectConfigFields({
        <span>CEO</span>
        <small>Read-only</small>
       </div>
-      <b>{roles.ceo.model}</b>
-      <small>{roles.ceo.provider}</small>
+      <ModelPicker
+       managers={managers}
+       value={{...activeTeam.ceo,customModel:!isListedRole(activeTeam.ceo)}}
+       effortMemory={effortMemory}
+       disabled={disabled}
+       compact
+       idPrefix={`${autoId}-ceo`}
+       showDiscoveryNote={false}
+       onChange={(next,patch)=>{
+        mergeMem(patch)
+        const nextTeam:TeamRoleDefaults={
+         ceo:{provider:next.provider,model:next.model,effort:next.effort},
+         pm:activeTeam.pm,
+        }
+        onChange({
+         ...value,
+         defaultCeo:next.provider==='claude'?'claude':'codex',
+         defaultTeam:nextTeam,
+        })
+       }}
+      />
      </div>
      <div className="pcfg-role-card">
       <div className="pcfg-role-head">
        <span>Project Manager</span>
        <small>{value.defaultAccess==='read'?'Read-only':'Edit + workers'}</small>
       </div>
-      <b>{roles.pm.model}</b>
-      <small>{roles.pm.provider}</small>
+      <ModelPicker
+       managers={managers}
+       value={{...activeTeam.pm,customModel:!isListedRole(activeTeam.pm)}}
+       effortMemory={effortMemory}
+       disabled={disabled}
+       compact
+       idPrefix={`${autoId}-pm`}
+       showDiscoveryNote={false}
+       onChange={(next,patch)=>{
+        mergeMem(patch)
+        const nextTeam:TeamRoleDefaults={
+         ceo:activeTeam.ceo,
+         pm:{provider:next.provider,model:next.model,effort:next.effort},
+        }
+        onChange({...value,defaultTeam:nextTeam})
+       }}
+      />
      </div>
     </div>
     <button
      type="button"
      className="secondary pcfg-swap-btn"
      disabled={disabled}
-     onClick={()=>onChange({...value,defaultCeo:oppositeProvider(value.defaultCeo)})}
+     onClick={()=>{
+      const swapped:TeamRoleDefaults={ceo:activeTeam.pm,pm:activeTeam.ceo}
+      onChange({
+       ...value,
+       defaultCeo:swapped.ceo.provider==='claude'?'claude':'codex',
+       defaultTeam:swapped,
+      })
+     }}
     >
      <ArrowLeftRight size={13}/>
      <span>Swap CEO &amp; Project Manager</span>
@@ -262,7 +398,7 @@ export function ProjectConfigFields({
 
   <p className="pcfg-disclosure">
    {isTeam
-    ?'New chats only. You can edit defaults before sending, and Full auto is never a default. The CEO stays read-only and access applies to the Project Manager. Both OpenAI Codex and Claude Code see prompts, instructions, and accessed files and use quota. Avoid secrets.'
+    ?`New chats only. You can edit defaults before sending, and Full auto is never a default. The CEO stays read-only and access applies to the Project Manager. ${activeTeam.ceo.provider===activeTeam.pm.provider?PROVIDER_LABELS[activeTeam.ceo.provider]:`${PROVIDER_LABELS[activeTeam.ceo.provider]} and ${PROVIDER_LABELS[activeTeam.pm.provider]}`} see prompts, instructions, and accessed files and use quota. Avoid secrets.`
     :'New chats only. You can edit defaults before sending, and Full auto is never a default. Prompts, instructions, and accessed files go to the selected provider. Avoid secrets.'}
   </p>
  </div>

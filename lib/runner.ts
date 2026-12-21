@@ -1,4 +1,4 @@
-import {windows,python,agy,claude} from './platform'
+import {windows,python,agy,claude,codex} from './platform'
 import {spawn,type ChildProcess} from 'node:child_process'
 import {constants} from 'node:fs'
 import {lstat,open,readdir,writeFile,rm,realpath} from 'node:fs/promises'
@@ -7,6 +7,21 @@ import {join} from 'node:path'
 import {capture,compare,type Frame} from './changes'
 import {parseHelium} from './history'
 import {redactSecrets} from './redact'
+import {stripClaudeCredentialEnv,verifyClaudeSubscription,type EnvMap} from './team'
+import {
+ AGY_EFFORTS,
+ CODEX_EFFORTS,
+ buildAgyModelArg,
+ isBelowMinHeliumEffort,
+ isEffortValue,
+ isHeliumModelId,
+ isLegacyOpusLauncher,
+ isOpusModelId,
+ normalizeEffortToken,
+ runModelId,
+ runProvider,
+ validateCustomModelId,
+} from './models'
 import {
  MIN_REPAIR_TIME_MS,
  TOTAL_VALIDATION_TIMEOUT_MS,
@@ -15,7 +30,7 @@ import {
  withValidationAttempts,
  type ValidationOptions,
 } from './validation'
-import type {Run,Usage} from './types'
+import type {Provider,Run,Usage} from './types'
 export const helium=join(homedir(),windows?'.local/bin/helium.mjs':'.local/bin/helium'), opus=join(homedir(),'.agents/skills/orkestra/opus-worker')
 export const logDir=join(homedir(),'.claude/helium/runs')
 export const empty=():Usage=>({input:0,output:0,thinking:0,cached:0,total:0})
@@ -35,6 +50,263 @@ export type ExecuteOptions={
  minRepairTimeMs?:number;
  pollIntervalMs?:number;
  validationOptions?:ValidationOptions;
+ binaries?:Partial<Record<Provider,string|undefined>>;
+ env?:EnvMap;
+ supportedEfforts?:readonly string[];
+ verifyClaudeAuth?:(claudePath:string,env:NodeJS.ProcessEnv,signal:AbortSignal)=>Promise<{ok:true}|{ok:false;error:string}>;
+}
+const WORKER_STRIP_COMMON_ENV_KEYS=[
+ 'ORKESTRA_STUDIO_TOKEN',
+ 'AWS_ACCESS_KEY_ID',
+ 'AWS_SECRET_ACCESS_KEY',
+ 'AWS_SESSION_TOKEN',
+ 'AWS_BEARER_TOKEN_BEDROCK',
+ 'GITHUB_TOKEN',
+ 'GH_TOKEN',
+ 'GITLAB_TOKEN',
+ 'NPM_TOKEN',
+ 'NODE_AUTH_TOKEN',
+ 'HF_TOKEN',
+ 'HUGGING_FACE_HUB_TOKEN',
+ 'AZURE_CLIENT_SECRET',
+ 'AZURE_OPENAI_API_KEY',
+ 'SLACK_BOT_TOKEN',
+ 'STRIPE_SECRET_KEY',
+ 'DATABASE_URL',
+] as const
+function buildWorkerEnv(sourceEnv:EnvMap,provider:Provider):NodeJS.ProcessEnv{
+ const base=provider==='claude'?stripClaudeCredentialEnv(sourceEnv):sourceEnv
+ const blocked=new Set<string>(WORKER_STRIP_COMMON_ENV_KEYS)
+ if(provider!=='codex')blocked.add('OPENAI_API_KEY')
+ if(provider!=='claude'){blocked.add('ANTHROPIC_API_KEY');blocked.add('ANTHROPIC_AUTH_TOKEN')}
+ if(provider!=='agy'){blocked.add('GEMINI_API_KEY');blocked.add('GOOGLE_API_KEY')}
+ const out:EnvMap={}
+ for(const [k,v] of Object.entries(base)){
+  if(blocked.has(k.toUpperCase()))continue
+  out[k]=v
+ }
+ out.PYTHONUTF8='1'
+ out.NO_COLOR='1'
+ return out as NodeJS.ProcessEnv
+}
+export function buildWorkerCommand(spec:{
+ provider:Provider
+ modelId:string
+ effort:string
+ mode:'plan'|'edit'
+ cwd:string
+ briefFile:string
+ briefText:string
+ tag:string
+ binaries?:Partial<Record<Provider,string|undefined>>
+ supportedEfforts?:readonly string[]
+}):{
+ kind:'helium-launcher'|'opus-launcher'|'codex-direct'|'claude-direct'|'agy-direct'
+ cmd:string
+ args:string[]
+ stdin?:string
+ expectedModel?:string
+}{
+ const {provider,modelId,effort,mode,cwd,briefFile,briefText,tag,binaries}=spec
+ const idCheck=validateCustomModelId(modelId,provider)
+ if(!idCheck.ok)throw Error(idCheck.error)
+ const safeModelId=idCheck.id
+ const normEffort=normalizeEffortToken(effort)
+ if(normEffort!==''&&!isEffortValue(normEffort))throw Error(`Unsupported worker effort "${effort}".`)
+ if(isBelowMinHeliumEffort(safeModelId,normEffort))throw Error('Helium minimum effort is Medium. Low effort is not allowed.')
+
+ if(provider==='agy'&&isHeliumModelId(safeModelId)&&safeModelId.toLowerCase()==='gemini-helium'){
+  if(normEffort!=='medium'&&normEffort!=='high'&&normEffort!=='xhigh'){
+   throw Error('Gemini Helium workers require Medium, High, or XHigh effort.')
+  }
+  const baseArgs=['-C',cwd,'-M',mode,'-f',briefFile,'-E',normEffort,'-n',tag]
+  const cmd=windows?process.execPath:helium
+  return {
+   kind:'helium-launcher',
+   cmd,
+   args:windows?[helium,...baseArgs]:baseArgs,
+   expectedModel:`gemini-helium-${normEffort}`,
+  }
+ }
+ if(isLegacyOpusLauncher(provider,safeModelId,normEffort)){
+  const baseArgs=['--authorized-for-task','-C',cwd,'-M',mode,'-f',briefFile]
+  const cmd=windows?python:opus
+  if(!cmd)throw Error('Install Python 3 to launch this worker.')
+  return {
+   kind:'opus-launcher',
+   cmd,
+   args:windows?[opus,...baseArgs]:baseArgs,
+   expectedModel:'claude-opus-5-5',
+  }
+ }
+ if(provider==='codex'){
+  const allowed=spec.supportedEfforts!==undefined?spec.supportedEfforts:CODEX_EFFORTS
+  if(normEffort&&!allowed.includes(normEffort)){
+   const allowedText=allowed.length?`${allowed.join(', ')} or default`:'default'
+   throw Error(`Unsupported Codex effort "${effort}". Supported: ${allowedText}.`)
+  }
+  const bin=binaries&&'codex' in binaries?binaries.codex:codex
+  if(!bin)throw Error('Codex CLI is unavailable. Install the ChatGPT desktop app or Codex CLI and sign in.')
+  const effortArgs=normEffort?['-c',`model_reasoning_effort="${normEffort}"`]:[]
+  const sandbox=['-c',mode==='edit'?'sandbox_mode="workspace-write"':'sandbox_mode="read-only"']
+  return {
+   kind:'codex-direct',
+   cmd:bin,
+   args:['exec','-C',cwd,'--json','--skip-git-repo-check','-m',safeModelId,...effortArgs,'-c','approval_policy="never"',...sandbox,'-'],
+   stdin:briefText,
+   expectedModel:safeModelId,
+  }
+ }
+ if(provider==='claude'){
+  const bin=binaries&&'claude' in binaries?binaries.claude:claude
+  if(!bin)throw Error('Claude Code is unavailable. Install Claude Code and run: claude auth login --claudeai')
+  const tools=mode==='edit'?'Read,Glob,Grep,Edit,Write':'Read,Glob,Grep'
+  const effortArgs=normEffort?['--effort',normEffort]:[]
+  return {
+   kind:'claude-direct',
+   cmd:bin,
+   args:[
+    '--safe-mode','--setting-sources','',
+    '-p','--model',safeModelId,...effortArgs,
+    '--output-format','json',
+    '--no-session-persistence',
+    '--disable-slash-commands',
+    '--strict-mcp-config',
+    '--permission-mode','dontAsk',
+    '--tools',tools,
+    '--allowedTools',tools,
+    '--append-system-prompt','You are a Claude worker managed by Orkestra Studio. Stay inside the project, only touch assigned files. Avoid secrets. No delegation. Report changes and blockers briefly.',
+   ],
+   stdin:briefText,
+   expectedModel:safeModelId,
+  }
+ }
+ if(normEffort&&!(AGY_EFFORTS as readonly string[]).includes(normEffort)){
+  throw Error(`Unsupported Antigravity effort "${effort}". Supported: ${AGY_EFFORTS.join(', ')} or default.`)
+ }
+ const bin=binaries&&'agy' in binaries?binaries.agy:agy
+ if(!bin)throw Error('Google Antigravity CLI is unavailable. Install it and run: agy login')
+ const agyModel=buildAgyModelArg(safeModelId,normEffort)
+ const modeFlags=mode==='edit'?['--mode','accept-edits']:['--mode','plan']
+ return {
+  kind:'agy-direct',
+  cmd:bin,
+  args:['-p',briefText,'--model',agyModel,'--output-format','stream-json',...modeFlags],
+  expectedModel:agyModel,
+ }
+}
+function parseCodexWorkerOutput(stdout:string):{usage:Usage;report:string;events:string[];error?:string;reportedModel?:string;reportedModels:string[];reportedEffort?:string}{
+ const usage=empty()
+ const messages:string[]=[]
+ const events:string[]=[]
+ const reportedModels:string[]=[]
+ const seenModels=new Set<string>()
+ let error:string|undefined
+ let reportedEffort:string|undefined
+ const recordModel=(raw:unknown)=>{
+  if(typeof raw!=='string')return
+  const trimmed=raw.trim()
+  if(!trimmed)return
+  const key=trimmed.toLowerCase()
+  if(seenModels.has(key))return
+  seenModels.add(key)
+  reportedModels.push(trimmed)
+ }
+ for(const rawLine of stdout.split(/\r?\n/)){
+  const line=rawLine.trim()
+  if(!line||line[0]!=='{')continue
+  let ev:any
+  try{ev=JSON.parse(line)}catch{continue}
+  const it=ev.item||{}
+  if(ev.type==='turn_context'){
+   recordModel(ev.payload?.model??ev.model)
+   const ef=ev.payload?.effort??ev.effort
+   if(typeof ef==='string'&&ef.trim())reportedEffort=ef.trim()
+  }else if(ev.type==='session.configured'||ev.type==='thread.started'||ev.type==='turn.started'){
+   recordModel(ev.payload?.model??ev.model)
+  }else if(ev.type==='item.completed'){
+   if(it.type==='agent_message'&&typeof it.text==='string'&&it.text.trim())messages.push(it.text.trim())
+   else if(it.type==='command_execution')events.push(clean(`$ ${it.command||''}${it.exit_code?` (exit ${it.exit_code})`:''}`).slice(0,160))
+   else if(it.type==='file_change')events.push(clean('Edited: '+((it.changes||[]).map((c:any)=>c.path).join(', '))).slice(0,160))
+   else if(it.type==='error'&&it.message)error=clean(String(it.message)).slice(0,600)
+  }else if(ev.type==='turn.completed'){
+   recordModel(ev.payload?.model??ev.model)
+   if(ev.usage){
+    const u=ev.usage
+    usage.input+=u.input_tokens||0
+    usage.output+=u.output_tokens||0
+    usage.cached+=u.cached_input_tokens||0
+    usage.thinking+=u.reasoning_output_tokens||0
+    usage.total=usage.input+usage.output
+   }
+  }else if(ev.type==='turn.failed'){
+   error=clean(String(ev.error?.message||'Codex turn failed')).slice(0,600)
+  }else if(ev.type==='error'&&ev.message){
+   error=clean(String(ev.message)).slice(0,600)
+  }
+ }
+ return {
+  usage,
+  report:clean(messages.join('\n\n')).slice(-4500),
+  events:events.slice(-MAX_EVENTS),
+  error,
+  reportedModel:reportedModels[0],
+  reportedModels,
+  reportedEffort,
+ }
+}
+function parseAgyDirectOutput(stdout:string,expectedModel:string):{usage:Usage;report:string;files:string[];events:string[];reportedModel?:string;error?:string;denied:string[]}{
+ const usage=empty()
+ const chunks:string[]=[]
+ const files=new Set<string>()
+ const events:string[]=[]
+ const denied:string[]=[]
+ let reportedModel:string|undefined
+ let error:string|undefined
+ let sawResult=false
+ const EDIT_TOOLS=new Set(['edit_file','write_file','write_to_file','replace_file_content','multi_replace_file_content','sed_file','notebook_edit'])
+ for(const rawLine of stdout.split(/\r?\n/)){
+  const line=rawLine.trim()
+  if(!line||line[0]!=='{')continue
+  let ev:any
+  try{ev=JSON.parse(line)}catch{continue}
+  if(ev.event==='init'&&typeof ev.init?.model==='string'){
+   reportedModel=ev.init.model
+   if(reportedModel!==expectedModel){
+    error=`Model mismatch: requested ${expectedModel}, Antigravity started ${reportedModel}.`
+   }
+  }else if(ev.event==='step_update'){
+   const st=ev.step_update||{}
+   if(st.step_type==='agent_response'&&st.text_delta)chunks.push(String(st.text_delta))
+   else if(st.step_type==='tool'&&st.state==='DONE'){
+    const name=String(st.tool_name||'tool')
+    events.push(clean(name).slice(0,120))
+    const p=st.tool_info?.parameters||{}
+    const fp=p.Path||p.TargetFile
+    if(typeof fp==='string'&&fp&&EDIT_TOOLS.has(name))files.add(fp)
+   }else if(st.step_type==='tool'&&st.state==='ERROR'){
+    events.push(clean(`tool error: ${st.tool_name||'tool'}`).slice(0,120))
+   }
+  }else if(ev.event==='result'&&ev.result){
+   sawResult=true
+   const res=ev.result
+   const u=res.usage||{}
+   usage.input=u.input_tokens||0
+   usage.output=u.output_tokens||0
+   usage.cached=u.cache_read_tokens||0
+   usage.thinking=u.thinking_tokens||0
+   usage.total=typeof u.total_tokens==='number'&&Number.isFinite(u.total_tokens)?u.total_tokens:usage.input+usage.output
+   if(typeof res.response==='string'&&res.response.trim())chunks.push('\n'+res.response.trim())
+   if(Array.isArray(res.denied_actions)){
+    for(const d of res.denied_actions)denied.push(`DENIED: ${d?.display_name||d?.action||'action'}`)
+   }
+   if(res.status!=='SUCCESS'){
+    error=clean(String(res.error||`Antigravity ended with status ${res.status}`)).slice(0,600)
+   }
+  }
+ }
+ if(!sawResult&&!error)error='No result received from Antigravity.'
+ return {usage,report:clean(chunks.join('')).slice(-4500),files:[...files],events:events.slice(-MAX_EVENTS),reportedModel,error,denied}
 }
 const MAX_EVENTS=60
 const DEFAULT_TIMEOUT_MS=1200000
@@ -128,7 +400,12 @@ export async function execute(r:Run,dir:string,notify:()=>void,options?:ExecuteO
  const pollMs=options?.pollIntervalMs??1200
  const tokenBudget=options?.tokenBudget??0
  const minRepairTimeMs=options?.minRepairTimeMs??MIN_REPAIR_TIME_MS
- const isH=r.model==='helium'
+ const provider=runProvider(r)
+ const targetModelId=runModelId(r)
+ const reqEffort=normalizeEffortToken(r.requestedEffort!==undefined?r.requestedEffort:r.effort)
+ const isH=provider==='agy'&&isHeliumModelId(targetModelId)&&targetModelId.toLowerCase()==='gemini-helium'
+ const isLegacyOpus=isLegacyOpusLauncher(provider,targetModelId,reqEffort)
+ const sourceEnv=options?.env??process.env
  const tag='osjob_'+r.id
  const cwd=r.cwd!
  const createdFiles:string[]=[]
@@ -149,16 +426,48 @@ export async function execute(r:Run,dir:string,notify:()=>void,options?:ExecuteO
  }
  async function runAttempt(spec:{tag:string;briefFile:string;briefText:string;baseUsage:Usage}):Promise<AttemptResult>{
   rootId=await assertRoot(cwd,rootId)
+  if((r.model==='opus'||r.model==='claude'||isOpusModelId(targetModelId))&&provider!=='claude'){
+   throw Error('Model/provider mismatch: Claude and Opus workers must use the claude provider.')
+  }
+  if((provider==='claude'||r.model==='opus'||r.model==='claude'||isOpusModelId(targetModelId))&&r.authorized!==true){
+   throw Error('Explicit per-run Claude subscription authorization is required.')
+  }
+  const built=buildWorkerCommand({
+   provider,
+   modelId:targetModelId,
+   effort:reqEffort,
+   mode:r.mode,
+   cwd,
+   briefFile:spec.briefFile,
+   briefText:spec.briefText,
+   tag:spec.tag,
+   binaries:options?.binaries,
+   supportedEfforts:options?.supportedEfforts,
+  })
+  if(built.kind==='claude-direct'||built.kind==='opus-launcher'){
+   const claudeBin=built.kind==='claude-direct'
+    ?built.cmd
+    :(options?.binaries&&'claude' in options.binaries?options.binaries.claude:claude)
+   if(!claudeBin){
+    throw Error('Claude Code is unavailable. Install Claude Code and run: claude auth login --claudeai')
+   }
+   const verifyAuth=options?.verifyClaudeAuth??((path:string,env:NodeJS.ProcessEnv,signal:AbortSignal)=>verifyClaudeSubscription({claudePath:path,env,signal}))
+   const authRes=await verifyAuth(claudeBin,buildWorkerEnv(sourceEnv,'claude'),abortController.signal)
+   if(cancelled)return {code:null,stdout:'',err:'',problem:[],report:'',files:[],usage:empty()}
+   if(!authRes.ok)throw Error(authRes.error)
+  }
   await writeFile(spec.briefFile,spec.briefText,{mode:0o600,flag:'wx'})
   createdFiles.push(spec.briefFile)
   if(cancelled)return {code:null,stdout:'',err:'',problem:[],report:'',files:[],usage:empty()}
-  const args=['-C',cwd,'-M',r.mode,'-f',spec.briefFile]
-  const script=isH?helium:opus
-  const command=windows?(isH?process.execPath:python):script
-  if(!command)throw Error('Install Python 3 to launch this worker.')
-  const params=isH?[...args,'-E',r.effort,'-n',spec.tag]:['--authorized-for-task',...args]
-  const spawned=spawnImpl(command,windows?[script,...params]:params,{cwd,detached:!windows,windowsHide:true,
-   env:{...process.env,HELIUM_AGY:agy,ORK_CLAUDE:claude,PYTHONUTF8:'1'},stdio:['ignore','pipe','pipe']})
+  const workerEnv=built.kind==='helium-launcher'||built.kind==='opus-launcher'
+   ?{...buildWorkerEnv(sourceEnv,provider),HELIUM_AGY:(options?.binaries&&'agy' in options.binaries?options.binaries.agy:agy),ORK_CLAUDE:(options?.binaries&&'claude' in options.binaries?options.binaries.claude:claude)}
+   :buildWorkerEnv(sourceEnv,provider)
+  const spawned=spawnImpl(built.cmd,built.args,{cwd,detached:!windows,windowsHide:true,
+   env:workerEnv,stdio:[built.stdin!==undefined?'pipe':'ignore','pipe','pipe']})
+  if(built.stdin!==undefined){
+   spawned.stdin?.on('error',()=>{})
+   spawned.stdin?.end(built.stdin)
+  }
   child=spawned
   if(cancelled)stopChild(spawned)
   let stdout='',err='',polling=false,attemptDone=false,lastSig='',lastChunkNotify=0
@@ -168,10 +477,10 @@ export async function execute(r:Run,dir:string,notify:()=>void,options?:ExecuteO
    r.lastActivity=now
    if(now-lastChunkNotify>=1000){lastChunkNotify=now;notify()}
   }
-  spawned.stdout?.on('data',b=>{stdout=(stdout+b).slice(-60000);onChunk()})
+  spawned.stdout?.on('data',b=>{stdout=(stdout+b).slice(-200000);onChunk()})
   spawned.stderr?.on('data',b=>{err=(err+b).slice(-4000);onChunk()})
   async function poll(final=false){
-   if(!isH||(!final&&polling))return
+   if(built.kind!=='helium-launcher'||(!final&&polling))return
    polling=true
    try{
     const entries=await readdir(runLogDir,{withFileTypes:true})
@@ -235,18 +544,81 @@ export async function execute(r:Run,dir:string,notify:()=>void,options?:ExecuteO
   if(cancelled)return
   r.files=initial.files
   r.report=initial.report
-  if(!isH&&initial.code===0){
+  let parsedError:string|undefined
+  let extraProblems:string[]=[...initial.problem]
+  if(isLegacyOpus&&initial.code===0){
    const lines=initial.stdout.trim().split('\n')
    const info=JSON.parse(lines.pop()||'{}'),u=info.usage
-   if(!u||info.model!=='claude-opus-5-5')throw Error('Cannot verify Opus result')
+   if(!u||typeof info.model!=='string'||info.model.toLowerCase()!=='claude-opus-5-5')throw Error('Cannot verify Opus result')
+   r.reportedModel=info.model
+   r.reportedEffort=info.effort||'medium'
    r.usage=parseOpusUsage(u)
    r.report=clean(lines.join('\n'))
    pushPhaseEvent('Claude Code returned a verified model result')
+  }else if(provider==='claude'&&!isLegacyOpus&&initial.code===0){
+   const data=JSON.parse(initial.stdout.trim()||'{}')
+   const modelUsage=(data.modelUsage&&typeof data.modelUsage==='object'?data.modelUsage:{}) as Record<string,unknown>
+   const usedModels=Object.keys(modelUsage)
+   if(usedModels.length===1)r.reportedModel=usedModels[0]
+   if(usedModels.length!==1){
+    throw Error(`Unexpected or missing model usage (${usedModels.join(', ')||'none'}). Inspect any partial edits.`)
+   }
+   const usedLower=usedModels[0]!.toLowerCase()
+   const targetLower=targetModelId.toLowerCase()
+   const concreteId=/^claude-/i.test(targetModelId)
+   if(concreteId&&usedLower!==targetLower){
+    throw Error(`Model mismatch: requested ${targetModelId}, Claude Code used ${usedModels[0]}. No substitution accepted.`)
+   }
+   if(!concreteId&&isOpusModelId(targetModelId)&&!isOpusModelId(usedLower)){
+    throw Error(`Model mismatch: requested ${targetModelId}, Claude Code used ${usedModels[0]}. No substitution accepted.`)
+   }
+   if(!concreteId&&targetLower.includes('sonnet')&&!usedLower.includes('sonnet')){
+    throw Error(`Model mismatch: requested ${targetModelId}, Claude Code used ${usedModels[0]}. No substitution accepted.`)
+   }
+   if(!concreteId&&targetLower.includes('haiku')&&!usedLower.includes('haiku')){
+    throw Error(`Model mismatch: requested ${targetModelId}, Claude Code used ${usedModels[0]}. No substitution accepted.`)
+   }
+   if(data.is_error||data.subtype!=='success'||(Array.isArray(data.permission_denials)&&data.permission_denials.length>0)){
+    throw Error(clean(String(data.result||data.subtype||'Claude reported an error or denied action.')).slice(0,600))
+   }
+   r.usage=parseOpusUsage(data.usage||{})
+   r.report=clean(String(data.result||'')).slice(-4500)
+   pushPhaseEvent('Claude Code returned a verified model result')
+  }else if(provider==='codex'){
+   const parsed=parseCodexWorkerOutput(initial.stdout)
+   if(parsed.reportedModel)r.reportedModel=parsed.reportedModel
+   if(parsed.reportedEffort)r.reportedEffort=parsed.reportedEffort
+   r.usage=parsed.usage
+   if(parsed.events.length){phaseEvents=mergeEvents(phaseEvents,parsed.events);r.events=[...phaseEvents]}
+   if(parsed.report)r.report=parsed.report
+   if(parsed.error)parsedError=parsed.error
+   else if(initial.code===0){
+    if(parsed.reportedModels.length>1){
+     parsedError=`Model mismatch: requested ${targetModelId}, Codex reported multiple models (${parsed.reportedModels.join(', ')}). No substitution accepted.`
+    }else if(parsed.reportedModels.length===1&&parsed.reportedModels[0]!.toLowerCase()!==targetModelId.toLowerCase()){
+     parsedError=`Model mismatch: requested ${targetModelId}, Codex used ${parsed.reportedModels[0]}. No substitution accepted.`
+    }else if(parsed.reportedModels.length===1&&reqEffort&&parsed.reportedEffort&&parsed.reportedEffort.toLowerCase()!==reqEffort.toLowerCase()){
+     parsedError=`Effort mismatch: requested ${reqEffort}, Codex used ${parsed.reportedEffort}. No substitution accepted.`
+    }else if(parsed.reportedModels.length===0){
+     r.warn=appendWarn(r.warn,`Codex CLI did not report the executed model; requested ${targetModelId} could not be verified from stdout.`)
+    }
+   }
+  }else if(provider==='agy'&&!isH){
+   const expectedAgy=buildAgyModelArg(targetModelId,reqEffort)
+   const parsed=parseAgyDirectOutput(initial.stdout,expectedAgy)
+   if(parsed.reportedModel)r.reportedModel=parsed.reportedModel
+   r.usage=parsed.usage
+   if(parsed.files.length)r.files=parsed.files
+   if(parsed.events.length){phaseEvents=mergeEvents(phaseEvents,parsed.events);r.events=[...phaseEvents]}
+   if(parsed.report)r.report=parsed.report
+   if(parsed.denied.length)extraProblems=[...extraProblems,...parsed.denied]
+   if(parsed.error)parsedError=parsed.error
   }
-  const initialProblems=classifyProblems(initial.code,initial.problem)
-  if(initial.problem.length)r.warn=appendWarn(r.warn,clean(initial.problem.join('\n').slice(-650)))
-  if(!r.report||initial.code!==0)r.report=clean((initial.err||initial.stdout||'No report received').slice(-4500))
-  const initialSucceeded=initial.code===0&&!initialProblems.hard.length
+  const initialProblems=classifyProblems(initial.code,extraProblems)
+  if(extraProblems.length)r.warn=appendWarn(r.warn,clean(extraProblems.join('\n').slice(-650)))
+  if(parsedError)r.warn=appendWarn(r.warn,clean(parsedError.slice(0,400)))
+  if(!r.report||initial.code!==0||parsedError)r.report=clean((parsedError||initial.err||initial.stdout||'No report received').slice(-4500))
+  const initialSucceeded=initial.code===0&&!parsedError&&!initialProblems.hard.length
   const shouldValidate=Boolean(r.verify&&r.source==='studio'&&isH&&r.mode==='edit'&&initialSucceeded&&before)
   if(!shouldValidate||!before||cancelled){
    if(!cancelled)r.status=initialSucceeded?'success':'failed'

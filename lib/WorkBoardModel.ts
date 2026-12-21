@@ -45,6 +45,9 @@ export const STATUS_LABEL: Record<Status, string> = {
 export const MODEL_LABEL: Record<Run['model'], string> = {
   helium: 'Helium',
   opus: 'Opus 5.5',
+  codex: 'Codex',
+  claude: 'Claude',
+  google: 'Google',
 };
 
 export const TITLE_MAX = 100;
@@ -211,7 +214,8 @@ export function formatClockTime(at: number): string {
   });
 }
 
-export function formatEffort(effort: Run['effort']): string {
+export function formatEffort(effort: Run['effort'] | ''): string {
+  if (!effort || effort === 'default') return 'Default';
   if (effort === 'xhigh') return 'XHigh';
   return effort.charAt(0).toUpperCase() + effort.slice(1);
 }

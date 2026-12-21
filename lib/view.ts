@@ -1,8 +1,9 @@
 import type {Project,Run} from './types'
+import {formatModelLabel,formatRunEffort,runModelId,runProvider} from './models'
 export type ExternalRun=Run&{projectLabel?:string;lastActivity?:number}
 export const fmt=(n:number)=>n.toLocaleString('en-US')
 export const compact=(n:number)=>Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:1}).format(n)
-export const cap=(s:string)=>s==='xhigh'?'XHigh':s[0]?.toUpperCase()+s.slice(1)
+export const cap=(s:string)=>!s||s==='default'?'Default':s==='xhigh'?'XHigh':s[0]!.toUpperCase()+s.slice(1)
 export const clock=(n:number)=>new Date(n).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',second:'2-digit'})
 export const date=(n:number)=>new Date(n).toLocaleString('en-US',{month:'short',day:'numeric'})
 export const time=(ms:number)=>{const s=Math.max(0,Math.round(ms/1000));return s>=3600?Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m':s>=60?Math.floor(s/60)+'m '+s%60+'s':s+'s'}
@@ -205,7 +206,9 @@ export function relativeStamp(ts:number,now:number):string{
  return date(ts)+', '+clock(ts).slice(0,5)
 }
 
-export const model=(r:Run)=>r.model==='opus'?'Opus 5.5':'Helium'
+export const model=(r:Run)=>r.modelId?formatModelLabel(undefined,runProvider(r),runModelId(r)):r.model==='opus'?'Opus 5.5':r.model==='helium'?'Helium':formatModelLabel(undefined,runProvider(r),runModelId(r))
+export const runEffort=(r:Pick<Run,'effort'|'requestedEffort'>)=>formatRunEffort(r)
+export const providerIconKind=(r:Pick<Run,'model'|'provider'>):'astra'|'opus'|'helium'=>managerKind(runProvider(r))
 export const statuses={queued:'Queued',running:'Running',success:'Completed',failed:'Failed',cancelled:'Cancelled',interrupted:'Interrupted'}
 export function groups(runs:Run[]){
  const groups:Run[][]=[]

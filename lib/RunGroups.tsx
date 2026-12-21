@@ -21,7 +21,6 @@ import { Provider } from './Timeline'
 import {
   active,
   activityTime,
-  cap,
   clock,
   compact,
   date,
@@ -32,7 +31,9 @@ import {
   projectKey,
   projectKind,
   projectTitle,
+  providerIconKind,
   relativeStamp,
+  runEffort,
   statuses,
   time,
 } from './view'
@@ -381,7 +382,7 @@ export default function RunGroups({
         >
           <span className="rg-main">
             <span className="rg-prov">
-              <Provider kind={r.model} />
+              <Provider kind={providerIconKind(r)} />
             </span>
             <span className="rg-text">
               <span className="rg-title-line">
@@ -389,7 +390,7 @@ export default function RunGroups({
               </span>
               <span className="rg-meta">
                 <span>
-                  {model(r)} {cap(r.effort)}
+                  {model(r)} {runEffort(r)}
                 </span>
                 <span className={compactRow ? 'rg-dot' : 'rg-dot rg-meta-time-sep'} aria-hidden="true">
                   ·

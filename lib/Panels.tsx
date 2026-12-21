@@ -1,10 +1,18 @@
 'use client'
-import {useState} from 'react'
-import {RefreshCw,Search,Brain} from 'lucide-react'
+import {useMemo,useState} from 'react'
+import {ArrowLeftRight,RefreshCw,Search,Brain} from 'lucide-react'
 import {Provider} from './Timeline'
 import RunGroups from './RunGroups'
+import {ModelPicker,type ModelPickerValue} from './ModelPicker'
+import {
+ addCustomModelToMap,
+ offlineManagers,
+ saveClientModelPrefs,
+ validateCustomModelId,
+ withCustomModels,
+} from './models'
 import {cap,clock,fmt} from './view'
-import type {Snapshot,Run,Meter} from './types'
+import type {Snapshot,Run,Meter,ModelEffortMemory,RoleDefault,TeamRoleDefaults} from './types'
 export function Limit({title,kind,five,week,at}:{title:string;kind:string;five?:Meter;week?:Meter;at?:number}){
  return <article className="limit"><div className="row"><Provider kind={kind}/><b>{title}</b></div>
  {([['5 hours',five],['Weekly',week]] as const).map(([k,v])=><div key={k} className="gauge" title={v?'Resets '+new Date(v.reset).toLocaleString():undefined}><div className="spread"><span>{k}</span><b>{v?v.remaining+'%':'—'}</b></div><div className="bar"><span style={{width:(v?.remaining||0)+'%',background:kind==='helium'?'#a334fc':'#8d47ff'}}/></div></div>)}
@@ -28,19 +36,146 @@ export function Memory({s}:{s:Snapshot}){
  {ls.map((x,i)=><div className="observation" key={i}><Provider kind={x.model}/><div><div className="row"><b>{cap(x.area)}</b><small>{cap(x.model)} {cap(x.effort)}</small><span className={'pill '+(x.result==='pass'?'success':'')}>{cap(x.result)}</span></div><p>{x.lesson||'Outcome recorded without a note.'}</p><small>{x.date}{x.seconds?' · '+x.seconds+'s':''}{x.tokens?' · '+fmt(x.tokens)+' tokens':''}</small></div></div>)}
  {!ls.length&&<div className="noData"><Brain/>No matching lessons</div>}</section>
 }
+function toRole(v:ModelPickerValue):RoleDefault{
+ return {provider:v.provider,model:v.model,effort:v.effort}
+}
 export function Settings({s,save}:{s:Snapshot;save:(v:any)=>Promise<void>}){
  const [message,set]=useState('')
- return <div className="lower"><form className="surface stack" onSubmit={async e=>{e.preventDefault();const f=new FormData(e.currentTarget)
- try{await save({action:'settings',effort:f.get('effort'),limit:Number(f.get('limit')),budget:Number(f.get('budget'))});set('Saved locally.')}catch(e){set(String(e))}}}>
+ const [saving,setSaving]=useState(false)
+ const managers=useMemo(()=>{
+  const base=s.managers.length>0?s.managers:offlineManagers({agy:s.helium,claude:s.claude},s.config.customModels)
+  return withCustomModels(base,s.config.customModels)
+ },[s.managers,s.helium,s.claude,s.config.customModels])
+ const [workerMem,setWorkerMem]=useState<ModelEffortMemory>(()=>({...s.config.workerEffortByModel}))
+ const [mgrMem,setMgrMem]=useState<ModelEffortMemory>(()=>({...s.config.managerEffortByModel}))
+ const [workerDef,setWorkerDef]=useState<ModelPickerValue>(()=>s.config.workerDefault
+  ?{...s.config.workerDefault,customModel:!managers.find(m=>m.provider===s.config.workerDefault!.provider)?.models.some(x=>x.id===s.config.workerDefault!.model)}
+  :{provider:'agy',model:'gemini-helium',effort:s.config.effort==='low'||s.config.effort==='default'?'medium':s.config.effort,customModel:false})
+ const [mgrDef,setMgrDef]=useState<ModelPickerValue>(()=>s.config.managerDefault
+  ?{...s.config.managerDefault,customModel:!managers.find(m=>m.provider===s.config.managerDefault!.provider)?.models.some(x=>x.id===s.config.managerDefault!.model)}
+  :{provider:'codex',model:'gpt-6.3-astra',effort:'medium',customModel:false})
+ const [teamDef,setTeamDef]=useState<TeamRoleDefaults>(()=>s.config.teamDefault||{
+  ceo:{provider:'codex',model:'gpt-6.3-astra',effort:'high'},
+  pm:{provider:'claude',model:'claude-opus-5-5',effort:'high'},
+ })
+ const isListed=(role:RoleDefault)=>Boolean(managers.find(m=>m.provider===role.provider)?.models.some(x=>x.id===role.model))
+ const mergeWorkerMem=(patch?:ModelEffortMemory)=>{
+  if(patch)setWorkerMem(prev=>({...prev,...patch}))
+ }
+ const mergeMgrMem=(patch?:ModelEffortMemory)=>{
+  if(patch)setMgrMem(prev=>({...prev,...patch}))
+ }
+ return <div className="lower"><form className="surface stack" onSubmit={async e=>{
+  e.preventDefault()
+  if(saving)return
+  const f=new FormData(e.currentTarget)
+  for(const [lbl,role] of [['Default worker',workerDef],['Default manager',mgrDef],['Team CEO',teamDef.ceo],['Team PM',teamDef.pm]] as const){
+   const check=validateCustomModelId(role.model,role.provider)
+   if(!check.ok){set(`${lbl}: ${check.error}`);return}
+  }
+  setSaving(true);set('')
+  let customModels=s.config.customModels
+  for(const role of [workerDef,mgrDef,teamDef.ceo,teamDef.pm]){
+   if(!isListed(role))customModels=addCustomModelToMap(customModels,role.provider,role.model)
+  }
+  try{
+   const workerDefault=toRole(workerDef)
+   const managerDefault=toRole(mgrDef)
+   const teamDefault:TeamRoleDefaults={ceo:toRole(teamDef.ceo),pm:toRole(teamDef.pm)}
+   await save({
+    action:'settings',
+    effort:f.get('effort'),
+    limit:Number(f.get('limit')),
+    budget:Number(f.get('budget')),
+    workerDefault,
+    managerDefault,
+    teamDefault,
+    workerEffortByModel:workerMem,
+    managerEffortByModel:mgrMem,
+    ...(customModels?{customModels}:{}),
+   })
+   saveClientModelPrefs({workerDefault,managerDefault,teamDefault,workerEffortByModel:workerMem,managerEffortByModel:mgrMem,...(customModels?{customModels}:{})})
+   set('Saved locally.')
+  }catch(e){set(String(e))}finally{setSaving(false)}
+ }}>
  <h2>Worker defaults</h2>
- <label>Helium effort<select name="effort" defaultValue={s.config.effort}>{['medium','high','xhigh'].map(v=><option value={v} key={v}>{cap(v)}</option>)}</select></label>
+ <label>Helium effort<select name="effort" defaultValue={s.config.effort==='low'||s.config.effort==='default'?'medium':s.config.effort}>{['medium','high','xhigh'].map(v=><option value={v} key={v}>{cap(v)}</option>)}</select></label>
  <label>Concurrent Studio workers<select name="limit" defaultValue={s.config.limit}>{[1,2,3,4,5].map(n=><option key={n}>{n}</option>)}</select><small>Each project runs one Studio worker at a time to keep edits separate.</small></label>
  <label>Daily worker token warning<input name="budget" type="number" min={0} max={9999999999} defaultValue={s.config.budget}/><small>Zero disables warnings. Includes imported runs from today. This is a soft warning, not a spending limit.</small></label>
- <div className="row"><button className="primary">Save settings</button>{message}</div>
- <hr/><h2>Connections</h2><p><b>Workers</b></p><p>Helium · {s.helium?'Launcher installed':'Launcher unavailable'}</p><p>Opus 5.5 · {s.claude?'Subscription connected':'Sign in with claude auth login --claudeai'}</p>
- <small>Studio uses Opus 5.5 Medium workers only with permission for each job.</small>
- <p><b>Managers</b></p>{s.managers.map(m=><p key={m.provider}>{m.label} · {m.available?m.models.map(x=>x.label).join(', '):m.note||'Unavailable'}</p>)}
- <small>Pick the manager, model, effort and access for each chat under Managers → New session.</small>
+ <hr/><h2>Role model defaults</h2>
+ <div className="pcfg-panel">
+  <b>Default worker</b>
+  <ModelPicker
+   managers={managers}
+   value={workerDef}
+   effortMemory={workerMem}
+   compact
+   idPrefix="set-worker"
+   onChange={(next,patch)=>{mergeWorkerMem(patch);setWorkerDef(next)}}
+  />
+ </div>
+ <div className="pcfg-panel">
+  <b>Default single manager</b>
+  <ModelPicker
+   managers={managers}
+   value={mgrDef}
+   effortMemory={mgrMem}
+   compact
+   idPrefix="set-mgr"
+   onChange={(next,patch)=>{mergeMgrMem(patch);setMgrDef(next)}}
+  />
+ </div>
+ <div className="pcfg-panel">
+  <div className="spread" style={{gap:8,flexWrap:'wrap'}}>
+   <b>Default Team roles</b>
+   <button type="button" className="secondary pcfg-swap-btn" onClick={()=>setTeamDef(prev=>({ceo:prev.pm,pm:prev.ceo}))}>
+    <ArrowLeftRight size={13}/><span>Swap CEO &amp; PM</span>
+   </button>
+  </div>
+  <div className="pcfg-roles">
+   <div className="pcfg-role-card">
+    <div className="pcfg-role-head"><span>CEO</span><small>Read-only</small></div>
+    <ModelPicker
+     managers={managers}
+     value={{...teamDef.ceo,customModel:!isListed(teamDef.ceo)}}
+     effortMemory={mgrMem}
+     compact
+     idPrefix="set-team-ceo"
+     showDiscoveryNote={false}
+     onChange={(next,patch)=>{mergeMgrMem(patch);setTeamDef(prev=>({...prev,ceo:toRole(next)}))}}
+    />
+   </div>
+   <div className="pcfg-role-card">
+    <div className="pcfg-role-head"><span>PM</span><small>Session access</small></div>
+    <ModelPicker
+     managers={managers}
+     value={{...teamDef.pm,customModel:!isListed(teamDef.pm)}}
+     effortMemory={mgrMem}
+     compact
+     idPrefix="set-team-pm"
+     showDiscoveryNote={false}
+     onChange={(next,patch)=>{mergeMgrMem(patch);setTeamDef(prev=>({...prev,pm:toRole(next)}))}}
+    />
+   </div>
+  </div>
+ </div>
+ <div className="row"><button className="primary" disabled={saving}>{saving?'Saving…':'Save settings'}</button>{message&&<span>{message}</span>}</div>
+ <hr/><div className="spread" style={{gap:8,flexWrap:'wrap'}}><h2>Connections &amp; discovery</h2><button type="button" className="secondary" onClick={()=>void save({action:'refresh'})}><RefreshCw size={13}/><span>Refresh models</span></button></div>
+ <p><b>Workers</b></p>
+ <p>Helium (engine) · {s.helium?'Launcher installed':'Launcher unavailable'}</p>
+ <p>Claude workers · {s.claude?'Subscription connected':'Sign in with claude auth login --claudeai'}</p>
+ <small>Claude workers (including Opus) require per-run consent and never route through the Orkestra engine. Codex and non-Helium Google workers run directly via their CLIs.</small>
+ <p><b>Providers &amp; models</b></p>
+ {managers.map(m=><div className="mp-conn-row" key={m.provider}>
+  <div className="row" style={{gap:6,flexWrap:'wrap'}}>
+   <b>{m.label}</b>
+   <span className={'mp-badge mp-badge-'+(m.discovery?.status==='confirmed'?'discovered':m.available?'fallback':'unavailable')}>
+    {m.discovery?.status==='confirmed'?'Confirmed':m.available?'Fallback':'Unavailable'}
+   </span>
+  </div>
+  <small>{m.models.map(x=>`${x.label} (${x.source==='discovered'?'confirmed':x.source==='custom'?'custom':'fallback'})`).join(', ')}</small>
+  {(m.discovery?.message||m.note)&&<small>{m.discovery?.message||m.note}</small>}
+ </div>)}
  <small>Runs, briefs and previews stay in the local .studio database. Workers send task content to the selected provider. Only use trusted folders and avoid private credentials.</small>
  </form><div><Usage s={s} refresh={()=>void save({action:'refresh'})}/>{s.astra&&<div className="surface manager"><h2>Latest Codex session</h2><p>{s.astra.model} · {cap(s.astra.effort)}</p><p>{fmt(s.astra.usage.total)} total tokens</p><p>{fmt(s.astra.usage.cached)} cached input</p><p>{fmt(s.astra.usage.output)} output</p><small>Latest local session snapshot across projects.</small></div>}</div></div>
 }

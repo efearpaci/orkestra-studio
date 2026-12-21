@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ArrowLeftRight, FileText, RefreshCw } from 'lucide-react';
 import type { Run } from './types';
-import { AUTH_REQUIRED_MESSAGE, api, cap, clock, duration, fmt, label, model, time } from './view';
+import { AUTH_REQUIRED_MESSAGE, api, clock, duration, fmt, label, model, runEffort, time } from './view';
 
 type Pane = 'report' | 'brief' | 'diff';
 type FetchState = { run?: Run; loading: boolean; error?: string };
@@ -119,7 +119,7 @@ export default function Compare({ runs, initial }: { runs: Run[]; initial?: stri
   const metrics: { key: string; l: string; r: string; delta?: string }[] = left && right ? [
     { key: 'Status', l: label(left), r: label(right) },
     { key: 'Model', l: model(left), r: model(right) },
-    { key: 'Effort', l: cap(left.effort), r: cap(right.effort) },
+    { key: 'Effort', l: runEffort(left), r: runEffort(right) },
     { key: 'Duration', l: time(durL), r: time(durR), delta: signed(durR - durL, time) },
     { key: 'Input', l: fmt(left.usage.input), r: fmt(right.usage.input), delta: signed(right.usage.input - left.usage.input, fmt) },
     { key: 'Output', l: fmt(left.usage.output), r: fmt(right.usage.output), delta: signed(right.usage.output - left.usage.output, fmt) },
