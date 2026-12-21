@@ -138,6 +138,7 @@ function makeTeamSession(ceo:'codex'|'claude',opts:{ceoEffort?:'high'|'xhigh';pm
 const baseDeps=(spawnImpl:typeof spawn,overrides:Partial<TurnDeps>={}):TurnDeps=>({
  spawn:spawnImpl,
  verifyClaudeAuth:async()=>({ok:true}),
+ verifyProjectDir:()=>{},
  available:{codex:true,claude:true,agy:false},
  binaries:{codex:'/fake/codex',claude:'/fake/claude'},
  skillDir:'/fake/skill',

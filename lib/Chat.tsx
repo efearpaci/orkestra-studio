@@ -77,6 +77,7 @@ import {
 } from './messageQueue'
 import {DeviceFolderDialog} from './DeviceFolderPicker'
 import {isPausedConfig} from './LiveRoster'
+import {createRefreshThrottle,type RefreshThrottle} from './refreshThrottle'
 import {
  DEFAULT_TEAM_PLAN,
  TeamLockedPopover,
@@ -1545,22 +1546,66 @@ export default function Chat({
  },[activeSession,status,headerData?.access])
  const activeProposalId=activeProposal?.messageId||''
 
- // Load active session transcript and poll while running.
+ const transcriptThrottleRef=useRef<RefreshThrottle|null>(null)
+ const transcriptSyncRef=useRef<{id:string;updated?:number;status?:string}>({id:''})
+
+ // Create a per-session throttled transcript loader and refresh on visibility restore.
  useEffect(()=>{
-  if(!selected){loadSeqRef.current++;setFull(null);setLoadError('');return}
+  if(!selected){
+   loadSeqRef.current++
+   transcriptThrottleRef.current=null
+   setFull(null)
+   setLoadError('')
+   return
+  }
   let alive=true
-  async function refresh(){
+  const targetSession=selected
+  const refresh=async()=>{
    const seq=++loadSeqRef.current
    try{
-    const data=await loadSession(selected)
+    const data=await loadSession(targetSession)
     if(alive&&seq===loadSeqRef.current){setFull(data);setLoadError('')}
    }catch(err){
     if(alive&&seq===loadSeqRef.current)setLoadError(errMsg(err))
    }
   }
-  void refresh()
-  const timer=status==='running'?setInterval(()=>{void refresh()},1500):null
-  return()=>{alive=false;if(timer)clearInterval(timer)}
+  const throttle=createRefreshThrottle(refresh,{
+   intervalMs:400,
+   isHidden:()=>document.hidden,
+  })
+  transcriptThrottleRef.current=throttle
+  const onVisibility=()=>{
+   if(!document.hidden)throttle.flush()
+  }
+  throttle.flush()
+  document.addEventListener('visibilitychange',onVisibility)
+  return()=>{
+   alive=false
+   throttle.dispose()
+   if(transcriptThrottleRef.current===throttle)transcriptThrottleRef.current=null
+   document.removeEventListener('visibilitychange',onVisibility)
+  }
+ },[selected])
+
+ // Keep a stable 1.5s fallback polling interval while running (not recreated on `updated`).
+ useEffect(()=>{
+  if(!selected||status!=='running')return
+  const timer=setInterval(()=>{
+   transcriptThrottleRef.current?.trigger()
+  },1500)
+  return()=>clearInterval(timer)
+ },[selected,status])
+
+ // Coalesce `updated` and `status` changes through the same throttle.
+ useEffect(()=>{
+  if(!selected){
+   transcriptSyncRef.current={id:''}
+   return
+  }
+  const prev=transcriptSyncRef.current
+  const changed=prev.id===selected&&(prev.updated!==updated||prev.status!==status)
+  transcriptSyncRef.current={id:selected,updated,status}
+  if(changed)transcriptThrottleRef.current?.trigger()
  },[selected,updated,status])
 
  useEffect(()=>{

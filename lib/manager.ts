@@ -5,7 +5,7 @@ import {spawn,type ChildProcess} from 'node:child_process'
 import {createHash,randomUUID} from 'node:crypto'
 import {homedir} from 'node:os'
 import {join,resolve} from 'node:path'
-import {lstat,mkdir} from 'node:fs/promises'
+import {lstat,mkdir,realpath} from 'node:fs/promises'
 import {windows,agy,claude,codex} from './platform'
 import {empty,clean} from './runner'
 import {DISPATCH_PREFIX,isDispatch,dispatchPrompt} from './handoff'
@@ -251,6 +251,7 @@ export async function injectIntoSession(s:Session,input:InjectInput):Promise<Mes
 export type TurnDeps={
  spawn?:typeof spawn
  verifyClaudeAuth?:(claudePath:string,env:NodeJS.ProcessEnv,signal:AbortSignal)=>Promise<{ok:true}|{ok:false;error:string}>
+ verifyProjectDir?:(dir:string)=>Promise<void>|void
  available?:Partial<Record<Provider,boolean>>
  binaries?:Partial<Record<Provider,string>>
  env?:EnvMap
@@ -678,6 +679,38 @@ function formatExitError(err:string,fallback:string):string{
  return short(tail||fallback,900)
 }
 
+function isDarwinOsAliasPath(resolvedDir:string,realDir:string):boolean{
+ if(process.platform!=='darwin')return false
+ if(realDir!=='/private'+resolvedDir)return false
+ return resolvedDir.startsWith('/tmp/')||resolvedDir.startsWith('/var/tmp/')||resolvedDir.startsWith('/var/folders/')
+}
+
+async function verifyProjectDir(dir:string):Promise<void>{
+ if(typeof dir!=='string'||!dir.trim()||dir.includes('\0')){
+  throw new PreClaimError('Project folder is invalid. Reconnect the project.')
+ }
+ const resolved=resolve(dir)
+ const st=await lstat(resolved).catch(()=>{
+  throw new PreClaimError('Project folder does not exist or cannot be accessed. Reconnect the project.')
+ })
+ if(st.isSymbolicLink()||!st.isDirectory()){
+  throw new PreClaimError('Project folder must be an existing directory and not a symlink.')
+ }
+ const real=await realpath(resolved).catch(()=>{
+  throw new PreClaimError('Project folder could not be resolved. Reconnect the project.')
+ })
+ const matches=windows
+  ?real.toLowerCase()===resolved.toLowerCase()
+  :real===resolved||isDarwinOsAliasPath(resolved,real)
+ if(!matches){
+  throw new PreClaimError('Project folder path changed or traverses a symlink. Reconnect the project.')
+ }
+}
+
+function readSessionStatus(s:Session):Session['status']{
+ return s.status
+}
+
 // Runs one user turn. Resolves with the turn outcome when it finishes (or is cancelled).
 export async function turn(
  s:Session,
@@ -746,6 +779,12 @@ export async function turn(
   s.phase=undefined
  }
 
+ const verifyProjectDirImpl=deps?.verifyProjectDir??verifyProjectDir
+ const projectDirCheck=verifyProjectDirImpl(dir)
+ if(projectDirCheck!==undefined)await projectDirCheck
+ if(running.has(s.id)||readSessionStatus(s)==='running'){
+  throw new PreClaimError('The manager is still working. Wait or stop it first.')
+ }
  // Synchronously claim running slot, single user message, and initial phase before any await.
  const currentUserIdx=s.messages.length
  const lastPmAnswer=teamCheck?getLastPmAnswer(s.messages,currentUserIdx):undefined

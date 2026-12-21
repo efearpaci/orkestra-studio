@@ -3,6 +3,7 @@ import {EventEmitter} from 'node:events'
 import {describe,it} from 'node:test'
 import {
  SHUTDOWN_KILL_GRACE_MS,
+ isJsonContentType,
  safeErrorText,
  shutdownGracefully,
  startCreatedSession,
@@ -36,6 +37,21 @@ function makeMockChild():CloseableChild&EventEmitter{
 }
 
 describe('serverLifecycle',()=>{
+ it('accepts application/json media type with optional parameters and rejects other types',()=>{
+  assert.equal(isJsonContentType('application/json'),true)
+  assert.equal(isJsonContentType('application/json; charset=utf-8'),true)
+  assert.equal(isJsonContentType('APPLICATION/JSON;charset=UTF-8'),true)
+  assert.equal(isJsonContentType('  application/json ; charset=utf-8  '),true)
+  assert.equal(isJsonContentType('text/plain'),false)
+  assert.equal(isJsonContentType('text/plain; charset=utf-8'),false)
+  assert.equal(isJsonContentType('application/x-www-form-urlencoded'),false)
+  assert.equal(isJsonContentType('application/json-patch+json'),false)
+  assert.equal(isJsonContentType(''),false)
+  assert.equal(isJsonContentType(undefined),false)
+  assert.equal(isJsonContentType(null),false)
+  assert.equal(isJsonContentType(['application/json']),false)
+ })
+
  it('redacts secrets and strips control characters from error logs',()=>{
   const text=safeErrorText(new Error('DB failed\nAuthorization: Bearer supersecret.jwt.token api_key=abc12345'))
   assert.equal(text.includes('supersecret'),false)

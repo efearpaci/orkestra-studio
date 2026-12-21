@@ -12,7 +12,7 @@ export function Limit({title,kind,five,week,at}:{title:string;kind:string;five?:
 }
 export function Usage({s,refresh}:{s:Snapshot;refresh:()=>void}){
  const [spin,set]=useState(false)
- return <section className="surface usage"><div className="spread"><h2>Quota left</h2><button className="icon" title="Refresh usage (15s cooldown)" onClick={()=>{refresh();set(true);setTimeout(()=>set(false),2300)}}><RefreshCw className={spin?'spin':''}/></button></div>
+ return <section className="surface usage"><div className="spread"><h2>Quota left</h2><button className="icon" aria-label="Refresh usage" title="Refresh usage (15s cooldown)" onClick={()=>{refresh();set(true);setTimeout(()=>set(false),2300)}}><RefreshCw className={spin?'spin':''}/></button></div>
  <Limit title="Codex" kind="astra" {...s.astra}/><Limit title="Google Gemini" kind="helium" {...s.google}/>
  {s.error&&<small>{s.error}</small>}</section>
 }

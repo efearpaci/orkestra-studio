@@ -7,7 +7,7 @@ import Timeline from './Timeline'
 import Analytics from './Analytics'
 import Board from './Board'
 import Compare from './Compare'
-import {Runs,Memory,Settings} from './Panels'
+import {Runs,Memory,Settings,Usage} from './Panels'
 import {Launch} from './Dialogs'
 import Chat,{
  ChatRailHistory,
@@ -48,6 +48,11 @@ test('legacy effort is retained, no double count, launch never offers low',()=>{
  assert.equal(run.effort,'low');assert.equal(run.usage.total,130)
  const form=render(<Launch draft={{}} s={s} close={noop} submit={async()=>{}}/>)
  assert(!form.includes('value="low"'));assert(form.includes('value="medium"'))
+})
+test('quota refresh button exposes accessible name and tooltip',()=>{
+ const html=render(<Usage s={s} refresh={noop}/>)
+ assert(html.includes('aria-label="Refresh usage"'))
+ assert(html.includes('title="Refresh usage (15s cooldown)"'))
 })
 test('concurrent work groups and dashboard panels render with real shape data',()=>{
  assert.equal(groups(runs).length,1)

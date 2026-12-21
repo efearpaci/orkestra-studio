@@ -11,6 +11,11 @@ export type CloseableChild={
  removeListener:(event:string,listener:(...args:any[])=>void)=>unknown
 }
 
+export function isJsonContentType(contentType:unknown):boolean{
+ if(typeof contentType!=='string')return false
+ return contentType.split(';')[0].trim().toLowerCase()==='application/json'
+}
+
 export function safeErrorText(err:unknown,fallback='Unknown error.'):string{
  const raw=err instanceof Error?err.message:String(err??'')
  const redacted=redactText(raw.replace(/[\x00-\x1f\x7f]/g,' ').trim(),300)

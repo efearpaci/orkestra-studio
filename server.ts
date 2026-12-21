@@ -23,8 +23,9 @@ import {readLessons,readAstra,parseGoogle} from './lib/telemetry'
 import {createFolderPicker,pickerCommand} from './lib/folder-picker'
 import {listDeviceFolders,validateProjectDirectory} from './lib/DeviceFolders'
 import {createEngineStudio} from './lib/engineStudio'
-import {safeErrorText,shutdownGracefully,startCreatedSession} from './lib/serverLifecycle'
+import {isJsonContentType,safeErrorText,shutdownGracefully,startCreatedSession} from './lib/serverLifecycle'
 import {previewGitPush,executeGitPush,executeGitCommit,DEFAULT_PUSH_LOCKS} from './lib/gitPush'
+import {createProjectLocks} from './lib/projectLocks'
 import type {Snapshot,Run,Task,Session,Project,Access,TeamPlan,QueuedMessage} from './lib/types'
 
 const port=Number(process.env.PORT||4317),host='127.0.0.1',base=process.cwd(),home=homedir()
@@ -81,6 +82,8 @@ const approvedProposals=new Set<string>()
 const approvingSessions=new Set<string>()
 const flushingSessions=new Set<string>()
 const lastTurnOutcome=new Map<string,TurnOutcome>()
+const projectGitLocks=createProjectLocks()
+const GIT_OP_LOCK_ERROR='Git operation in progress for this project. Wait for it to finish and try again.'
 const SECRET_ACTIVITY_RE=/(?:sk-|gh[pousr]_|github_pat_|glpat-|aiza|xox[baprs]-|akia|asia|hf_|npm_|eyj|\bbearer\b|\bbasic\b|\.env\b|\.\.|[0-9a-f]{16,})/i
 const SAFE_ACTIVITY_PATTERNS:readonly RegExp[]=[
  /^Worker starting$/,
@@ -249,7 +252,7 @@ function pump(){
  const taken=new Set(state.runs.filter(r=>r.status==='running'&&r.source==='studio').map(r=>r.project))
  for(const r of state.runs.filter(r=>r.status==='queued').sort((a,b)=>a.start-b.start)){
   if(runningCount()>=state.config.limit)break
-  if(taken.has(r.project))continue
+  if(taken.has(r.project)||projectGitLocks.isHeld(r.project))continue
   taken.add(r.project)
   r.status='running';r.start=Date.now();r.lastActivity=r.start;r.events=['Worker starting']
   void save('runs',r).catch(e=>console.error('Worker start persistence failed',safeErrorText(e)))
@@ -297,6 +300,7 @@ function publicSession(s:Session){
 }
 async function flushQueuedTurn(s:Session):Promise<boolean>{
  if(closing||running.has(s.id)||(s.status!=='idle'&&s.status!=='failed'))return false
+ if(projectGitLocks.isHeld(s.project))return false
  if(!s.queue?.length)return false
  const p=state.projects.find(x=>x.id===s.project)
  if(!p){
@@ -337,7 +341,7 @@ async function flushQueuedTurn(s:Session):Promise<boolean>{
    return false
   }
  }
- if(closing||running.has(s.id)||(s.status!=='idle'&&s.status!=='failed')||running.size>=4){
+ if(closing||running.has(s.id)||(s.status!=='idle'&&s.status!=='failed')||running.size>=4||projectGitLocks.isHeld(s.project)){
   restoreQueuedMessages(s,[next])
   await save('sessions',s).catch(()=>{});notify()
   return false
@@ -377,6 +381,13 @@ function startTurn(
  attachments?:TurnAttachments,
  opts?:{onPreClaimError?:(err:unknown)=>Promise<void>|void},
 ):Promise<boolean>{
+ if(projectGitLocks.isHeld(s.project)){
+  const err=new PreClaimError(GIT_OP_LOCK_ERROR)
+  return Promise.resolve()
+   .then(()=>opts?.onPreClaimError?.(err))
+   .catch(hookErr=>{console.error('Pre-claim rollback failed',String(hookErr))})
+   .then(()=>false)
+ }
  let saving=0
  let claimed=false
  let claimedLive:Live|undefined
@@ -508,38 +519,52 @@ async function handleGitPushPreview(b:any){
 async function handleGitPush(b:any){
  const project=resolveManagedProject(b)
  check(b.confirmed===true,'Explicit confirmation is required before pushing to GitHub.')
- return executeGitPush(
-  {
-   project:project.id,
-   expectedRepo:typeof b.expectedRepo==='string'?b.expectedRepo:'',
-   expectedBranch:typeof b.expectedBranch==='string'?b.expectedBranch:'',
-   expectedSha:typeof b.expectedSha==='string'?b.expectedSha:'',
-   confirmed:b.confirmed===true,
-  },
-  project.path,
-  {
-   isManagedWorkActive:hasActiveManagedWork,
-   locks:DEFAULT_PUSH_LOCKS,
-  },
- )
+ const release=projectGitLocks.acquire(project.id)
+ check(release,GIT_OP_LOCK_ERROR)
+ try{
+  return await executeGitPush(
+   {
+    project:project.id,
+    expectedRepo:typeof b.expectedRepo==='string'?b.expectedRepo:'',
+    expectedBranch:typeof b.expectedBranch==='string'?b.expectedBranch:'',
+    expectedSha:typeof b.expectedSha==='string'?b.expectedSha:'',
+    confirmed:b.confirmed===true,
+   },
+   project.path,
+   {
+    isManagedWorkActive:hasActiveManagedWork,
+    locks:DEFAULT_PUSH_LOCKS,
+   },
+  )
+ }finally{
+  release()
+  pump()
+ }
 }
 async function handleGitCommit(b:any){
  const project=resolveManagedProject(b)
  check(b.confirmed===true,'Explicit confirmation is required before committing.')
- return executeGitCommit(
-  {
-   project:project.id,
-   message:typeof b.message==='string'?b.message:'',
-   files:Array.isArray(b.files)?b.files:[],
-   expectedSha:typeof b.expectedSha==='string'?b.expectedSha:'',
-   confirmed:b.confirmed===true,
-  },
-  project.path,
-  {
-   isManagedWorkActive:hasActiveManagedWork,
-   locks:DEFAULT_PUSH_LOCKS,
-  },
- )
+ const release=projectGitLocks.acquire(project.id)
+ check(release,GIT_OP_LOCK_ERROR)
+ try{
+  return await executeGitCommit(
+   {
+    project:project.id,
+    message:typeof b.message==='string'?b.message:'',
+    files:Array.isArray(b.files)?b.files:[],
+    expectedSha:typeof b.expectedSha==='string'?b.expectedSha:'',
+    confirmed:b.confirmed===true,
+   },
+   project.path,
+   {
+    isManagedWorkActive:hasActiveManagedWork,
+    locks:DEFAULT_PUSH_LOCKS,
+   },
+  )
+ }finally{
+  release()
+  pump()
+ }
 }
 const choices=['medium','high','xhigh']
 async function change(b:any):Promise<any>{
@@ -658,6 +683,7 @@ async function change(b:any):Promise<any>{
   }else{
    text=field(b.text,12000)
   }
+  if(!deferTurn)check(!projectGitLocks.isHeld(project.id),GIT_OP_LOCK_ERROR)
   const title=b.title?field(b.title,60):undefined
   const s=newSession({
    project:project.id,
@@ -749,6 +775,7 @@ async function change(b:any):Promise<any>{
    notify()
    return {ok:true,delivery:'queued',messageId:qItem.id,session:publicSession(s)}
   }
+  check(!projectGitLocks.isHeld(p.id),GIT_OP_LOCK_ERROR)
   check(running.size<4,'Four managers are already working. Wait for one to finish.')
   const prevModel=s.model,prevEffort=s.effort,prevTitle=s.title
   if(s.messages.length===0&&!text&&attachments.items.length>0&&(s.title==='New chat'||s.title==='New session')){
@@ -779,6 +806,8 @@ async function change(b:any):Promise<any>{
   const s=state.sessions.find(x=>x.id===b.id);check(s,'Session not found.')
   check(!running.has(s.id)&&!flushingSessions.has(s.id)&&s.status!=='running','The manager is still working.')
   check(!approvingSessions.has(s.id),'An approval is already in progress for this session.')
+  const p=state.projects.find(x=>x.id===s.project);check(p,'This session\'s project was removed.')
+  check(!projectGitLocks.isHeld(p.id),GIT_OP_LOCK_ERROR)
   check(Boolean(s.queue?.length),'No queued messages to send.')
   check(running.size<4,'Four managers are already working. Wait for one to finish.')
   flushingSessions.add(s.id)
@@ -1012,7 +1041,7 @@ const server=createServer(async(req,res)=>{
    const data=id?state.runs.find(r=>r.id===id):snapshot()
    check(data,'Run not found.');res.end(JSON.stringify(data));return
   }
-  check(req.method==='POST'&&req.headers.origin===origin&&req.headers['content-type']==='application/json','Invalid origin or method')
+  check(req.method==='POST'&&req.headers.origin===origin&&isJsonContentType(req.headers['content-type']),'Invalid origin or method')
   let raw='';req.setEncoding('utf8')
   for await(const part of req){raw+=part;check(raw.length<512000,'Request too large')}
   const b=JSON.parse(raw)

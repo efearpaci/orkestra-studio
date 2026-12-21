@@ -33,6 +33,7 @@ import {
 } from 'lucide-react'
 import type {Manager,Project,SessionInfo,Snapshot} from '../lib/types'
 import {active,api,cap,label,model} from '../lib/view'
+import {createRefreshThrottle} from '../lib/refreshThrottle'
 import Timeline,{Provider} from '../lib/Timeline'
 import {Dialog,Inspector,Launch,ProjectForm,ProjectSettingsDialog,type Draft} from '../lib/Dialogs'
 import {projectSummaryLine} from '../lib/ProjectConfig'
@@ -358,11 +359,18 @@ export default function Studio(){
   let socket:WebSocket|undefined
   let t:ReturnType<typeof setTimeout>|undefined
   let ended=false
+  const throttle=createRefreshThrottle(refresh,{
+   intervalMs:400,
+   isHidden:()=>document.hidden,
+  })
+  const onVisibility=()=>{
+   if(!document.hidden)throttle.flush()
+  }
   const start=()=>{
    const proto=location.protocol==='https:'?'wss://':'ws://'
    socket=new WebSocket(proto+location.host+'/live')
    socket.onopen=()=>connect(true)
-   socket.onmessage=()=>void refresh()
+   socket.onmessage=()=>throttle.trigger()
    socket.onerror=()=>{connect(false)}
    socket.onclose=()=>{
     connect(false)
@@ -378,16 +386,19 @@ export default function Studio(){
    if(e.key==='Escape')open(false)
   }
   start()
-  void refresh()
-  const poll=setInterval(refresh,12000)
+  throttle.flush()
+  const poll=setInterval(()=>throttle.trigger(),12000)
   document.addEventListener('keydown',keys)
+  document.addEventListener('visibilitychange',onVisibility)
   try{read(JSON.parse(localStorage.getItem('ack')||'[]'))}catch{}
   return()=>{
    ended=true
+   throttle.dispose()
    if(t)clearTimeout(t)
    clearInterval(poll)
    socket?.close()
    document.removeEventListener('keydown',keys)
+   document.removeEventListener('visibilitychange',onVisibility)
   }
  },[refresh])
 

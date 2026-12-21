@@ -3,7 +3,15 @@ import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { parseCodex, parseGoogle, readAstra, readLessons } from './telemetry';
+import {
+  parseCodex,
+  parseGoogle,
+  readAstra,
+  readLessons,
+  type LessonsFs,
+  type TelemetryFs,
+  type TelemetryStat,
+} from './telemetry';
 
 const line1 = JSON.stringify({
   timestamp: '2026-12-19T02:25:00Z',
@@ -127,4 +135,134 @@ test('readLessons validates records and sorts recent-first', async () => {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+const dirStat = (mtimeMs = 1000): TelemetryStat => ({
+  isSymbolicLink: () => false,
+  isDirectory: () => true,
+  isFile: () => false,
+  mtimeMs,
+  size: 0,
+});
+
+const fileStat = (mtimeMs: number, size: number): TelemetryStat => ({
+  isSymbolicLink: () => false,
+  isDirectory: () => false,
+  isFile: () => true,
+  mtimeMs,
+  size,
+});
+
+test('readAstra caches parsed rollout by mtime and size and lists each dir once per tick', async () => {
+  const root = '/sessions';
+  const yearDir = join(root, '2026');
+  const monthDir = join(yearDir, '12');
+  const dayDir = join(monthDir, '21');
+  const rollout = join(dayDir, 'rollout-a.jsonl');
+
+  let mtimeMs = 1000;
+  let content = `${line1}\n${tok('2026-12-21T03:00:00Z', 100, 10, 20, 5, 120, 10, 2)}\n`;
+  let readTailCalls = 0;
+  const readdirCounts = new Map<string, number>();
+
+  const fs: TelemetryFs = {
+    async lstat(path) {
+      if (path === root || path === yearDir || path === monthDir || path === dayDir) return dirStat();
+      if (path === rollout) return fileStat(mtimeMs, content.length);
+      throw new Error(`missing: ${path}`);
+    },
+    async readdir(path) {
+      readdirCounts.set(path, (readdirCounts.get(path) ?? 0) + 1);
+      if (path === root) return ['2026'];
+      if (path === yearDir) return ['12'];
+      if (path === monthDir) return ['21'];
+      if (path === dayDir) return ['rollout-a.jsonl'];
+      return [];
+    },
+    async readTail(file) {
+      assert.equal(file, rollout);
+      readTailCalls++;
+      return content;
+    },
+  };
+
+  // First read loads and parses.
+  const first = await readAstra(root, fs);
+  assert.ok(first);
+  assert.equal(first.usage.total, 120);
+  assert.equal(readTailCalls, 1);
+  assert.deepEqual([...readdirCounts.values()], [1, 1, 1, 1]);
+
+  // Second read with unchanged mtime and size skips readTail.
+  const second = await readAstra(root, fs);
+  assert.deepEqual(second, first);
+  assert.equal(readTailCalls, 1);
+  assert.deepEqual([...readdirCounts.values()], [2, 2, 2, 2]);
+
+  // Mutating returned object does not corrupt cached entry.
+  if (second) second.usage.total = 999999;
+  const third = await readAstra(root, fs);
+  assert.equal(third?.usage.total, 120);
+  assert.equal(readTailCalls, 1);
+
+  // Changed mtime triggers re-read.
+  mtimeMs = 2000;
+  content = `${line1}\n${tok('2026-12-21T03:01:00Z', 200, 10, 20, 5, 220, 15, 3)}\n`;
+  const fourth = await readAstra(root, fs);
+  assert.equal(fourth?.usage.total, 220);
+  assert.equal(readTailCalls, 2);
+
+  // Changed size with same mtime also triggers re-read.
+  content = `${line1}\n${tok('2026-12-21T03:02:00Z', 1000, 10, 20, 5, 1020, 20, 4)}\n`;
+  const fifth = await readAstra(root, fs);
+  assert.equal(fifth?.usage.total, 1020);
+  assert.equal(readTailCalls, 3);
+});
+
+test('readLessons caches parsed array by mtime and size', async () => {
+  const file = '/tmp/lessons.json';
+  let mtimeMs = 5000;
+  let content = JSON.stringify([
+    { area: 'sync', model: 'helium', effort: 'high', result: 'ok', lesson: 'v1', date: '2026-12-20' },
+  ]);
+  let readFileCalls = 0;
+
+  const fs: LessonsFs = {
+    async lstat(path) {
+      if (path === file) return fileStat(mtimeMs, content.length);
+      throw new Error(`missing: ${path}`);
+    },
+    async readFile(path) {
+      assert.equal(path, file);
+      readFileCalls++;
+      return content;
+    },
+  };
+
+  const first = await readLessons(file, fs);
+  assert.equal(first.length, 1);
+  assert.equal(first[0].lesson, 'v1');
+  assert.equal(readFileCalls, 1);
+
+  // Unchanged mtime/size does not re-read.
+  const second = await readLessons(file, fs);
+  assert.deepEqual(second, first);
+  assert.equal(readFileCalls, 1);
+
+  // Changed mtime triggers re-read.
+  mtimeMs = 6000;
+  content = JSON.stringify([
+    { area: 'sync', model: 'helium', effort: 'high', result: 'ok', lesson: 'v2', date: '2026-12-21' },
+  ]);
+  const third = await readLessons(file, fs);
+  assert.equal(third[0].lesson, 'v2');
+  assert.equal(readFileCalls, 2);
+
+  // Changed size with same mtime triggers re-read.
+  content = JSON.stringify([
+    { area: 'sync', model: 'helium', effort: 'high', result: 'ok', lesson: 'v3-longer', date: '2026-12-21' },
+  ]);
+  const fourth = await readLessons(file, fs);
+  assert.equal(fourth[0].lesson, 'v3-longer');
+  assert.equal(readFileCalls, 3);
 });

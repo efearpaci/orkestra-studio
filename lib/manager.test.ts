@@ -7,7 +7,7 @@ import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,r
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {appendMessage,parseEvent,newSession,info,validChoice,buildPrompt,buildCeoPrompt,buildPmPrompt,contextHashFor,engineCmd,enginePath,heliumCmd,commandForRole,turn,running,injectIntoSession,formatStreamJsonUserMessage,decideResultStdinAction} from './manager'
+import {appendMessage,parseEvent,newSession,info,validChoice,buildPrompt,buildCeoPrompt,buildPmPrompt,contextHashFor,engineCmd,enginePath,heliumCmd,commandForRole,turn,running,injectIntoSession,formatStreamJsonUserMessage,decideResultStdinAction,PreClaimError} from './manager'
 import {uploadsDirFor} from './uploads'
 import type {Message,Usage,Provider} from './types'
 
@@ -992,6 +992,57 @@ test('turn() persists independent context hashes for single and team roles and s
   assert.ok(prompts[1].includes(updated))
   assert.equal(team.ceoContextHash,contextHashFor('edit',updated,team.ceoThread,'ceo'))
   assert.equal(team.contextHash,contextHashFor('edit',inst,team.thread,'pm'))
+ }finally{
+  rmSync(tmp,{recursive:true,force:true})
+ }
+})
+
+test('turn() rejects symlinked, symlink-traversed, missing, and non-directory project dirs pre-claim',async()=>{
+ const tmp=realpathSync(mkdtempSync(join(tmpdir(),'orkestra-dir-check-')))
+ try{
+  const realDir=join(tmp,'real-proj')
+  const nestedReal=join(realDir,'sub')
+  mkdirSync(nestedReal,{recursive:true})
+  const linkDir=join(tmp,'link-proj')
+  symlinkSync(realDir,linkDir,'dir')
+  const linkSubDir=join(linkDir,'sub')
+  const missingDir=join(tmp,'missing-proj')
+  const filePath=join(tmp,'not-a-dir.txt')
+  writeFileSync(filePath,'hello')
+
+  let spawnCount=0
+  let claimCount=0
+  const spawnImpl=(()=>{
+   spawnCount++
+   throw Error('spawn must not be called for invalid project dir')
+  }) as unknown as typeof spawn
+
+  const cases:{label:string;dir:string;pattern:RegExp}[]=[
+   {label:'direct symlink dir',dir:linkDir,pattern:/symlink|directory/i},
+   {label:'symlink parent traversal',dir:linkSubDir,pattern:/symlink|changed/i},
+   {label:'missing dir',dir:missingDir,pattern:/exist|access/i},
+   {label:'regular file',dir:filePath,pattern:/directory/i},
+  ]
+
+  for(const c of cases){
+   const s=newSession({project:'p',provider:'codex',model:'gpt-6.3-astra',effort:'medium',access:'edit'},'hi')
+   await assert.rejects(
+    ()=>turn(s,c.dir,tmp,'hi',()=>{},{
+     spawn:spawnImpl,
+     available:{codex:true},
+     binaries:{codex:'/fake/codex'},
+     skillDir:'/fake/skill',
+     onClaim:()=>{claimCount++},
+    }),
+    (err:unknown)=>err instanceof PreClaimError&&err.preClaim===true&&c.pattern.test(err.message),
+    c.label,
+   )
+   assert.equal(running.has(s.id),false,`${c.label}: running map stays clean`)
+   assert.equal(s.status,'idle',`${c.label}: session stays idle`)
+   assert.equal(s.messages.length,0,`${c.label}: no user message appended`)
+  }
+  assert.equal(spawnCount,0)
+  assert.equal(claimCount,0)
  }finally{
   rmSync(tmp,{recursive:true,force:true})
  }

@@ -121,20 +121,91 @@ export function parseCodex(text: string): Astra | undefined {
   };
 }
 
-async function listRealDirs(dir: string, pattern: RegExp): Promise<string[]> {
-  try {
-    const names = await readdir(dir);
-    const out: string[] = [];
-    for (const name of names) {
-      if (!pattern.test(name)) continue;
-      const full = join(dir, name);
-      const st = await lstat(full).catch(() => undefined);
-      if (st && !st.isSymbolicLink() && st.isDirectory()) out.push(full);
-    }
-    return out;
-  } catch {
-    return [];
+export type TelemetryStat = {
+  isSymbolicLink(): boolean;
+  isDirectory(): boolean;
+  isFile(): boolean;
+  mtimeMs: number;
+  size: number;
+};
+
+export type TelemetryFs = {
+  lstat(path: string): Promise<TelemetryStat>;
+  readdir(path: string): Promise<string[]>;
+  readTail(file: string): Promise<string | undefined>;
+};
+
+export type LessonsFs = {
+  lstat(path: string): Promise<TelemetryStat>;
+  readFile(file: string): Promise<string | undefined>;
+};
+
+type AstraCacheEntry = {
+  mtimeMs: number;
+  size: number;
+  parsed: Astra | undefined;
+};
+
+type LessonCacheEntry = {
+  mtimeMs: number;
+  size: number;
+  lessons: Lesson[];
+};
+
+const astraCaches = new WeakMap<TelemetryFs, Map<string, Map<string, AstraCacheEntry>>>();
+const lessonCaches = new WeakMap<LessonsFs, Map<string, LessonCacheEntry>>();
+
+function getAstraCache(fs: TelemetryFs, base: string): Map<string, AstraCacheEntry> {
+  let byBase = astraCaches.get(fs);
+  if (!byBase) {
+    byBase = new Map();
+    astraCaches.set(fs, byBase);
   }
+  let cache = byBase.get(base);
+  if (!cache) {
+    cache = new Map();
+    byBase.set(base, cache);
+  }
+  return cache;
+}
+
+function getLessonCache(fs: LessonsFs): Map<string, LessonCacheEntry> {
+  let cache = lessonCaches.get(fs);
+  if (!cache) {
+    cache = new Map();
+    lessonCaches.set(fs, cache);
+  }
+  return cache;
+}
+
+function cloneAstra(a: Astra): Astra {
+  return {
+    ...a,
+    ...(a.five ? { five: { ...a.five } } : {}),
+    ...(a.week ? { week: { ...a.week } } : {}),
+    usage: { ...a.usage },
+  };
+}
+
+function cloneLessons(lessons: Lesson[]): Lesson[] {
+  return lessons.map((l) => ({ ...l }));
+}
+
+async function listRealDirs(
+  dir: string,
+  pattern: RegExp,
+  fs: TelemetryFs,
+  listOnce: (path: string) => Promise<string[]>,
+): Promise<string[]> {
+  const names = await listOnce(dir);
+  const out: string[] = [];
+  for (const name of names) {
+    if (!pattern.test(name)) continue;
+    const full = join(dir, name);
+    const st = await fs.lstat(full).catch(() => undefined);
+    if (st && !st.isSymbolicLink() && st.isDirectory()) out.push(full);
+  }
+  return out;
 }
 
 async function readTailNoFollow(file: string): Promise<string | undefined> {
@@ -160,33 +231,92 @@ async function readTailNoFollow(file: string): Promise<string | undefined> {
   }
 }
 
-export async function readAstra(base: string): Promise<Astra | undefined> {
-  const rootStat = await lstat(base).catch(() => undefined);
-  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return undefined;
+async function readFileNoFollow(file: string): Promise<string | undefined> {
+  const fh = await open(file, OPEN_NOFOLLOW).catch(() => undefined);
+  if (!fh) return undefined;
+  try {
+    return await fh.readFile('utf8');
+  } catch {
+    return undefined;
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+}
 
-  const files: { path: string; mtimeMs: number }[] = [];
-  for (const yearDir of await listRealDirs(base, YEAR_RE)) {
-    for (const monthDir of await listRealDirs(yearDir, TWO_DIGIT_RE)) {
-      for (const dayDir of await listRealDirs(monthDir, TWO_DIGIT_RE)) {
-        const names = await readdir(dayDir).catch(() => [] as string[]);
+const defaultTelemetryFs: TelemetryFs = {
+  lstat: (path) => lstat(path),
+  readdir: (path) => readdir(path),
+  readTail: readTailNoFollow,
+};
+
+const defaultLessonsFs: LessonsFs = {
+  lstat: (path) => lstat(path),
+  readFile: readFileNoFollow,
+};
+
+export async function readAstra(
+  base: string,
+  fs: TelemetryFs = defaultTelemetryFs,
+): Promise<Astra | undefined> {
+  const rootStat = await fs.lstat(base).catch(() => undefined);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    astraCaches.get(fs)?.delete(base);
+    return undefined;
+  }
+
+  const listedDirs = new Set<string>();
+  const listOnce = async (dir: string): Promise<string[]> => {
+    if (listedDirs.has(dir)) return [];
+    listedDirs.add(dir);
+    return fs.readdir(dir).catch(() => [] as string[]);
+  };
+
+  const files: { path: string; mtimeMs: number; size: number }[] = [];
+  const seenPaths = new Set<string>();
+  for (const yearDir of await listRealDirs(base, YEAR_RE, fs, listOnce)) {
+    for (const monthDir of await listRealDirs(yearDir, TWO_DIGIT_RE, fs, listOnce)) {
+      for (const dayDir of await listRealDirs(monthDir, TWO_DIGIT_RE, fs, listOnce)) {
+        const names = await listOnce(dayDir);
         for (const name of names) {
           if (!ROLLOUT_RE.test(name)) continue;
           const full = join(dayDir, name);
-          const st = await lstat(full).catch(() => undefined);
+          const st = await fs.lstat(full).catch(() => undefined);
           if (st && !st.isSymbolicLink() && st.isFile()) {
-            files.push({ path: full, mtimeMs: st.mtimeMs });
+            seenPaths.add(full);
+            files.push({ path: full, mtimeMs: st.mtimeMs, size: st.size });
           }
         }
       }
     }
   }
 
+  const fileCache = getAstraCache(fs, base);
+  for (const cachedPath of fileCache.keys()) {
+    if (!seenPaths.has(cachedPath)) fileCache.delete(cachedPath);
+  }
+
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
   for (const file of files) {
-    const text = await readTailNoFollow(file.path);
-    if (!text) continue;
+    const cached = fileCache.get(file.path);
+    if (cached && cached.mtimeMs === file.mtimeMs && cached.size === file.size) {
+      if (cached.parsed) return cloneAstra(cached.parsed);
+      continue;
+    }
+
+    if (file.size === 0) {
+      fileCache.set(file.path, { mtimeMs: file.mtimeMs, size: 0, parsed: undefined });
+      continue;
+    }
+
+    const text = await fs.readTail(file.path);
+    if (text === undefined) {
+      fileCache.delete(file.path);
+      continue;
+    }
+
     const parsed = parseCodex(text);
-    if (parsed) return parsed;
+    fileCache.set(file.path, { mtimeMs: file.mtimeMs, size: file.size, parsed });
+    if (parsed) return cloneAstra(parsed);
   }
   return undefined;
 }
@@ -214,28 +344,39 @@ export function parseGoogle(text: string): { five: Meter; week: Meter; at: numbe
   return { five, week, at: Date.now() };
 }
 
-export async function readLessons(file: string): Promise<Lesson[]> {
-  const st = await lstat(file).catch(() => undefined);
-  if (!st || st.isSymbolicLink() || !st.isFile()) return [];
-
-  const fh = await open(file, OPEN_NOFOLLOW).catch(() => undefined);
-  if (!fh) return [];
-  let raw: string;
-  try {
-    raw = await fh.readFile('utf8');
-  } catch {
+export async function readLessons(
+  file: string,
+  fs: LessonsFs = defaultLessonsFs,
+): Promise<Lesson[]> {
+  const cache = getLessonCache(fs);
+  const st = await fs.lstat(file).catch(() => undefined);
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    cache.delete(file);
     return [];
-  } finally {
-    await fh.close().catch(() => undefined);
+  }
+
+  const cached = cache.get(file);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cloneLessons(cached.lessons);
+  }
+
+  const raw = await fs.readFile(file);
+  if (raw === undefined) {
+    cache.delete(file);
+    return [];
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
+    cache.set(file, { mtimeMs: st.mtimeMs, size: st.size, lessons: [] });
     return [];
   }
-  if (!Array.isArray(parsed)) return [];
+  if (!Array.isArray(parsed)) {
+    cache.set(file, { mtimeMs: st.mtimeMs, size: st.size, lessons: [] });
+    return [];
+  }
 
   const lessons: Lesson[] = [];
   for (const item of parsed) {
@@ -263,5 +404,7 @@ export async function readLessons(file: string): Promise<Lesson[]> {
     });
   }
 
-  return lessons.sort((a, b) => b.date.localeCompare(a.date));
+  lessons.sort((a, b) => b.date.localeCompare(a.date));
+  cache.set(file, { mtimeMs: st.mtimeMs, size: st.size, lessons });
+  return cloneLessons(lessons);
 }
