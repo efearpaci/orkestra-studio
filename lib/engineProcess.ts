@@ -64,6 +64,22 @@ const FINALIZING_GRACE_MS = 5000;
 const STALE_GUARD_MS = 10_000;
 const STALE_CORRUPT_LOCK_MS = 5000;
 const PID_CHECK_TIMEOUT_MS = 1000;
+const PID_START_TOLERANCE_MS = 60_000;
+const HEARTBEAT_RETRY_COUNT = 2;
+const PS_MONTHS: Readonly<Record<string, number>> = {
+  Jan: 0,
+  Feb: 1,
+  Mar: 2,
+  Apr: 3,
+  May: 4,
+  Jun: 5,
+  Jul: 6,
+  Aug: 7,
+  Sep: 8,
+  Oct: 9,
+  Nov: 10,
+  Dec: 11,
+};
 
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 2000;
 export const DEFAULT_LEASE_TIMEOUT_MS = 30_000;
@@ -107,6 +123,8 @@ export type ActiveStatusResponse = {
   lastActivity: number;
   event?: string;
   cancelRequested?: boolean;
+  stalled?: boolean;
+  heartbeatAgeMs?: number;
 };
 
 export type CancelResponse = {
@@ -118,7 +136,15 @@ export type CancelResponse = {
 
 export type WaitResult =
   | { receipt: Receipt; exitCode: 0 | 1 }
-  | { timedOut: true; jobId: string; status: 'queued' | 'running'; summary: string; exitCode: 124 };
+  | {
+      timedOut: true;
+      jobId: string;
+      status: 'queued' | 'running';
+      summary: string;
+      exitCode: 124;
+      stalled?: boolean;
+      heartbeatAgeMs?: number;
+    };
 
 export type EngineProcessOptions = {
   jobsRoot?: string;
@@ -132,7 +158,8 @@ export type EngineProcessOptions = {
     onRun: (r: Run) => void,
     signal: AbortSignal,
   ) => Promise<Receipt>;
-  isPidAliveImpl?: (pid: number) => Promise<boolean>;
+  isPidAliveImpl?: (pid: number, expectedStartedAt?: number) => Promise<boolean>;
+  writeHeartbeatImpl?: (targetPath: string, value: unknown) => Promise<void>;
   heartbeatIntervalMs?: number;
   leaseTimeoutMs?: number;
   cancelPollMs?: number;
@@ -542,24 +569,75 @@ async function resolveCanonicalWorkspace(raw: string): Promise<string> {
   return real;
 }
 
-async function defaultIsPidAlive(pid: number): Promise<boolean> {
+function parsePsLstartUtc(raw: string): number | null {
+  const m = /^[A-Za-z]{3}\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})$/.exec(
+    raw.trim(),
+  );
+  if (!m) return null;
+  const monthKey = m[1]!;
+  const month = Object.prototype.hasOwnProperty.call(PS_MONTHS, monthKey)
+    ? PS_MONTHS[monthKey]
+    : undefined;
+  if (month === undefined) return null;
+  const day = Number(m[2]);
+  const hour = Number(m[3]);
+  const minute = Number(m[4]);
+  const second = Number(m[5]);
+  const year = Number(m[6]);
+  const ms = Date.UTC(year, month, day, hour, minute, second);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export async function defaultIsPidAlive(
+  pid: number,
+  expectedStartedAt?: number,
+): Promise<boolean> {
   if (!isValidWorkerPid(pid)) return false;
   if (pid === process.pid) return true;
+  // Treat EPERM (and unknown errors) as alive so macOS/OS sandboxes never trigger false-dead
+  // finalization or concurrent workspace edits. Trade-off: if a worker crashes without writing a
+  // receipt and another process immediately reuses its PID (and ps lstart is unavailable or within
+  // PID_START_TOLERANCE_MS), the job can stay stuck running/stalled until manually cancelled or
+  // cleaned up. Comparing ps lstart against expectedStartedAt mitigates PID reuse when available.
+  let sawEperm = false;
   try {
     process.kill(pid, 0);
-  } catch {
-    // Reject EPERM as well as ESRCH to avoid false live states from privileged PID reuse.
-    return false;
+  } catch (err) {
+    const code = errCode(err);
+    if (code === 'ESRCH') return false;
+    if (code === 'EPERM') {
+      sawEperm = true;
+    } else {
+      return true;
+    }
   }
   if (isWindows) return true;
   try {
-    const { stdout } = await execFileAsync('ps', ['-o', 'stat=', '-p', String(pid)], {
+    const { stdout } = await execFileAsync('ps', ['-o', 'stat=,lstart=', '-p', String(pid)], {
       timeout: PID_CHECK_TIMEOUT_MS,
       maxBuffer: 4096,
       windowsHide: true,
+      env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
     });
-    const procStat = stdout.trim().toUpperCase();
-    if (!procStat || procStat.includes('Z') || procStat.includes('X')) return false;
+    const lines = stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const lastLine = lines[lines.length - 1] ?? '';
+    if (!lastLine) return sawEperm;
+    const match = /^(\S+)(?:\s+(.*))?$/.exec(lastLine);
+    if (!match) return true;
+    const procStat = match[1]!.toUpperCase();
+    if (procStat.includes('Z') || procStat.includes('X')) return false;
+    if (expectedStartedAt !== undefined && match[2]) {
+      const procStartedAt = parsePsLstartUtc(match[2]);
+      if (
+        procStartedAt !== null &&
+        Math.abs(procStartedAt - expectedStartedAt) > PID_START_TOLERANCE_MS
+      ) {
+        return false;
+      }
+    }
     return true;
   } catch {
     return true;
@@ -621,32 +699,36 @@ function parseWorkspaceLock(raw: unknown): WorkspaceLock | null {
 
 async function isWorkerLeaseAlive(
   worker: WorkerLease,
-  isPidAlive: (pid: number) => Promise<boolean>,
-  nowMs: number,
+  isPidAlive: (pid: number, expectedStartedAt?: number) => Promise<boolean>,
 ): Promise<boolean> {
-  const maxAge = worker.state === 'done' ? Math.min(worker.leaseMs, FINALIZING_GRACE_MS) : worker.leaseMs;
-  if (nowMs - worker.heartbeatAt > maxAge) return false;
-  return isPidAlive(worker.pid);
+  // Never declare a worker dead solely because its heartbeat is stale; a live PID may be busy,
+  // blocked on I/O, or experiencing transient heartbeat write failures.
+  return isPidAlive(worker.pid, worker.startedAt);
 }
 
 async function isLockHolderAlive(
   lock: WorkspaceLock,
   canonicalRoot: string,
-  isPidAlive: (pid: number) => Promise<boolean>,
-  leaseTimeoutMs: number,
-  nowMs: number,
+  isPidAlive: (pid: number, expectedStartedAt?: number) => Promise<boolean>,
 ): Promise<boolean> {
   const holderDir = join(canonicalRoot, lock.jobId);
   if (dirname(holderDir) === canonicalRoot && basename(holderDir) === lock.jobId) {
     if (await fileExistsNoFollow(join(holderDir, 'receipt.json'))) {
       return false;
     }
+    let workerReadFailed = false;
     const rawWorker = await readJsonNoFollow(join(holderDir, 'worker.json'), MAX_META_BYTES).catch(
-      () => undefined,
+      () => {
+        workerReadFailed = true;
+        return undefined;
+      },
     );
+    if (workerReadFailed) {
+      return true;
+    }
     const worker = parseWorkerLease(rawWorker);
     if (worker && worker.jobId === lock.jobId) {
-      if (await isWorkerLeaseAlive(worker, isPidAlive, nowMs)) {
+      if (await isWorkerLeaseAlive(worker, isPidAlive)) {
         return true;
       }
       if (worker.state === 'running' || worker.state === 'done') {
@@ -654,8 +736,7 @@ async function isLockHolderAlive(
       }
     }
   }
-  if (nowMs - lock.heartbeatAt > leaseTimeoutMs) return false;
-  return isPidAlive(lock.ownerPid);
+  return isPidAlive(lock.ownerPid, lock.createdAt);
 }
 
 async function isFileStaleByAge(
@@ -727,8 +808,7 @@ async function acquireWorkspaceLock(
   canonicalWorkspace: string,
   jobId: string,
   opts: {
-    isPidAlive: (pid: number) => Promise<boolean>;
-    leaseTimeoutMs: number;
+    isPidAlive: (pid: number, expectedStartedAt?: number) => Promise<boolean>;
     now: () => number;
   },
 ): Promise<string> {
@@ -755,13 +835,7 @@ async function acquireWorkspaceLock(
     if (!parsed) {
       return isFileStaleByAge(lockPath, STALE_CORRUPT_LOCK_MS, opts.now());
     }
-    const alive = await isLockHolderAlive(
-      parsed,
-      canonicalRoot,
-      opts.isPidAlive,
-      opts.leaseTimeoutMs,
-      opts.now(),
-    );
+    const alive = await isLockHolderAlive(parsed, canonicalRoot, opts.isPidAlive);
     return !alive;
   };
 
@@ -801,13 +875,37 @@ async function acquireWorkspaceLock(
   }
 }
 
-async function updateWorkspaceLock(
+type LockReadState =
+  | { state: 'ok'; lock: WorkspaceLock }
+  | { state: 'missing' }
+  | { state: 'corrupt' }
+  | { state: 'error' };
+
+type LockUpdateResult =
+  | { status: 'ok' }
+  | { status: 'lost'; reason: string }
+  | { status: 'retry'; reason: string };
+
+async function readLockState(lockPath: string): Promise<LockReadState> {
+  let raw: unknown | undefined;
+  try {
+    raw = await readJsonNoFollow(lockPath, MAX_META_BYTES);
+  } catch {
+    return { state: 'error' };
+  }
+  if (raw === undefined) return { state: 'missing' };
+  const lock = parseWorkspaceLock(raw);
+  if (!lock) return { state: 'corrupt' };
+  return { state: 'ok', lock };
+}
+
+async function updateWorkspaceLockWithStatus(
   lockPath: string,
   jobId: string,
   expectedOwnerPid: number | null,
   nextOwnerPid: number,
   nowMs: number,
-): Promise<boolean> {
+): Promise<LockUpdateResult> {
   const reclaimPath = `${lockPath}.reclaim`;
   for (let attempt = 0; attempt < 3; attempt++) {
     const acquired = await writeExclusiveJson(reclaimPath, { pid: process.pid, at: Date.now() }).catch(
@@ -818,21 +916,52 @@ async function updateWorkspaceLock(
       continue;
     }
     try {
-      const raw = await readJsonNoFollow(lockPath, MAX_META_BYTES).catch(() => undefined);
-      const current = parseWorkspaceLock(raw);
-      if (!current || current.jobId !== jobId) return false;
-      if (expectedOwnerPid !== null && current.ownerPid !== expectedOwnerPid) return false;
-      await writeAtomicJson(lockPath, {
-        ...current,
-        ownerPid: nextOwnerPid,
-        heartbeatAt: nowMs,
-      });
-      return true;
+      const state = await readLockState(lockPath);
+      if (state.state === 'missing') {
+        return { status: 'lost', reason: 'workspace lock missing' };
+      }
+      if (state.state === 'error' || state.state === 'corrupt') {
+        return { status: 'retry', reason: 'workspace lock temporarily unreadable' };
+      }
+      const current = state.lock;
+      if (current.jobId !== jobId) {
+        return { status: 'lost', reason: 'workspace lock owned by different job' };
+      }
+      if (expectedOwnerPid !== null && current.ownerPid !== expectedOwnerPid) {
+        return { status: 'lost', reason: 'workspace lock owned by different pid' };
+      }
+      try {
+        await writeAtomicJson(lockPath, {
+          ...current,
+          ownerPid: nextOwnerPid,
+          heartbeatAt: nowMs,
+        });
+      } catch {
+        return { status: 'retry', reason: 'workspace lock write failed' };
+      }
+      return { status: 'ok' };
     } finally {
       await rm(reclaimPath, { force: true }).catch(() => {});
     }
   }
-  return false;
+  return { status: 'retry', reason: 'workspace lock reclaim guard busy' };
+}
+
+async function updateWorkspaceLock(
+  lockPath: string,
+  jobId: string,
+  expectedOwnerPid: number | null,
+  nextOwnerPid: number,
+  nowMs: number,
+): Promise<boolean> {
+  const res = await updateWorkspaceLockWithStatus(
+    lockPath,
+    jobId,
+    expectedOwnerPid,
+    nextOwnerPid,
+    nowMs,
+  );
+  return res.status === 'ok';
 }
 
 async function releaseWorkspaceLock(lockPath: string, jobId: string): Promise<void> {
@@ -1204,7 +1333,7 @@ async function tryFinalizeDeadJob(
   jobDir: string,
   jobId: string,
   opts: {
-    isPidAlive: (pid: number) => Promise<boolean>;
+    isPidAlive: (pid: number, expectedStartedAt?: number) => Promise<boolean>;
     startupGraceMs: number;
     now: () => number;
   },
@@ -1237,9 +1366,16 @@ async function tryFinalizeDeadJob(
     }
 
     const nowMs = opts.now();
+    let workerReadFailed = false;
     const rawWorker = await readJsonNoFollow(join(jobDir, 'worker.json'), MAX_META_BYTES).catch(
-      () => undefined,
+      () => {
+        workerReadFailed = true;
+        return undefined;
+      },
     );
+    if (workerReadFailed) {
+      return null;
+    }
     const worker = parseWorkerLease(rawWorker);
     const rawProgress = await readJsonNoFollow(
       join(jobDir, 'progress.json'),
@@ -1249,10 +1385,29 @@ async function tryFinalizeDeadJob(
     const cancelExists = await fileExistsNoFollow(join(jobDir, 'cancel'));
 
     if (worker) {
-      if (await isWorkerLeaseAlive(worker, opts.isPidAlive, nowMs)) {
+      if (await isWorkerLeaseAlive(worker, opts.isPidAlive)) {
         return null;
       }
     } else {
+      const rawPlan = await readJsonNoFollow(join(jobDir, 'plan.json'), MAX_PLAN_BYTES).catch(
+        () => undefined,
+      );
+      if (
+        isRecord(rawPlan) &&
+        typeof rawPlan.workspaceRoot === 'string' &&
+        isStrictAbsolute(rawPlan.workspaceRoot)
+      ) {
+        const lockState = await readLockState(
+          workspaceLockPath(canonicalRoot, rawPlan.workspaceRoot),
+        );
+        if (
+          lockState.state === 'ok' &&
+          lockState.lock.jobId === jobId &&
+          (await opts.isPidAlive(lockState.lock.ownerPid, lockState.lock.createdAt))
+        ) {
+          return null;
+        }
+      }
       let startedAt = progress?.start ?? 0;
       if (!startedAt) {
         try {
@@ -1414,7 +1569,6 @@ export async function submitJob(
 
   const lockPath = await acquireWorkspaceLock(canonicalRoot, canonicalWorkspace, jobId, {
     isPidAlive,
-    leaseTimeoutMs,
     now,
   });
 
@@ -1522,6 +1676,7 @@ export async function executeWorker(
   const cancelPollMs = opts.cancelPollMs ?? DEFAULT_CANCEL_POLL_MS;
   const parsePlanImpl = opts.parsePlanImpl ?? parsePlan;
   const runPlanImpl = opts.runPlanImpl ?? runPlan;
+  const writeHeartbeat = opts.writeHeartbeatImpl ?? writeAtomicJson;
 
   const canonicalRoot = await resolveJobsRoot(opts.jobsRoot, false);
   if (!canonicalRoot) throw new Error('Jobs root not found.');
@@ -1568,6 +1723,15 @@ export async function executeWorker(
   const startedAt = existingProgress?.start || existingWorker?.startedAt || now();
   const lockPath = workspaceLockPath(canonicalRoot, parsedPlan.workspaceRoot);
 
+  const lockInit = await updateWorkspaceLockWithStatus(lockPath, jobId, null, process.pid, now());
+  if (lockInit.status === 'lost') {
+    return null;
+  }
+  if (await fileExistsNoFollow(receiptPath)) {
+    return null;
+  }
+  let lockClaimed = lockInit.status === 'ok';
+
   const runningLease: WorkerLease = {
     jobId,
     pid: process.pid,
@@ -1577,7 +1741,6 @@ export async function executeWorker(
     leaseMs: leaseTimeoutMs,
   };
   await writeAtomicJson(workerPath, runningLease);
-  await updateWorkspaceLock(lockPath, jobId, null, process.pid, now()).catch(() => {});
 
   const fallbackRun = existingProgress ?? makeInitialRun(parsedPlan, jobId, startedAt);
   let latestRun: Run = { ...fallbackRun, status: 'running', lastActivity: now() };
@@ -1657,8 +1820,16 @@ export async function executeWorker(
   const abortController = new AbortController();
   let cancelRequested = false;
   let signalRequested = false;
+  let ownershipLost = false;
+  let consecutiveHeartbeatFailures = 0;
   let beating = false;
   let heartbeatInFlight: Promise<void> = Promise.resolve();
+
+  const fenceLostOwnership = (): void => {
+    if (ownershipLost || finished) return;
+    ownershipLost = true;
+    abortController.abort();
+  };
 
   const onSignal = () => {
     signalRequested = true;
@@ -1667,15 +1838,79 @@ export async function executeWorker(
   process.once('SIGTERM', onSignal);
   process.once('SIGINT', onSignal);
 
+  const runHeartbeatTick = async (): Promise<void> => {
+    if (finished || ownershipLost) return;
+
+    if (await fileExistsNoFollow(receiptPath)) {
+      fenceLostOwnership();
+      return;
+    }
+
+    const lockResult = await updateWorkspaceLockWithStatus(
+      lockPath,
+      jobId,
+      lockClaimed ? process.pid : null,
+      process.pid,
+      now(),
+    );
+    if (finished || ownershipLost) return;
+    if (lockResult.status === 'lost') {
+      fenceLostOwnership();
+      return;
+    }
+    if (lockResult.status === 'ok') {
+      lockClaimed = true;
+    }
+
+    const retryDelayMs = Math.min(250, Math.max(10, Math.floor(heartbeatIntervalMs / 4)));
+    let wroteWorker = false;
+    for (let attempt = 0; attempt <= HEARTBEAT_RETRY_COUNT; attempt++) {
+      if (finished || ownershipLost) return;
+      if (await fileExistsNoFollow(receiptPath)) {
+        fenceLostOwnership();
+        return;
+      }
+      const beatAt = now();
+      try {
+        await writeHeartbeat(workerPath, { ...runningLease, heartbeatAt: beatAt });
+        wroteWorker = true;
+        break;
+      } catch (err) {
+        consecutiveHeartbeatFailures += 1;
+        if (consecutiveHeartbeatFailures === 1 || consecutiveHeartbeatFailures === 3) {
+          const msg =
+            sanitizeSingleLine(err instanceof Error ? err.message : String(err), 120) ||
+            'write error';
+          stream.pushNote(
+            latestRun.status,
+            latestRun.usage.total,
+            `Heartbeat write failed (${consecutiveHeartbeatFailures}): ${msg}`,
+            beatAt,
+            'event',
+          );
+        }
+        if (attempt < HEARTBEAT_RETRY_COUNT) {
+          await delay(retryDelayMs);
+        }
+      }
+    }
+
+    if (wroteWorker && consecutiveHeartbeatFailures > 0) {
+      stream.pushNote(
+        latestRun.status,
+        latestRun.usage.total,
+        `Heartbeat recovered after ${consecutiveHeartbeatFailures} failed write(s)`,
+        now(),
+        'event',
+      );
+      consecutiveHeartbeatFailures = 0;
+    }
+  };
+
   const heartbeatTimer = setInterval(() => {
-    if (finished || beating) return;
+    if (finished || beating || ownershipLost) return;
     beating = true;
-    const beatAt = now();
-    heartbeatInFlight = Promise.all([
-      writeAtomicJson(workerPath, { ...runningLease, heartbeatAt: beatAt }),
-      updateWorkspaceLock(lockPath, jobId, process.pid, process.pid, beatAt),
-    ])
-      .then(() => {})
+    heartbeatInFlight = runHeartbeatTick()
       .catch(() => {})
       .finally(() => {
         beating = false;
@@ -1683,9 +1918,9 @@ export async function executeWorker(
   }, heartbeatIntervalMs);
 
   const cancelTimer = setInterval(() => {
-    if (finished || cancelRequested) return;
+    if (finished || ownershipLost || cancelRequested) return;
     void fileExistsNoFollow(cancelPath).then((exists) => {
-      if (exists && !finished && !cancelRequested) {
+      if (exists && !finished && !ownershipLost && !cancelRequested) {
         cancelRequested = true;
         abortController.abort();
       }
@@ -1693,7 +1928,7 @@ export async function executeWorker(
   }, cancelPollMs);
 
   const onRun = (r: Run): void => {
-    if (finished) return;
+    if (finished || ownershipLost) return;
     const { run, opusViolation } = sanitizeRun(r, latestRun, jobId);
     if (opusViolation) {
       sawOpusViolation = true;
@@ -1706,8 +1941,13 @@ export async function executeWorker(
     const eventsSnapshot = stream.serialize();
     writeChain = writeChain
       .then(async () => {
-        if (finished) return;
+        if (finished || ownershipLost) return;
+        if (await fileExistsNoFollow(receiptPath)) {
+          fenceLostOwnership();
+          return;
+        }
         await writeAtomicJson(progressPath, snapshot);
+        if (finished || ownershipLost) return;
         await writeAtomicText(eventsPath, eventsSnapshot);
       })
       .catch(() => {});
@@ -1715,10 +1955,24 @@ export async function executeWorker(
 
   let receipt: Receipt;
   try {
+    if (ownershipLost || (await fileExistsNoFollow(receiptPath))) {
+      fenceLostOwnership();
+      return null;
+    }
     await writeAtomicJson(progressPath, latestRun);
+    if (ownershipLost || (await fileExistsNoFollow(receiptPath))) {
+      fenceLostOwnership();
+      return null;
+    }
     await writeAtomicText(eventsPath, stream.serialize());
 
+    if (ownershipLost) {
+      return null;
+    }
     const rawReceipt = await runPlanImpl(parsedPlan, jobDir, onRun, abortController.signal);
+    if (ownershipLost) {
+      return null;
+    }
     const endedAt = now();
     const checked = sanitizeReceipt(rawReceipt, jobId);
     if (!checked) {
@@ -1750,6 +2004,9 @@ export async function executeWorker(
       };
     }
   } catch (err) {
+    if (ownershipLost) {
+      return null;
+    }
     const endedAt = now();
     const status: Receipt['status'] = sawOpusViolation
       ? 'failed'
@@ -1784,6 +2041,19 @@ export async function executeWorker(
     process.off('SIGINT', onSignal);
     await heartbeatInFlight;
     await writeChain;
+  }
+
+  if (ownershipLost || (await fileExistsNoFollow(receiptPath))) {
+    return null;
+  }
+  const finalLockState = await readLockState(lockPath);
+  if (
+    finalLockState.state === 'missing' ||
+    (finalLockState.state === 'ok' &&
+      (finalLockState.lock.jobId !== jobId ||
+        (lockClaimed && finalLockState.lock.ownerPid !== process.pid)))
+  ) {
+    return null;
   }
 
   try {
@@ -1831,6 +2101,19 @@ export async function getJobStatus(
     jobId,
     nowMs,
   );
+  const worker = parseWorkerLease(
+    await readJsonNoFollow(join(jobDir, 'worker.json'), MAX_META_BYTES).catch(
+      () => undefined,
+    ),
+  );
+  const heartbeatMaxAge = worker
+    ? worker.state === 'done'
+      ? Math.min(worker.leaseMs, FINALIZING_GRACE_MS)
+      : worker.leaseMs
+    : undefined;
+  const heartbeatAgeMs = worker ? Math.max(0, nowMs - worker.heartbeatAt) : undefined;
+  const stalled =
+    worker !== null && heartbeatMaxAge !== undefined && nowMs - worker.heartbeatAt > heartbeatMaxAge;
   const cancelExists = await fileExistsNoFollow(join(jobDir, 'cancel'));
   const lastEvent =
     (await readLastEvent(join(jobDir, 'events.ndjson'))) ??
@@ -1845,6 +2128,8 @@ export async function getJobStatus(
     tokens: normalizeCount(progress?.usage.total),
     started: normalizeCount(progress?.start, nowMs),
     lastActivity: normalizeCount(progress?.lastActivity ?? progress?.start, nowMs),
+    ...(heartbeatAgeMs !== undefined ? { heartbeatAgeMs } : {}),
+    ...(stalled ? { stalled: true } : {}),
     ...(lastEvent ? { event: lastEvent } : {}),
     ...(cancelExists ? { cancelRequested: true } : {}),
   };
@@ -1932,7 +2217,11 @@ export async function waitForJob(
         timedOut: true,
         jobId,
         status: current.status,
-        summary: 'Wait deadline exceeded; job may still be running.',
+        ...(current.stalled ? { stalled: true } : {}),
+        ...(current.heartbeatAgeMs !== undefined ? { heartbeatAgeMs: current.heartbeatAgeMs } : {}),
+        summary: current.stalled
+          ? 'Wait deadline exceeded; worker PID is still alive with a stale heartbeat.'
+          : 'Wait deadline exceeded; job may still be running.',
         exitCode: 124,
       };
     }
@@ -1973,7 +2262,13 @@ async function runCli(argv: string[]): Promise<number> {
       const res = await waitForJob(jobId);
       if ('timedOut' in res) {
         process.stderr.write(
-          JSON.stringify({ jobId: res.jobId, status: res.status, summary: res.summary }) + '\n',
+          JSON.stringify({
+            jobId: res.jobId,
+            status: res.stalled ? 'stalled' : res.status,
+            ...(res.stalled ? { stalled: true } : {}),
+            ...(res.heartbeatAgeMs !== undefined ? { heartbeatAgeMs: res.heartbeatAgeMs } : {}),
+            summary: res.summary,
+          }) + '\n',
         );
         return res.exitCode;
       }
@@ -1990,7 +2285,13 @@ async function runCli(argv: string[]): Promise<number> {
       const res = await waitForJob(arg);
       if ('timedOut' in res) {
         process.stderr.write(
-          JSON.stringify({ jobId: res.jobId, status: res.status, summary: res.summary }) + '\n',
+          JSON.stringify({
+            jobId: res.jobId,
+            status: res.stalled ? 'stalled' : res.status,
+            ...(res.stalled ? { stalled: true } : {}),
+            ...(res.heartbeatAgeMs !== undefined ? { heartbeatAgeMs: res.heartbeatAgeMs } : {}),
+            summary: res.summary,
+          }) + '\n',
         );
         return res.exitCode;
       }

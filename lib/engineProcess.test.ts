@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import type { EnginePlan, Receipt } from './engineCore';
 import {
   cancelJob,
+  defaultIsPidAlive,
   executeWorker,
   getJobStatus,
   normalizeJobId,
@@ -555,7 +556,7 @@ test('expired lease, missing worker, wait deadline, and no-replay on running sta
     let clock = 1_000_000;
     const now = () => clock;
 
-    // 1. Expired lease even if PID appears alive.
+    // 1. Expired lease with live PID stays active (stalled); dead PID finalizes as interrupted.
     const plan1 = join(base, 'plan1.json');
     await writeFile(plan1, JSON.stringify(makePlanObject(workspace)), 'utf8');
     const { jobId: job1 } = await submitJob(plan1, {
@@ -566,9 +567,21 @@ test('expired lease, missing worker, wait deadline, and no-replay on running sta
     });
 
     clock += 1000;
-    const expired = await getJobStatus(job1, {
+    const stillAlive = await getJobStatus(job1, {
       jobsRoot,
       isPidAliveImpl: async () => true,
+      now,
+    });
+    assert.equal('ended' in stillAlive, false);
+    if (!('ended' in stillAlive)) {
+      assert.notEqual(stillAlive.status, 'interrupted');
+      assert.equal(stillAlive.stalled, true);
+      assert.equal(stillAlive.heartbeatAgeMs, 1000);
+    }
+
+    const expired = await getJobStatus(job1, {
+      jobsRoot,
+      isPidAliveImpl: async () => false,
       now,
     });
     assert.ok('ended' in expired);
@@ -949,5 +962,341 @@ test('corrupt .reclaim and .finalize guards block when fresh and recover when st
     const recovered2 = await getJobStatus(job2, { jobsRoot, isPidAliveImpl: async () => false });
     assert.ok('ended' in recovered2);
     assert.equal(recovered2.status, 'interrupted');
+  });
+});
+
+test('live pid with 2-minute-stale heartbeat is never finalized or reclaimed; dead pid still finalizes', async () => {
+  await withTempDirs(async ({ base, jobsRoot, workspace }) => {
+    const staleStart = Date.now() - 120_000;
+    const plan1 = join(base, 'plan1.json');
+    const plan2 = join(base, 'plan2.json');
+    await writeFile(plan1, JSON.stringify(makePlanObject(workspace)), 'utf8');
+    await writeFile(plan2, JSON.stringify(makePlanObject(workspace)), 'utf8');
+
+    const { jobId: job1 } = await submitJob(plan1, {
+      jobsRoot,
+      spawnImpl: makeFakeSpawn(process.pid).spawnImpl,
+      leaseTimeoutMs: 500,
+      now: () => staleStart,
+    });
+
+    const canonicalRoot = await resolveJobsRoot(jobsRoot, false);
+    assert.ok(canonicalRoot);
+    const job1Dir = join(canonicalRoot, job1);
+    const locksDir = join(canonicalRoot, '.locks');
+
+    const status = await getJobStatus(job1, {
+      jobsRoot,
+      isPidAliveImpl: async () => true,
+      now: () => staleStart + 120_000,
+    });
+    assert.equal('ended' in status, false);
+    if (!('ended' in status)) {
+      assert.notEqual(status.status, 'interrupted');
+      assert.equal(status.stalled, true);
+      assert.equal(status.heartbeatAgeMs, 120_000);
+    }
+
+    const receiptExists = await lstat(join(job1Dir, 'receipt.json')).then(
+      () => true,
+      () => false,
+    );
+    assert.equal(receiptExists, false);
+    assert.equal((await readdir(locksDir)).filter((f) => f.endsWith('.lock')).length, 1);
+
+    await assert.rejects(
+      () =>
+        submitJob(plan2, {
+          jobsRoot,
+          spawnImpl: makeFakeSpawn(process.pid).spawnImpl,
+          isPidAliveImpl: async () => true,
+          now: () => staleStart + 120_000,
+        }),
+      /Another engine job is active/i,
+    );
+
+    const waited = await waitForJob(job1, {
+      jobsRoot,
+      isPidAliveImpl: async () => true,
+      waitPollMs: 15,
+      maxWaitMs: 50,
+    });
+    assert.equal('timedOut' in waited, true);
+    if ('timedOut' in waited) {
+      assert.equal(waited.exitCode, 124);
+      assert.notEqual(waited.status, 'interrupted');
+      assert.equal(waited.stalled, true);
+      assert.ok((waited.heartbeatAgeMs ?? 0) >= 120_000);
+      assert.match(waited.summary, /stale heartbeat/i);
+    }
+
+    // Once the PID is dead, the stale job is finalized interrupted and its lock is reclaimable.
+    const finalized = await getJobStatus(job1, {
+      jobsRoot,
+      isPidAliveImpl: async () => false,
+      now: () => staleStart + 120_000,
+    });
+    assert.ok('ended' in finalized);
+    assert.equal(finalized.status, 'interrupted');
+
+    const { jobId: job2 } = await submitJob(plan2, {
+      jobsRoot,
+      spawnImpl: makeFakeSpawn(process.pid).spawnImpl,
+      isPidAliveImpl: async () => false,
+      now: () => staleStart + 120_000,
+    });
+    assert.notEqual(job2, job1);
+  });
+});
+
+test('defaultIsPidAlive treats EPERM and unknown errors as alive and ESRCH as dead', async () => {
+  const originalKill = process.kill;
+  const fakePid = 2_000_000_000;
+  const makeErr = (code: string) => Object.assign(new Error(code), { code });
+  try {
+    process.kill = (() => {
+      throw makeErr('EPERM');
+    }) as typeof process.kill;
+    assert.equal(await defaultIsPidAlive(fakePid), true);
+
+    process.kill = (() => {
+      throw makeErr('ESRCH');
+    }) as typeof process.kill;
+    assert.equal(await defaultIsPidAlive(fakePid), false);
+
+    process.kill = (() => {
+      throw makeErr('EINVAL');
+    }) as typeof process.kill;
+    assert.equal(await defaultIsPidAlive(fakePid), true);
+  } finally {
+    process.kill = originalKill;
+  }
+});
+
+test('worker losing ownership via foreign receipt or foreign lock aborts without overwriting', async () => {
+  await withTempDirs(async ({ base, jobsRoot, workspace }) => {
+    const canonicalRoot = await resolveJobsRoot(jobsRoot, true);
+    assert.ok(canonicalRoot);
+
+    const waitForAbort = (signal: AbortSignal): Promise<void> =>
+      new Promise<void>((res, rej) => {
+        if (signal.aborted) {
+          res();
+          return;
+        }
+        const timer = setTimeout(() => rej(new Error('timed out waiting for ownership abort')), 1000);
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            res();
+          },
+          { once: true },
+        );
+      });
+
+    // 1. Foreign receipt written while worker runs.
+    const plan1 = join(base, 'plan1.json');
+    await writeFile(plan1, JSON.stringify(makePlanObject(workspace)), 'utf8');
+    const { jobId: job1 } = await submitJob(plan1, {
+      jobsRoot,
+      spawnImpl: makeFakeSpawn(process.pid).spawnImpl,
+    });
+    const job1Dir = join(canonicalRoot, job1);
+    const foreignReceipt = {
+      jobId: job1,
+      status: 'interrupted',
+      tokens: 0,
+      retriesUsed: 0,
+      summary: 'FOREIGN_RECEIPT_SENTINEL',
+      assignments: [],
+      started: Date.now() - 10,
+      ended: Date.now(),
+    };
+    let aborted1 = false;
+    let progressBefore1 = '';
+
+    const result1 = await executeWorker(job1, {
+      jobsRoot,
+      heartbeatIntervalMs: 30,
+      cancelPollMs: 500,
+      runPlanImpl: async (_plan, _dir, onRun, signal) => {
+        onRun(makeRunSnapshot(job1, { status: 'running', events: ['BEFORE_FOREIGN_RECEIPT'] }));
+        const deadline = Date.now() + 500;
+        while (Date.now() < deadline) {
+          const text = await readFile(join(job1Dir, 'progress.json'), 'utf8');
+          if (text.includes('BEFORE_FOREIGN_RECEIPT')) {
+            progressBefore1 = text;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.ok(progressBefore1.includes('BEFORE_FOREIGN_RECEIPT'));
+        await writeFile(join(job1Dir, 'receipt.json'), JSON.stringify(foreignReceipt) + '\n', 'utf8');
+        await waitForAbort(signal);
+        aborted1 = signal.aborted;
+        onRun(makeRunSnapshot(job1, { status: 'running', events: ['AFTER_FOREIGN_RECEIPT'] }));
+        return {
+          jobId: job1,
+          status: 'success',
+          tokens: 1,
+          retriesUsed: 0,
+          summary: 'WORKER_MUST_NOT_OVERWRITE',
+          assignments: [],
+          started: Date.now() - 10,
+          ended: Date.now(),
+        };
+      },
+    });
+    assert.equal(aborted1, true);
+    assert.equal(result1, null);
+    const storedReceipt1 = await readFile(join(job1Dir, 'receipt.json'), 'utf8');
+    assert.ok(storedReceipt1.includes('FOREIGN_RECEIPT_SENTINEL'));
+    assert.equal(storedReceipt1.includes('WORKER_MUST_NOT_OVERWRITE'), false);
+    const progressAfter1 = await readFile(join(job1Dir, 'progress.json'), 'utf8');
+    assert.equal(progressAfter1, progressBefore1);
+
+    // 2. Workspace lock taken over by a different jobId while worker runs.
+    const otherWs = join(base, 'other-workspace');
+    await mkdir(otherWs, { recursive: true });
+    const plan2 = join(base, 'plan2.json');
+    await writeFile(plan2, JSON.stringify(makePlanObject(otherWs)), 'utf8');
+    const { jobId: job2 } = await submitJob(plan2, {
+      jobsRoot,
+      spawnImpl: makeFakeSpawn(process.pid).spawnImpl,
+    });
+    const job2Dir = join(canonicalRoot, job2);
+    const locksDir = join(canonicalRoot, '.locks');
+    let job2LockPath = '';
+    for (const file of await readdir(locksDir)) {
+      if (!file.endsWith('.lock')) continue;
+      const full = join(locksDir, file);
+      const parsed = JSON.parse(await readFile(full, 'utf8')) as { jobId?: string };
+      if (parsed.jobId === job2) {
+        job2LockPath = full;
+        break;
+      }
+    }
+    assert.ok(job2LockPath);
+    const foreignJobId = randomUUID();
+    let aborted2 = false;
+
+    const result2 = await executeWorker(job2, {
+      jobsRoot,
+      heartbeatIntervalMs: 30,
+      cancelPollMs: 500,
+      runPlanImpl: async (_plan, _dir, onRun, signal) => {
+        onRun(makeRunSnapshot(job2, { status: 'running', events: ['BEFORE_FOREIGN_LOCK'] }));
+        const currentLock = JSON.parse(await readFile(job2LockPath, 'utf8')) as Record<string, unknown>;
+        await writeFile(
+          job2LockPath,
+          JSON.stringify({ ...currentLock, jobId: foreignJobId, ownerPid: 99999 }) + '\n',
+          'utf8',
+        );
+        await waitForAbort(signal);
+        aborted2 = signal.aborted;
+        onRun(makeRunSnapshot(job2, { status: 'running', events: ['AFTER_FOREIGN_LOCK'] }));
+        return {
+          jobId: job2,
+          status: 'success',
+          tokens: 1,
+          retriesUsed: 0,
+          summary: 'WORKER_MUST_NOT_WRITE_RECEIPT',
+          assignments: [],
+          started: Date.now() - 10,
+          ended: Date.now(),
+        };
+      },
+    });
+    assert.equal(aborted2, true);
+    assert.equal(result2, null);
+    const lockAfter2 = JSON.parse(await readFile(job2LockPath, 'utf8')) as {
+      jobId: string;
+      ownerPid: number;
+    };
+    assert.equal(lockAfter2.jobId, foreignJobId);
+    assert.equal(lockAfter2.ownerPid, 99999);
+    const receipt2Exists = await lstat(join(job2Dir, 'receipt.json')).then(
+      () => true,
+      () => false,
+    );
+    assert.equal(receipt2Exists, false);
+    const progressAfter2 = await readFile(join(job2Dir, 'progress.json'), 'utf8');
+    assert.equal(progressAfter2.includes('AFTER_FOREIGN_LOCK'), false);
+    assert.equal(progressAfter2.includes('success'), false);
+  });
+});
+
+test('heartbeat write failure once then success retries and keeps lease', async () => {
+  await withTempDirs(async ({ base, jobsRoot, workspace }) => {
+    const planFile = join(base, 'plan.json');
+    await writeFile(planFile, JSON.stringify(makePlanObject(workspace)), 'utf8');
+    const { jobId } = await submitJob(planFile, {
+      jobsRoot,
+      spawnImpl: makeFakeSpawn(process.pid).spawnImpl,
+      leaseTimeoutMs: 500,
+    });
+
+    const canonicalRoot = await resolveJobsRoot(jobsRoot, false);
+    assert.ok(canonicalRoot);
+    const jobDir = join(canonicalRoot, jobId);
+
+    let heartbeatCalls = 0;
+    let markRecovered: (() => void) | undefined;
+    const recovered = new Promise<void>((res) => {
+      markRecovered = res;
+    });
+
+    const receipt = await executeWorker(jobId, {
+      jobsRoot,
+      heartbeatIntervalMs: 40,
+      leaseTimeoutMs: 500,
+      writeHeartbeatImpl: async (targetPath, value) => {
+        heartbeatCalls += 1;
+        if (heartbeatCalls === 1) {
+          throw new Error('EIO simulated heartbeat failure');
+        }
+        await writeFile(targetPath, JSON.stringify(value) + '\n', 'utf8');
+        if (heartbeatCalls === 2) markRecovered?.();
+      },
+      runPlanImpl: async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            recovered,
+            new Promise<void>((_, rej) => {
+              timer = setTimeout(() => rej(new Error('heartbeat retry timed out')), 1000);
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+        const status = await getJobStatus(jobId, {
+          jobsRoot,
+          isPidAliveImpl: async () => true,
+        });
+        assert.equal('ended' in status, false);
+        if (!('ended' in status)) {
+          assert.notEqual(status.stalled, true);
+        }
+        return {
+          jobId,
+          status: 'success',
+          tokens: 10,
+          retriesUsed: 0,
+          summary: 'Completed after heartbeat retry.',
+          assignments: [],
+          started: Date.now() - 10,
+          ended: Date.now(),
+        };
+      },
+    });
+
+    assert.ok(receipt);
+    assert.equal(receipt.status, 'success');
+    assert.ok(heartbeatCalls >= 2);
+    const eventsRaw = await readFile(join(jobDir, 'events.ndjson'), 'utf8');
+    assert.ok(eventsRaw.includes('Heartbeat write failed (1)'));
+    assert.ok(eventsRaw.includes('Heartbeat recovered after 1 failed write(s)'));
   });
 });
