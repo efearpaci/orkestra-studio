@@ -8,7 +8,7 @@ import {
  addCustomModelToMap,
  offlineManagers,
  saveClientModelPrefs,
- validateCustomModelId,
+ validateModelEffortSelection,
  withCustomModels,
 } from './models'
 import {cap,clock,fmt} from './view'
@@ -70,7 +70,15 @@ export function Settings({s,save}:{s:Snapshot;save:(v:any)=>Promise<void>}){
   if(saving)return
   const f=new FormData(e.currentTarget)
   for(const [lbl,role] of [['Default worker',workerDef],['Default manager',mgrDef],['Team CEO',teamDef.ceo],['Team PM',teamDef.pm]] as const){
-   const check=validateCustomModelId(role.model,role.provider)
+   const check=validateModelEffortSelection({
+    provider:role.provider,
+    model:role.model,
+    effort:role.effort,
+    customModel:!isListed(role),
+    managers,
+    savedCustomModels:s.config.customModels,
+    requireAvailable:false,
+   })
    if(!check.ok){set(`${lbl}: ${check.error}`);return}
   }
   setSaving(true);set('')

@@ -1,4 +1,5 @@
 import type { Project, Run, Status, Task } from './types';
+import { formatModelLabel, runModelId, runProvider } from './models';
 
 export type Stage = Task['stage'];
 export type BoardRun = Run;
@@ -461,6 +462,10 @@ export function buildWorkBoardModel(input: {
     if (!matchesTaskFilter(card, filter)) continue;
     const statusText = card.linkedRun ? STATUS_LABEL[card.linkedRun.status] : '';
     const modelText = card.linkedRun ? MODEL_LABEL[card.linkedRun.model] : '';
+    const modelIdText = card.linkedRun ? runModelId(card.linkedRun) : '';
+    const modelLabelText = card.linkedRun
+      ? formatModelLabel(undefined, runProvider(card.linkedRun), modelIdText)
+      : '';
     const effortText = card.linkedRun ? card.linkedRun.effort : '';
     if (
       !matchesQuery(
@@ -471,6 +476,8 @@ export function buildWorkBoardModel(input: {
           card.linkedRun?.name,
           statusText,
           modelText,
+          modelIdText,
+          modelLabelText,
           effortText,
           card.task.stage,
         ],
@@ -496,6 +503,8 @@ export function buildWorkBoardModel(input: {
         item.projectName,
         STATUS_LABEL[item.run.status],
         MODEL_LABEL[item.run.model],
+        runModelId(item.run),
+        formatModelLabel(undefined, runProvider(item.run), runModelId(item.run)),
         item.run.effort,
         item.run.mode,
       ],

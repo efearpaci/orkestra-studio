@@ -75,6 +75,8 @@ const KNOWN_LABELS: Record<string, string> = {
   'gpt-6.3-astra': 'Astra 6.3',
   'claude-opus-5-5': 'Opus 5.5',
   'claude-sonnet-5-5': 'Sonnet 5.5',
+  'claude-opus-5-6': 'Opus 5.6',
+  'claude-sonnet-5-6': 'Sonnet 5.6',
   'gemini-helium': 'Gemini Helium',
   'gemini-4-neon': 'Gemini Neon',
   'gemini-4-carbon': 'Gemini Carbon',
@@ -107,6 +109,26 @@ export const OFFLINE_MODELS: Record<Provider, readonly ManagerModel[]> = {
     {
       id: 'claude-sonnet-5-5',
       label: 'Sonnet 5.5',
+      efforts: [...CLAUDE_EFFORTS],
+      source: 'fallback',
+      effortsConfirmed: false,
+      supportsDefaultEffort: true,
+      available: false,
+      note: 'Offline fallback — availability unconfirmed.',
+    },
+    {
+      id: 'claude-opus-5-6',
+      label: 'Opus 5.6',
+      efforts: [...CLAUDE_EFFORTS],
+      source: 'fallback',
+      effortsConfirmed: false,
+      supportsDefaultEffort: true,
+      available: false,
+      note: 'Offline fallback — availability unconfirmed.',
+    },
+    {
+      id: 'claude-sonnet-5-6',
+      label: 'Sonnet 5.6',
       efforts: [...CLAUDE_EFFORTS],
       source: 'fallback',
       effortsConfirmed: false,
@@ -653,6 +675,12 @@ export function validateModelEffortSelection(input: {
   const idCheck = validateCustomModelId(input.model, provider)
   if (!idCheck.ok) return idCheck
   const modelId = idCheck.id
+  if (provider !== 'claude' && isOpusModelId(modelId)) {
+    return {
+      ok: false,
+      error: `Model/provider mismatch: Claude Opus model "${modelId}" must use the claude provider.`,
+    }
+  }
 
   const effortNorm =
     input.effort === undefined || input.effort === null
@@ -995,6 +1023,9 @@ export function parseRoleDefault(
   const idCheck = validateCustomModelId(obj.model, obj.provider)
   if (!idCheck.ok) {
     throw Error(`${label} model is invalid: ${idCheck.error}`)
+  }
+  if (obj.provider !== 'claude' && isOpusModelId(idCheck.id)) {
+    throw Error(`${label}: Model/provider mismatch — Opus models must use the claude provider.`)
   }
   const effort =
     obj.effort === undefined || obj.effort === null ? '' : normalizeEffortToken(obj.effort)

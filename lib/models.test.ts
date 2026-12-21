@@ -26,6 +26,7 @@ import {
   parseClientModelPrefs,
   parseCodexModelsCache,
   parseModelEffortMemory,
+  parseRoleDefault,
   parseSessionModelOverrides,
   recallEffortForModel,
   rememberEffortForModel,
@@ -57,6 +58,7 @@ import { Inspector, Launch } from './Dialogs'
 import { Settings } from './Panels'
 import { ProjectConfigFields, projectConfigFrom, projectSummaryLine, validateProjectConfig } from './ProjectConfig'
 import { resolveManagerDisplay } from './LiveRoster'
+import { buildWorkBoardModel } from './WorkBoardModel'
 import { model as viewModel, providerIconKind, runEffort } from './view'
 import type { Astra, Manager, Project, Run, SessionInfo, Snapshot } from './types'
 
@@ -1279,5 +1281,377 @@ describe('accessible UI components render actual models, sources, and custom sta
       compare: noop,
     }))
     assert.ok(inspectorHtml.includes('Run details'))
+  })
+})
+
+describe('Claude Opus 5.6 and Sonnet 5.6 catalogs, worker independence, authorization, and legacy defaults', () => {
+  it('exposes claude-opus-5-6 and claude-sonnet-5-6 in fallback/discovery catalogs while preserving 5.5 defaults', async () => {
+    const claudeFallback = OFFLINE_MODELS.claude
+    assert.deepEqual(
+      claudeFallback.map((m) => m.id),
+      ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6'],
+    )
+    assert.equal(claudeFallback[0]!.id, 'claude-opus-5-5')
+    assert.equal(formatModelLabel(undefined, 'claude', 'claude-opus-5-6'), 'Opus 5.6')
+    assert.equal(formatModelLabel(undefined, 'claude', 'claude-sonnet-5-6'), 'Sonnet 5.6')
+    assert.equal(formatModelLabel(undefined, 'claude', 'claude-opus-5-5'), 'Opus 5.5')
+    assert.equal(formatModelLabel(undefined, 'claude', 'claude-sonnet-5-5'), 'Sonnet 5.5')
+
+    const discovery = createModelDiscovery({
+      testing: true,
+      available: { codex: true, claude: true, agy: true },
+    })
+    await discovery.refresh(false)
+    const mgrs = discovery.getManagers()
+    const claudeMgr = mgrs.find((m) => m.provider === 'claude')!
+    assert.equal(claudeMgr.discovery?.status, 'fallback')
+    for (const [id, label] of [
+      ['claude-opus-5-6', 'Opus 5.6'],
+      ['claude-sonnet-5-6', 'Sonnet 5.6'],
+    ] as const) {
+      const entry = claudeMgr.models.find((m) => m.id === id)
+      assert.ok(entry, `missing ${id}`)
+      assert.equal(entry.label, label)
+      assert.equal(entry.source, 'fallback')
+      assert.equal(entry.effortsConfirmed, false)
+      assert.equal(entry.supportsDefaultEffort, true)
+      for (const ef of ['low', 'medium', 'high', 'xhigh', 'max', 'default', ''] as const) {
+        const res = validateModelEffortSelection({ provider: 'claude', model: id, effort: ef, managers: mgrs })
+        assert.equal(res.ok, true, `${id} effort=${ef}`)
+        if (res.ok) assert.equal(res.isCustom, false)
+      }
+      assert.equal(validateModelEffortSelection({ provider: 'claude', model: id, effort: 'minimal', managers: mgrs }).ok, false)
+      assert.equal(validateModelEffortSelection({ provider: 'claude', model: id, effort: 'none', managers: mgrs }).ok, false)
+    }
+
+    // Cross-provider Opus spoofing rejected by shared validation and parseRoleDefault even when customModel=true
+    assert.equal(
+      validateModelEffortSelection({ provider: 'codex', model: 'claude-opus-5-6', effort: 'high', customModel: true, managers: mgrs }).ok,
+      false,
+    )
+    assert.equal(
+      validateModelEffortSelection({ provider: 'agy', model: 'claude-opus-5-6', effort: 'high', customModel: true, managers: mgrs }).ok,
+      false,
+    )
+    assert.throws(() => parseRoleDefault({ provider: 'codex', model: 'claude-opus-5-6', effort: 'high' }, 'Default worker'), /mismatch/i)
+    assert.throws(() => parseRoleDefault({ provider: 'agy', model: 'claude-opus-5-6', effort: 'medium' }, 'Default worker'), /mismatch/i)
+    assert.deepEqual(
+      parseRoleDefault({ provider: 'claude', model: 'claude-opus-5-6', effort: 'max' }, 'Default worker'),
+      { provider: 'claude', model: 'claude-opus-5-6', effort: 'max' },
+    )
+
+    // Explicit 3-field team accepts 5.6 models; legacy 2-field team stays locked to 5.5 + Astra
+    const avail = { codex: true, claude: true, agy: true }
+    assert.equal(
+      validateTeamChoice(
+        { ceo: 'claude', ceoEffort: 'high', ceoModel: 'claude-opus-5-6' },
+        'claude',
+        'claude-sonnet-5-6',
+        'max',
+        'edit',
+        avail,
+        { managers: mgrs },
+      ).ok,
+      true,
+    )
+    assert.equal(
+      validateTeamChoice(
+        { ceo: 'codex', ceoEffort: 'high' },
+        'claude',
+        'claude-opus-5-6',
+        'high',
+        'read',
+        avail,
+        { managers: mgrs },
+      ).ok,
+      false,
+    )
+    assert.equal(
+      validateTeamChoice(
+        { ceo: 'codex', ceoEffort: 'high' },
+        'claude',
+        'claude-sonnet-5-6',
+        'high',
+        'read',
+        avail,
+        { managers: mgrs },
+      ).ok,
+      false,
+    )
+  })
+
+  it('persists independent worker choice alongside manager and preserves legacy run/display defaults', () => {
+    const mgrs = offlineManagers({ codex: true, claude: true, agy: true })
+    withMockStorage(() => {
+      saveClientModelPrefs({
+        workerDefault: { provider: 'claude', model: 'claude-opus-5-6', effort: 'high' },
+        managerDefault: { provider: 'codex', model: 'gpt-6.3-astra', effort: 'medium' },
+        workerEffortByModel: { 'claude:claude-opus-5-6': 'high' },
+        managerEffortByModel: { 'codex:gpt-6.3-astra': 'medium' },
+      })
+      const loaded = loadClientModelPrefs()
+      assert.deepEqual(loaded.workerDefault, { provider: 'claude', model: 'claude-opus-5-6', effort: 'high' })
+      assert.deepEqual(loaded.managerDefault, { provider: 'codex', model: 'gpt-6.3-astra', effort: 'medium' })
+      assert.deepEqual(loaded.workerEffortByModel, { 'claude:claude-opus-5-6': 'high' })
+      assert.deepEqual(loaded.managerEffortByModel, { 'codex:gpt-6.3-astra': 'medium' })
+    })
+
+    // Legacy run without modelId remains Opus 5.5; new 5.6 runs render their exact labels
+    const legacyOpus = makeRun({ model: 'opus', effort: 'medium' })
+    assert.equal(runProvider(legacyOpus), 'claude')
+    assert.equal(runModelId(legacyOpus), 'claude-opus-5-5')
+    assert.equal(viewModel(legacyOpus), 'Opus 5.5')
+
+    const opus56Run = makeRun({
+      id: 'eeeeeeee-2222-4333-8444-555555555555',
+      name: 'Opus 5.6 audit',
+      model: 'opus',
+      provider: 'claude',
+      modelId: 'claude-opus-5-6',
+      requestedEffort: 'high',
+      effort: 'high',
+      reportedModel: 'claude-opus-5-6',
+      status: 'success',
+    })
+    const sonnet56Run = makeRun({
+      id: 'ffffffff-2222-4333-8444-555555555555',
+      name: 'Sonnet 5.6 review',
+      model: 'claude',
+      provider: 'claude',
+      modelId: 'claude-sonnet-5-6',
+      requestedEffort: 'max',
+      effort: 'max',
+      reportedModel: 'claude-sonnet-5-6',
+      status: 'success',
+    })
+    assert.equal(viewModel(opus56Run), 'Opus 5.6')
+    assert.equal(viewModel(sonnet56Run), 'Sonnet 5.6')
+    assert.equal(providerIconKind(opus56Run), 'opus')
+    assert.equal(providerIconKind(sonnet56Run), 'opus')
+
+    // Work board search matches explicit 5.6 model labels and IDs
+    const board = buildWorkBoardModel({
+      tasks: [],
+      projects: [{ id: 'p1', name: 'Alpha', path: '/alpha' }],
+      runs: [opus56Run, sonnet56Run],
+      project: 'p1',
+      query: 'Opus 5.6',
+    })
+    assert.deepEqual(board.unlinkedRuns.map((x) => x.run.id), [opus56Run.id])
+    const boardId = buildWorkBoardModel({
+      tasks: [],
+      projects: [{ id: 'p1', name: 'Alpha', path: '/alpha' }],
+      runs: [opus56Run, sonnet56Run],
+      project: 'p1',
+      query: 'claude-sonnet-5-6',
+    })
+    assert.deepEqual(boardId.unlinkedRuns.map((x) => x.run.id), [sonnet56Run.id])
+
+    // Launch honors workerDefault independently of managerDefault and shows Claude direct subscription consent copy
+    const snap: Snapshot = {
+      sessions: [],
+      managers: mgrs,
+      runs: [opus56Run, sonnet56Run],
+      projects: [{ id: 'p1', name: 'Alpha', path: '/alpha' }],
+      lessons: [],
+      tasks: [],
+      config: {
+        effort: 'medium',
+        limit: 2,
+        budget: 0,
+        workerDefault: { provider: 'claude', model: 'claude-opus-5-6', effort: 'high' },
+        managerDefault: { provider: 'codex', model: 'gpt-6.3-astra', effort: 'medium' },
+      },
+      now: Date.now(),
+      helium: true,
+      claude: true,
+    }
+    const launchHtml = render(React.createElement(Launch, { draft: {}, s: snap, close: noop, submit: async () => {} }))
+    assert.match(launchHtml, /<option(?=[^>]*\bvalue="claude-opus-5-6")(?=[^>]*\bselected\b)[^>]*>/)
+    assert.ok(launchHtml.includes('Authorize my Claude subscription for this run only'))
+    assert.ok(launchHtml.includes('directly via Claude Code CLI'))
+    assert.ok(launchHtml.includes('never routed through the Orkestra engine'))
+
+    const settingsHtml = render(React.createElement(Settings, { s: snap, save: async () => {} }))
+    assert.ok(settingsHtml.includes('Default worker'))
+    assert.ok(settingsHtml.includes('Default single manager'))
+    assert.ok(settingsHtml.includes('Opus 5.6'))
+    assert.ok(settingsHtml.includes('Sonnet 5.6'))
+  })
+
+  it('dispatches Opus 5.6 and Sonnet 5.6 via claude-direct only (never legacy launcher or engine) with strict auth and modelUsage verification', async () => {
+    const bins = { codex: '/bin/codex', claude: '/bin/claude', agy: '/bin/agy' }
+    assert.equal(isOpusModelId('claude-opus-5-6'), true)
+    assert.equal(isOpusModelId('claude-sonnet-5-6'), false)
+    assert.equal(resolveWorkerModelKind('claude', 'claude-opus-5-6'), 'opus')
+    assert.equal(resolveWorkerModelKind('claude', 'claude-sonnet-5-6'), 'claude')
+    assert.equal(isLegacyOpusLauncher('claude', 'claude-opus-5-6', 'medium'), false)
+    assert.equal(isLegacyOpusLauncher('claude', 'claude-opus-5-5', 'medium'), true)
+    assert.equal(isHeliumEngineRun({ model: 'opus', provider: 'claude', modelId: 'claude-opus-5-6' }), false)
+    assert.equal(isHeliumEngineRun({ model: 'claude', provider: 'claude', modelId: 'claude-sonnet-5-6' }), false)
+    assert.equal(isHeliumEngineRun({ model: 'helium', provider: 'claude', modelId: 'claude-opus-5-6' }), false)
+    assert.throws(() => buildEnginePlan(makeRun({ model: 'opus', provider: 'claude', modelId: 'claude-opus-5-6' }), '/ws'), /Only Helium/)
+    assert.throws(() => buildEnginePlan(makeRun({ model: 'helium', provider: 'agy', modelId: 'claude-opus-5-6' }), '/ws'), /Only Helium/)
+    assert.throws(() => buildEnginePlan(makeRun({ model: 'claude', provider: 'claude', modelId: 'claude-sonnet-5-6' }), '/ws'), /Only Helium/)
+
+    const opus56Med = buildWorkerCommand({
+      provider: 'claude',
+      modelId: 'claude-opus-5-6',
+      effort: 'medium',
+      mode: 'plan',
+      cwd: '/ws',
+      briefFile: '/b.txt',
+      briefText: 'audit',
+      tag: 't',
+      binaries: bins,
+    })
+    assert.equal(opus56Med.kind, 'claude-direct')
+    assert.equal(opus56Med.expectedModel, 'claude-opus-5-6')
+    assert.equal(opus56Med.args[opus56Med.args.indexOf('--model') + 1], 'claude-opus-5-6')
+    assert.equal(opus56Med.args[opus56Med.args.indexOf('--effort') + 1], 'medium')
+    assert.equal(opus56Med.args.includes('--safe-mode'), true)
+    assert.equal(opus56Med.args[opus56Med.args.indexOf('--permission-mode') + 1], 'dontAsk')
+    assert.equal(opus56Med.args[opus56Med.args.indexOf('--tools') + 1], 'Read,Glob,Grep')
+
+    const sonnet56Def = buildWorkerCommand({
+      provider: 'claude',
+      modelId: 'claude-sonnet-5-6',
+      effort: 'default',
+      mode: 'edit',
+      cwd: '/ws',
+      briefFile: '/b.txt',
+      briefText: 'edit',
+      tag: 't',
+      binaries: bins,
+    })
+    assert.equal(sonnet56Def.kind, 'claude-direct')
+    assert.equal(sonnet56Def.expectedModel, 'claude-sonnet-5-6')
+    assert.equal(sonnet56Def.args[sonnet56Def.args.indexOf('--model') + 1], 'claude-sonnet-5-6')
+    assert.equal(sonnet56Def.args.includes('--effort'), false)
+    assert.equal(sonnet56Def.args[sonnet56Def.args.indexOf('--tools') + 1], 'Read,Glob,Grep,Edit,Write')
+
+    const mgrOpus56 = commandForRole({
+      role: 'single', provider: 'claude', model: 'claude-opus-5-6', effort: 'xhigh', access: 'read',
+      dir: '/ws', briefs: '/b', prompt: 'hi', skillDir: '/sk', bin: '/bin/claude', teamMode: false,
+    })
+    assert.equal(mgrOpus56.args[mgrOpus56.args.indexOf('--model') + 1], 'claude-opus-5-6')
+    assert.equal(mgrOpus56.args[mgrOpus56.args.indexOf('--effort') + 1], 'xhigh')
+
+    const dir = await realpath(await mkdtemp(join(tmpdir(), 'orkestra-claude-56-')))
+    try {
+      // Missing explicit authorization rejects before spawn
+      const unauth = makeFakeSpawn('{}')
+      const rUnauth = makeRun({
+        id: '12345678-2222-4333-8444-555555555551',
+        cwd: dir,
+        model: 'opus',
+        provider: 'claude',
+        modelId: 'claude-opus-5-6',
+        requestedEffort: 'high',
+        authorized: false,
+      })
+      await execute(rUnauth, dir, noop, { spawn: unauth.spawnImpl, binaries: bins, logDir: dir, pollIntervalMs: 10 })
+      assert.equal(rUnauth.status, 'failed')
+      assert.equal(unauth.calls.length, 0)
+      assert.match(rUnauth.report, /authorization/i)
+
+      // Exact Opus 5.6 match succeeds and strips API-key/auth-token/third-party env vars
+      const okOpus = makeFakeSpawn(JSON.stringify({
+        subtype: 'success',
+        is_error: false,
+        result: 'opus 5.6 done',
+        usage: { input_tokens: 12, output_tokens: 6 },
+        modelUsage: { 'claude-opus-5-6': { inputTokens: 12 } },
+      }))
+      const rOkOpus = makeRun({
+        id: '12345678-2222-4333-8444-555555555552',
+        cwd: dir,
+        model: 'opus',
+        provider: 'claude',
+        modelId: 'claude-opus-5-6',
+        requestedEffort: 'high',
+        authorized: true,
+      })
+      await execute(rOkOpus, dir, noop, {
+        spawn: okOpus.spawnImpl,
+        binaries: bins,
+        env: {
+          PATH: '/usr/bin',
+          ANTHROPIC_API_KEY: 'sk-ant-strip',
+          ANTHROPIC_AUTH_TOKEN: 'tok-strip',
+          ANTHROPIC_BASE_URL: 'https://proxy.invalid',
+          CLAUDE_CODE_USE_BEDROCK: '1',
+          ORKESTRA_STUDIO_TOKEN: 'studio-strip',
+        },
+        verifyClaudeAuth: async () => ({ ok: true }),
+        logDir: dir,
+        pollIntervalMs: 10,
+      })
+      assert.equal(rOkOpus.status, 'success')
+      assert.equal(rOkOpus.reportedModel, 'claude-opus-5-6')
+      assert.equal(okOpus.calls[0]?.env.ANTHROPIC_API_KEY, undefined)
+      assert.equal(okOpus.calls[0]?.env.ANTHROPIC_AUTH_TOKEN, undefined)
+      assert.equal(okOpus.calls[0]?.env.ANTHROPIC_BASE_URL, undefined)
+      assert.equal(okOpus.calls[0]?.env.CLAUDE_CODE_USE_BEDROCK, undefined)
+      assert.equal(okOpus.calls[0]?.env.ORKESTRA_STUDIO_TOKEN, undefined)
+
+      // Silent fallback from Opus 5.6 -> Opus 5.5 rejected
+      const fallbackOpus = makeFakeSpawn(JSON.stringify({
+        subtype: 'success',
+        is_error: false,
+        result: 'downgraded',
+        usage: { input_tokens: 10, output_tokens: 5 },
+        modelUsage: { 'claude-opus-5-5': { inputTokens: 10 } },
+      }))
+      const rFallbackOpus = makeRun({
+        id: '12345678-2222-4333-8444-555555555553',
+        cwd: dir,
+        model: 'opus',
+        provider: 'claude',
+        modelId: 'claude-opus-5-6',
+        requestedEffort: 'high',
+        authorized: true,
+      })
+      await execute(rFallbackOpus, dir, noop, {
+        spawn: fallbackOpus.spawnImpl,
+        binaries: bins,
+        verifyClaudeAuth: async () => ({ ok: true }),
+        logDir: dir,
+        pollIntervalMs: 10,
+      })
+      assert.equal(rFallbackOpus.status, 'failed')
+      assert.equal(rFallbackOpus.reportedModel, 'claude-opus-5-5')
+      assert.match(rFallbackOpus.report, /Model mismatch/)
+
+      // Silent fallback from Sonnet 5.6 -> Sonnet 5.5 rejected
+      const fallbackSonnet = makeFakeSpawn(JSON.stringify({
+        subtype: 'success',
+        is_error: false,
+        result: 'downgraded',
+        usage: { input_tokens: 10, output_tokens: 5 },
+        modelUsage: { 'claude-sonnet-5-5': { inputTokens: 10 } },
+      }))
+      const rFallbackSonnet = makeRun({
+        id: '12345678-2222-4333-8444-555555555554',
+        cwd: dir,
+        model: 'claude',
+        provider: 'claude',
+        modelId: 'claude-sonnet-5-6',
+        requestedEffort: 'medium',
+        authorized: true,
+      })
+      await execute(rFallbackSonnet, dir, noop, {
+        spawn: fallbackSonnet.spawnImpl,
+        binaries: bins,
+        verifyClaudeAuth: async () => ({ ok: true }),
+        logDir: dir,
+        pollIntervalMs: 10,
+      })
+      assert.equal(rFallbackSonnet.status, 'failed')
+      assert.equal(rFallbackSonnet.reportedModel, 'claude-sonnet-5-5')
+      assert.match(rFallbackSonnet.report, /Model mismatch/)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

@@ -87,7 +87,7 @@ export function Launch({draft,s,close,submit,send:sendProp,onSelectProject}:{dra
  const selectedProject=s.projects.find(p=>p.id===project)||(extraProject&&extraProject.id===project?extraProject:undefined)
  const isClaude=choice.provider==='claude'
  const isCodex=choice.provider==='codex'
- const modelKind=resolveWorkerModelKind(choice.provider,choice.model||'gemini-helium')
+ const modelKind=resolveWorkerModelKind(choice.provider,choice.model)
  const engineEligible=isHeliumEngineRun({model:modelKind,provider:choice.provider,modelId:choice.model})
  const canVerify=engineEligible&&mode==='edit'
  const selectedMgr=baseManagers.find(m=>m.provider===choice.provider)
@@ -102,11 +102,13 @@ export function Launch({draft,s,close,submit,send:sendProp,onSelectProject}:{dra
  const providerName=PROVIDER_LABELS[choice.provider]
  const dispatchNote=engineEligible
   ?'Runs via the durable Orkestra engine (minimum effort: Medium).'
-  :isClaude
-   ?'Runs directly via Claude Code (never routed through the Orkestra engine; requires subscription login and per-run consent).'
-   :isCodex
-    ?'Runs directly via Codex CLI with workspace-confined sandbox (never routed through the Orkestra engine).'
-    :'Runs directly via Google Antigravity CLI (non-Helium models are not routed through the Orkestra engine).'
+  :isLegacyOpus
+   ?'Runs via the legacy opus-worker launcher (requires Python, subscription login, and per-run consent; never routed through the Orkestra engine).'
+   :isClaude
+    ?'Runs directly via Claude Code CLI (never routed through the Orkestra engine; requires subscription login and per-run consent).'
+    :isCodex
+     ?'Runs directly via Codex CLI with workspace-confined sandbox (never routed through the Orkestra engine).'
+     :'Runs directly via Google Antigravity CLI (non-Helium models are not routed through the Orkestra engine).'
  return <>
  <Dialog title={run?'Retry assignment':'New run'} close={close}><form className="stack" onSubmit={async e=>{
   e.preventDefault();if(sending)return
@@ -115,12 +117,6 @@ export function Launch({draft,s,close,submit,send:sendProp,onSelectProject}:{dra
   if(isClaude&&!consent){fail('Authorize your Claude subscription for this run before launching.');return}
   send(true);fail('')
   try{
-   const nextMem=choice.model?{...effortMemory,[`${choice.provider}:${choice.model}`]:choice.effort}:effortMemory
-   saveClientModelPrefs({
-    workerDefault:{provider:choice.provider,model:choice.model,effort:choice.effort},
-    workerEffortByModel:nextMem,
-    ...(choice.customModel&&choice.model?{customModels:addCustomModelToMap(savedPrefs.customModels,choice.provider,choice.model)}:{}),
-   })
    await submit({
     ...Object.fromEntries(new FormData(e.currentTarget)),
     action:'launch',
@@ -134,6 +130,12 @@ export function Launch({draft,s,close,submit,send:sendProp,onSelectProject}:{dra
     verify:canVerify&&verify,
     parent:run?.id,
     taskId:task?.id||s.tasks.find(t=>t.runId===run?.id)?.id,
+   })
+   const nextMem=choice.model?{...effortMemory,[`${choice.provider}:${choice.model}`]:choice.effort}:effortMemory
+   saveClientModelPrefs({
+    ...(!run?{workerDefault:{provider:choice.provider,model:choice.model,effort:choice.effort}}:{}),
+    workerEffortByModel:nextMem,
+    ...(choice.customModel&&choice.model?{customModels:addCustomModelToMap(savedPrefs.customModels,choice.provider,choice.model)}:{}),
    })
   }catch(e){fail(errMsg(e));send(false)}
  }}>
@@ -168,7 +170,7 @@ export function Launch({draft,s,close,submit,send:sendProp,onSelectProject}:{dra
     })
    }
    if(next.provider!=='claude'||next.model!==choice.model||next.effort!==choice.effort||Boolean(next.customModel)!==Boolean(choice.customModel))agree(false)
-   const nextKind=resolveWorkerModelKind(next.provider,next.model||'gemini-helium')
+   const nextKind=resolveWorkerModelKind(next.provider,next.model)
    if(!isHeliumEngineRun({model:nextKind,provider:next.provider,modelId:next.model}))setVerify(false)
    setChoice(next)
    fail('')
@@ -321,10 +323,11 @@ export function Inspector({id,close,s,retry,stop,inspect,compare}:{compare:()=>v
  const valPill=/pass|ok|success|clean|valid/i.test(valState)?'success':/fail|error|invalid/i.test(valState)?'failed':''
  const rProvider=r?PROVIDER_LABELS[runProvider(r)]:''
  const rModelId=r?runModelId(r):''
+ const rReqEffort=r?(r.requestedEffort!==undefined?r.requestedEffort:(r.effort==='default'?'':r.effort)):''
  return <Dialog title="Run details" close={close} drawer>{error&&<p className="warn" role="alert">{error}</p>}{r&&<>
  <div className="row" style={{flexWrap:'wrap'}}><Provider kind={providerIconKind(r)}/>{model(r)} {runEffort(r)}{r.modelSource&&<span className={'mp-badge mp-badge-'+r.modelSource}>{modelSourceBadge(r.modelSource)}</span>}<span className={'pill '+r.status}>{statuses[r.status]}</span></div>
  <h2 className="bigtitle">{label(r)}</h2>
- <p className="quiet">{r.name} · {rProvider} · {rModelId}{r.reportedModel&&r.reportedModel!==rModelId?` (reported: ${r.reportedModel})`:''} · {date(r.start)}, {clock(r.start)} · {r.mode==='plan'?'Read only':'Edit'} · {r.source==='studio'?'Studio':'Imported CLI run'}{r.projectLabel?' · '+r.projectLabel:''}{r.verify?' · Validation requested':''}</p>
+ <p className="quiet">{r.name} · {rProvider} · {rModelId}{r.reportedModel&&r.reportedModel!==rModelId?` (reported: ${r.reportedModel})`:''}{r.reportedEffort&&r.reportedEffort!==rReqEffort?` (effort: ${effortLabel(r.reportedEffort)})`:''} · {date(r.start)}, {clock(r.start)} · {r.mode==='plan'?'Read only':'Edit'} · {r.source==='studio'?'Studio':'Imported CLI run'}{r.projectLabel?' · '+r.projectLabel:''}{r.verify?' · Validation requested':''}</p>
  {original&&<button className="textbtn" onClick={()=>inspect(original.id)}><CornerDownRight/>Retry of {original.name} <ArrowUpRight/></button>}
  <div className="facts">{[['Total tokens',fmt(r.usage.total)],['Input',fmt(r.usage.input)],['Output',fmt(r.usage.output)],['Time',time(duration(r,Date.now()))]].map(([k,v])=><div key={k}><small>{k}</small><b>{v}</b></div>)}</div>
  <small>{fmt(r.usage.thinking)} thinking tokens · {fmt(r.usage.cached)} cache reads. Providers count cache usage differently.</small>
