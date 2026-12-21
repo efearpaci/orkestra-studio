@@ -1,6 +1,6 @@
 // Pure validation, formatting, and Claude subscription auth helpers for team sessions and project settings.
 import {execFile} from 'node:child_process'
-import {clean} from './runner'
+import {redactSecrets as baseRedactSecrets} from './redact'
 import type {Access,Project,Provider,TeamPlan} from './types'
 
 export type TeamProvider='codex'|'claude'
@@ -155,7 +155,8 @@ export function parseProjectOptions(raw:Record<string,unknown>):Pick<Project,'in
 }
 
 function redactSecrets(raw:string):string{
- let s=clean(raw)
+ let s=baseRedactSecrets(raw)
+ s=s.replace(/((?:api[_-]?key|password|token|secret|authorization)\s*[:=]\s*)[^\n]+/gi,'$1[redacted]')
  s=s.replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|$)/g,'[redacted]')
  s=s.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi,'$1 [redacted]')
  s=s.replace(/(?:sk-|ghp_|gho_|ghs_|ghu_|github_pat_|glpat-|AIza|xox[baprs]-|AKIA|ASIA|hf_|npm_)[A-Za-z0-9_-]{8,}/g,'[redacted]')

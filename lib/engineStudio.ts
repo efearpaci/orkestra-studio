@@ -6,6 +6,7 @@ import {homedir} from 'node:os'
 import {basename,dirname,isAbsolute,join,resolve} from 'node:path'
 import {promisify} from 'node:util'
 import {windows} from './platform'
+import {redactSecrets} from './redact'
 import type {Effort,Mode,Run,Status,Usage} from './types'
 
 const execFileAsync=promisify(execFile)
@@ -53,15 +54,6 @@ const PRIVATE_EVENT_KEYS=new Set([
  'brief','instructions','diff','prompt','cwd','workspaceroot','checks','content','stdout','stderr',
  'apikey','api_key','token','secret','password','passwd','authorization','cookie','credential','privatekey','private_key',
 ])
-
-const SECRET_PATTERNS:ReadonlyArray<readonly [RegExp,string]>=[
- [/-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----|$)/g,'[redacted]'],
- [/\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,})\b/g,'[redacted]'],
- [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,'[redacted]'],
- [/(\b(?:Authorization\s*:\s*)?(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi,'$1[redacted]'],
- [/(\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]{1,64}:)[^/\s@]{1,128}(@)/gi,'$1[redacted]$2'],
- [/(\b(?:api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|secret|token|password|passwd|authorization)\b["']?\s*[:=]\s*["']?)(?!(?:Bearer|Basic)\s+\[redacted\])[^\s"',;}{]{4,}/gi,'$1[redacted]'],
-]
 
 export type EngineCheck={path:string;contains:string}
 export type EngineAssignment={
@@ -198,8 +190,8 @@ function isTerminal(status:Status):boolean{
 }
 
 export function redactText(raw:string,maxChars:number):string{
- let out=raw.length>MAX_REDACT_INPUT?raw.slice(0,MAX_REDACT_INPUT):raw
- for(const [re,rep] of SECRET_PATTERNS)out=out.replace(re,rep)
+ const bounded=raw.length>MAX_REDACT_INPUT?raw.slice(0,MAX_REDACT_INPUT):raw
+ const out=redactSecrets(bounded)
  return out.length>maxChars?out.slice(0,maxChars):out
 }
 

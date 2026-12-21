@@ -7,7 +7,7 @@ import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,r
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {parseEvent,newSession,info,validChoice,buildPrompt,engineCmd,enginePath,heliumCmd,commandForRole,turn,running,injectIntoSession,formatStreamJsonUserMessage,decideResultStdinAction} from './manager'
+import {appendMessage,parseEvent,newSession,info,validChoice,buildPrompt,buildCeoPrompt,buildPmPrompt,contextHashFor,engineCmd,enginePath,heliumCmd,commandForRole,turn,running,injectIntoSession,formatStreamJsonUserMessage,decideResultStdinAction} from './manager'
 import {uploadsDirFor} from './uploads'
 import type {Message,Usage,Provider} from './types'
 
@@ -97,13 +97,15 @@ test('prompts enforce management-only default with engine on initial and follow-
  assert.ok(first.includes(engineCmd))
  const winFirst=buildPrompt(edit,'C:\\proj\\demo','C:\\briefs','fix bug',true)
  assert.ok(winFirst.includes('"workspaceRoot":"C:\\\\proj\\\\demo"'))
+ edit.thread='t1'
+ edit.contextHash=contextHashFor(edit.access,edit.instructions,edit.thread)
  const follow=buildPrompt(edit,'/proj','/briefs','also update docs',false)
+ assert.match(follow,/EDIT \+ WORKERS/)
  assert.match(follow,/management-only/i)
  assert.match(follow,/engine plan/i)
- assert.match(follow,/no polling unless asked/i)
- assert.match(follow,/specific feedback to Helium/i)
  assert.match(follow,/explicitly asked/i)
- assert.match(follow,/never via engine/i)
+ assert.match(follow,/Opus requires explicit user permission in this chat/i)
+ assert.match(follow,/never routed through the engine/i)
  assert.match(follow,/also update docs/)
  assert.doesNotMatch(follow,/Write private plan JSON files/)
  const ro=newSession({project:'p',provider:'claude',model:'claude-sonnet-5-5',effort:'medium',access:'read'},'explain')
@@ -111,8 +113,12 @@ test('prompts enforce management-only default with engine on initial and follow-
  assert.match(roFirst,/READ ONLY/)
  assert.doesNotMatch(roFirst,/Write private plan JSON files/)
  assert.doesNotMatch(roFirst,/engine\.mjs/)
+ ro.thread='ro1'
+ ro.contextHash=contextHashFor(ro.access,ro.instructions,ro.thread,'single')
  const roFollow=buildPrompt(ro,'/proj','/briefs','more detail',false)
  assert.match(roFollow,/READ ONLY/)
+ assert.match(roFollow,/Opus requires explicit user permission in this chat/i)
+ assert.match(roFollow,/never routed through the engine/i)
  assert.doesNotMatch(roFollow,/engine plan/)
  assert.doesNotMatch(roFollow,/Helium brief/)
 })
@@ -694,6 +700,298 @@ test('Claude result emitted while stdin.write callback is deferred keeps stdin o
    assert.deepEqual(queued,['failing in-flight note'])
    assert.equal(s.messages.some(m=>m.text==='failing in-flight note'),false)
   }
+ }finally{
+  rmSync(tmp,{recursive:true,force:true})
+ }
+})
+
+test('appendMessage re-redacts split secrets when streaming, preserves prose, and dedupes identical errors',()=>{
+ // ghp_ + 36 chars split across two streaming chunks
+ const ghpSecret='ghp_1234567890abcdefghijklmnopqrstuvwxyz'
+ const sGhp=newSession({project:'p',provider:'agy',model:'gemini-helium',effort:'low',access:'read'},'hi')
+ let streaming=appendMessage(sGhp,'assistant','Here is ghp_1234567890ab',undefined,true,false,()=>1)
+ streaming=appendMessage(sGhp,'assistant','cdefghijklmnopqrstuvwxyz done.',undefined,true,streaming,()=>2)
+ assert.equal(streaming,true)
+ assert.equal(sGhp.messages.length,1)
+ assert.equal(sGhp.messages[0]!.text,'Here is [redacted] done.')
+ assert.equal(sGhp.messages[0]!.text.includes(ghpSecret),false)
+ assert.equal(sGhp.messages[0]!.text.includes('ghp_1234567890ab'),false)
+ assert.equal(sGhp.messages[0]!.text.includes('cdefghijklmnopqrstuvwxyz'),false)
+
+ // sk-ant- key split across two streaming chunks
+ const skAntSecret='sk-ant-api03-1234567890abcdef'
+ const sSk=newSession({project:'p',provider:'agy',model:'gemini-helium',effort:'low',access:'read'},'hi')
+ let skStreaming=appendMessage(sSk,'assistant','Key sk-ant-api03',undefined,true,false,()=>1)
+ skStreaming=appendMessage(sSk,'assistant','-1234567890abcdef done.',undefined,true,skStreaming,()=>2)
+ assert.equal(skStreaming,true)
+ assert.equal(sSk.messages.length,1)
+ assert.equal(sSk.messages[0]!.text,'Key [redacted] done.')
+ assert.equal(sSk.messages[0]!.text.includes(skAntSecret),false)
+ assert.equal(sSk.messages[0]!.text.includes('sk-ant-api03'),false)
+ assert.equal(sSk.messages[0]!.text.includes('-1234567890abcdef'),false)
+
+ // Ordinary split prose is preserved exactly
+ const sProse=newSession({project:'p',provider:'agy',model:'gemini-helium',effort:'low',access:'read'},'hi')
+ let proseStreaming=appendMessage(sProse,'assistant','Ordinary split ',undefined,true,false,()=>1)
+ proseStreaming=appendMessage(sProse,'assistant','prose stays exact.',undefined,true,proseStreaming,()=>2)
+ assert.equal(proseStreaming,true)
+ assert.equal(sProse.messages.length,1)
+ assert.equal(sProse.messages[0]!.text,'Ordinary split prose stays exact.')
+
+ // Repeated identical error messages are deduped
+ const sErr=newSession({project:'p',provider:'agy',model:'gemini-helium',effort:'low',access:'read'},'hi')
+ assert.equal(appendMessage(sErr,'error','Boom failed',undefined,false,false,()=>10),false)
+ assert.equal(appendMessage(sErr,'error','Boom failed',undefined,false,false,()=>20),false)
+ assert.equal(appendMessage(sErr,'error','Boom failed',undefined,false,true,()=>25),true)
+ assert.equal(sErr.messages.length,1)
+ assert.equal(sErr.messages[0]!.text,'Boom failed')
+ assert.equal(appendMessage(sErr,'error','Different error',undefined,false,false,()=>30),false)
+ assert.equal(sErr.messages.length,2)
+ assert.equal(sErr.messages[1]!.text,'Different error')
+})
+
+test('prompt context hash elides unchanged instructions/policy on resumed turns and resends on changes or resets',()=>{
+ const inst='PROJECT_RULE_ALPHA: Keep changes minimal and offline.'
+ const inst2='PROJECT_RULE_BETA: Prefer strict validation.'
+
+ // Hash shape and sensitivity
+ const h1=contextHashFor('edit',inst,'t1')
+ assert.match(h1,/^[a-f0-9]{12}$/)
+ assert.equal(contextHashFor('edit','a\r\nb','t1'),contextHashFor('edit','a\nb','t1'))
+ assert.notEqual(h1,contextHashFor('read',inst,'t1'))
+ assert.notEqual(h1,contextHashFor('auto',inst,'t1'))
+ assert.notEqual(h1,contextHashFor('edit',inst2,'t1'))
+ assert.notEqual(h1,contextHashFor('edit',undefined,'t1'))
+ assert.notEqual(h1,contextHashFor('edit',inst,'t2'))
+ assert.notEqual(h1,contextHashFor('edit',inst,'t1','ceo'))
+ assert.notEqual(h1,contextHashFor('edit',inst,'t1','pm'))
+ assert.notEqual(contextHashFor('edit',inst,'t1','ceo'),contextHashFor('edit',inst,'t1','pm'))
+
+ // Single session: first turn full, unchanged resumed compact, changed instructions/access/thread full
+ const s=newSession({project:'p',provider:'codex',model:'gpt-6.3-astra',effort:'medium',access:'edit',instructions:inst},'start')
+ const pFirst=buildPrompt(s,'/proj','/briefs','start',true)
+ assert.match(pFirst,/Write private plan JSON files/)
+ assert.ok(pFirst.includes(inst))
+ assert.match(pFirst,/<<<PROJECT_INSTRUCTIONS/)
+
+ s.thread='t1'
+ s.contextHash=contextHashFor(s.access,s.instructions,s.thread)
+ const pFollow=buildPrompt(s,'/proj','/briefs','next step',false)
+ assert.equal(pFollow.includes(inst),false)
+ assert.doesNotMatch(pFollow,/<<<PROJECT_INSTRUCTIONS/)
+ assert.doesNotMatch(pFollow,/Write private plan JSON files/)
+ assert.match(pFollow,/EDIT \+ WORKERS/)
+ assert.match(pFollow,/Opus requires explicit user permission in this chat/i)
+ assert.match(pFollow,/never routed through the engine/i)
+ assert.ok(pFollow.split('\n\n')[0].split('\n').length<=2)
+ assert.match(pFollow,/next step/)
+
+ // Resumed /dispatch with unchanged context omits instructions body
+ const pDispatch=buildPrompt(s,'/proj','/briefs','/dispatch add tests',false)
+ assert.equal(pDispatch.includes(inst),false)
+ assert.doesNotMatch(pDispatch,/<<<PROJECT_INSTRUCTIONS/)
+ assert.match(pDispatch,/standalone raw JSON object/i)
+
+ // Changed instructions resends full
+ s.instructions=inst2
+ const pInstChanged=buildPrompt(s,'/proj','/briefs','after inst edit',false)
+ assert.match(pInstChanged,/Write private plan JSON files/)
+ assert.ok(pInstChanged.includes(inst2))
+
+ // Changed access resends full
+ s.contextHash=contextHashFor(s.access,s.instructions,s.thread)
+ s.access='auto'
+ const pAccessChanged=buildPrompt(s,'/proj','/briefs','after access change',false)
+ assert.match(pAccessChanged,/FULL AUTO:/)
+ assert.match(pAccessChanged,/Write private plan JSON files/)
+ assert.ok(pAccessChanged.includes(inst2))
+
+ // New/reset thread resends full even with matching old hash
+ s.contextHash=contextHashFor(s.access,s.instructions,s.thread)
+ s.thread=undefined
+ const pReset=buildPrompt(s,'/proj','/briefs','after reset',false)
+ assert.match(pReset,/Write private plan JSON files/)
+ assert.ok(pReset.includes(inst2))
+
+ // Replaced thread ID resends full even without clearing hash
+ s.thread='t1'
+ s.contextHash=contextHashFor(s.access,s.instructions,s.thread)
+ s.thread='t2'
+ const pNewThread=buildPrompt(s,'/proj','/briefs','on new thread',false)
+ assert.match(pNewThread,/Write private plan JSON files/)
+ assert.ok(pNewThread.includes(inst2))
+
+ // Team CEO and PM tracked independently
+ const team=newSession({
+  project:'p',
+  provider:'claude',
+  model:'claude-opus-5-5',
+  effort:'high',
+  access:'edit',
+  team:{ceo:'codex',ceoEffort:'high'},
+  instructions:inst,
+ },'plan feature')
+ const ceoFirst=buildCeoPrompt(team,'/proj','plan feature',true)
+ const pmFirst=buildPmPrompt(team,'/proj','/briefs','plan feature',true,'Focus on tests.')
+ assert.ok(ceoFirst.includes(inst))
+ assert.match(ceoFirst,/HARD RULES: READ ONLY/)
+ assert.ok(pmFirst.includes(inst))
+ assert.match(pmFirst,/Write private plan JSON files/)
+
+ team.ceoThread='ceo-1'
+ team.ceoContextHash=contextHashFor(team.access,team.instructions,team.ceoThread,'ceo')
+ team.thread='pm-1'
+ team.contextHash=contextHashFor(team.access,team.instructions,team.thread,'pm')
+
+ const ceoFollow=buildCeoPrompt(team,'/proj','continue',false,'Prev PM answer')
+ const pmFollow=buildPmPrompt(team,'/proj','/briefs','continue',false,'Next CEO decision.')
+ assert.equal(ceoFollow.includes(inst),false)
+ assert.doesNotMatch(ceoFollow,/HARD RULES: READ ONLY/)
+ assert.match(ceoFollow,/READ ONLY/)
+ assert.match(ceoFollow,/PM access is EDIT/)
+ assert.match(ceoFollow,/Opus requires explicit user permission in this chat/i)
+ assert.match(ceoFollow,/never routed through the engine/i)
+ assert.ok(ceoFollow.split('\n\n')[0].split('\n').length<=2)
+ assert.ok(ceoFollow.includes('<<<LAST_PM_ANSWER'))
+ assert.equal(pmFollow.includes(inst),false)
+ assert.doesNotMatch(pmFollow,/Write private plan JSON files/)
+ assert.match(pmFollow,/EDIT \+ WORKERS/)
+ assert.match(pmFollow,/Opus requires explicit user permission in this chat/i)
+ assert.match(pmFollow,/never routed through the engine/i)
+ assert.ok(pmFollow.split('\n\n')[0].split('\n').length<=2)
+ assert.ok(pmFollow.includes('<<<CEO_DECISION'))
+
+ // Resetting only CEO thread resends full CEO prompt while PM remains compact
+ team.ceoThread=undefined
+ assert.ok(buildCeoPrompt(team,'/proj','ceo reset',true).includes(inst))
+ assert.equal(buildPmPrompt(team,'/proj','/briefs','pm stays compact',false,'Decision').includes(inst),false)
+
+ // Resetting only PM thread resends full PM prompt while CEO remains compact
+ team.ceoThread='ceo-1'
+ team.thread=undefined
+ assert.equal(buildCeoPrompt(team,'/proj','ceo stays compact',false).includes(inst),false)
+ assert.ok(buildPmPrompt(team,'/proj','/briefs','pm reset',true,'Decision').includes(inst))
+
+ // Access change triggers full resend on both CEO and PM
+ team.thread='pm-1'
+ team.access='read'
+ const ceoAccess=buildCeoPrompt(team,'/proj','access changed',false)
+ const pmAccess=buildPmPrompt(team,'/proj','/briefs','access changed',false,'Decision')
+ assert.match(ceoAccess,/HARD RULES: READ ONLY/)
+ assert.ok(ceoAccess.includes(inst))
+ assert.match(pmAccess,/READ ONLY:/)
+ assert.ok(pmAccess.includes(inst))
+})
+
+test('turn() persists independent context hashes for single and team roles and skips hash on /dispatch or failure',async()=>{
+ const tmp=mkdtempSync(join(tmpdir(),'orkestra-ctx-hash-'))
+ try{
+  const prompts:string[]=[]
+  const makeSpawn=(respond:(index:number)=>any[])=>((_cmd:string,_args:readonly string[]=[])=>{
+   const stdin=new PassThrough()
+   const stdout=new PassThrough()
+   const stderr=new PassThrough()
+   let stdinBuf=''
+   const child=new EventEmitter() as EventEmitter&{
+    stdin:PassThrough;stdout:PassThrough;stderr:PassThrough
+    exitCode:number|null;signalCode:NodeJS.Signals|null;pid:number|undefined
+    kill:()=>boolean
+   }
+   child.stdin=stdin;child.stdout=stdout;child.stderr=stderr
+   child.exitCode=null;child.signalCode=null;child.pid=undefined
+   child.kill=()=>true
+   stdin.on('data',d=>{stdinBuf+=String(d)})
+   stdin.on('end',()=>{
+    const idx=prompts.length
+    prompts.push(stdinBuf)
+    setImmediate(()=>{
+     for(const ev of respond(idx))stdout.write(JSON.stringify(ev)+'\n')
+     child.exitCode=0
+     stdout.end();stderr.end()
+     child.emit('close',0)
+    })
+   })
+   return child as unknown as ChildProcess
+  }) as unknown as typeof spawn
+
+  const inst='PERSISTED_RULE_123'
+  const deps=(sp:typeof spawn)=>({
+   spawn:sp,
+   verifyClaudeAuth:async()=>({ok:true as const}),
+   available:{codex:true,claude:true},
+   binaries:{codex:'/fake/codex',claude:'/fake/claude'},
+   skillDir:'/fake/skill',
+  })
+
+  // Single session: Turn 1 persists hash, Turn 2 omits instructions
+  const single=newSession({project:'p',provider:'codex',model:'gpt-6.3-astra',effort:'medium',access:'edit',instructions:inst},'hi')
+  await turn(single,tmp,tmp,'hi',()=>{},deps(makeSpawn(()=>[
+   {type:'thread.started',thread_id:'s-t1'},
+   {type:'item.completed',item:{type:'agent_message',text:'ok 1'}},
+   {type:'turn.completed',usage:{}},
+  ])))
+  assert.ok(prompts[0].includes(inst))
+  assert.equal(single.contextHash,contextHashFor('edit',inst,'s-t1'))
+  prompts.length=0
+  await turn(single,tmp,tmp,'next',()=>{},deps(makeSpawn(()=>[
+   {type:'thread.started',thread_id:'s-t1'},
+   {type:'item.completed',item:{type:'agent_message',text:'ok 2'}},
+   {type:'turn.completed',usage:{}},
+  ])))
+  assert.equal(prompts[0].includes(inst),false)
+
+  // Team session: first turn /dispatch sends instructions without saving hashes
+  prompts.length=0
+  const team=newSession({
+   project:'p',
+   provider:'claude',
+   model:'claude-opus-5-5',
+   effort:'high',
+   access:'edit',
+   team:{ceo:'codex',ceoEffort:'high'},
+   instructions:inst,
+  },'first')
+  await turn(team,tmp,tmp,'/dispatch ship it',()=>{},deps(makeSpawn(idx=>idx===0
+   ?[{type:'thread.started',thread_id:'ceo-t1'},{type:'item.completed',item:{type:'agent_message',text:'framing'}},{type:'turn.completed',usage:{}}]
+   :[{type:'system',subtype:'init',session_id:team.thread},{type:'assistant',message:{content:[{type:'text',text:'{"kind":"helium","name":"n","brief":"b","mode":"edit","effort":"high"}'}]}},{type:'result',is_error:false,usage:{}}]
+  )))
+  assert.equal(team.ceoContextHash,undefined)
+  assert.equal(team.contextHash,undefined)
+  assert.ok(prompts[0].includes(inst))
+  assert.ok(prompts[1].includes(inst))
+
+  // First normal turn: sends full preamble + instructions and saves separate hashes
+  prompts.length=0
+  await turn(team,tmp,tmp,'normal turn',()=>{},deps(makeSpawn(idx=>idx===0
+   ?[{type:'thread.started',thread_id:'ceo-t1'},{type:'item.completed',item:{type:'agent_message',text:'decision 1'}},{type:'turn.completed',usage:{}}]
+   :[{type:'system',subtype:'init',session_id:team.thread},{type:'assistant',message:{content:[{type:'text',text:'pm reply 1'}]}},{type:'result',is_error:false,usage:{}}]
+  )))
+  assert.ok(prompts[0].includes(inst))
+  assert.ok(prompts[1].includes(inst))
+  assert.equal(team.ceoContextHash,contextHashFor('edit',inst,team.ceoThread,'ceo'))
+  assert.equal(team.contextHash,contextHashFor('edit',inst,team.thread,'pm'))
+
+  // Resumed unchanged follow-up: omits instructions on both CEO and PM
+  prompts.length=0
+  await turn(team,tmp,tmp,'follow up',()=>{},deps(makeSpawn(idx=>idx===0
+   ?[{type:'thread.started',thread_id:'ceo-t1'},{type:'item.completed',item:{type:'agent_message',text:'decision 2'}},{type:'turn.completed',usage:{}}]
+   :[{type:'system',subtype:'init',session_id:team.thread},{type:'assistant',message:{content:[{type:'text',text:'pm reply 2'}]}},{type:'result',is_error:false,usage:{}}]
+  )))
+  assert.equal(prompts[0].includes(inst),false)
+  assert.equal(prompts[1].includes(inst),false)
+
+  // PM failure after CEO success with updated instructions saves CEO hash only
+  const updated='PERSISTED_RULE_456'
+  team.instructions=updated
+  prompts.length=0
+  await turn(team,tmp,tmp,'updated rule',()=>{},deps(makeSpawn(idx=>idx===0
+   ?[{type:'thread.started',thread_id:'ceo-t1'},{type:'item.completed',item:{type:'agent_message',text:'decision 3'}},{type:'turn.completed',usage:{}}]
+   :[{type:'system',subtype:'init',session_id:team.thread},{type:'result',is_error:true,result:'boom'}]
+  )))
+  assert.ok(prompts[0].includes(updated))
+  assert.ok(prompts[1].includes(updated))
+  assert.equal(team.ceoContextHash,contextHashFor('edit',updated,team.ceoThread,'ceo'))
+  assert.equal(team.contextHash,contextHashFor('edit',inst,team.thread,'pm'))
  }finally{
   rmSync(tmp,{recursive:true,force:true})
  }

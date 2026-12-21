@@ -17,6 +17,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { parsePlan, runPlan, type EnginePlan, type Receipt } from './engineCore';
+import { redactSecrets as baseRedactSecrets } from './redact';
 import type { Effort, Mode, Run, Status, Usage } from './types';
 
 const execFileAsync = promisify(execFile);
@@ -72,24 +73,6 @@ export const DEFAULT_WAIT_GRACE_MS = 60_000;
 export const DEFAULT_MAX_WAIT_MS = 30 * 60 * 1000;
 export const DEFAULT_STARTUP_GRACE_MS = 10_000;
 export const DEFAULT_SPAWN_TIMEOUT_MS = 5000;
-
-const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
-  [
-    /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----|$)/g,
-    '[REDACTED]',
-  ],
-  [
-    /\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,})\b/g,
-    '[REDACTED]',
-  ],
-  [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]'],
-  [/(\b(?:Authorization\s*:\s*)?(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
-  [/(\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]{1,64}:)[^/\s@]{1,128}(@)/gi, '$1[REDACTED]$2'],
-  [
-    /(\b(?:api[_-]?key|access[_-]?key|client[_-]?secret|secret|token|password|passwd|authorization)\b["']?\s*[:=]\s*["']?)[^\s"',;}{]{6,}/gi,
-    '$1[REDACTED]',
-  ],
-];
 
 type WorkerLease = {
   jobId: string;
@@ -215,11 +198,8 @@ function normalizeUsage(raw: unknown): Usage {
 }
 
 export function redactSecrets(raw: string): string {
-  let out = raw.length > MAX_REDACT_INPUT ? raw.slice(0, MAX_REDACT_INPUT) : raw;
-  for (const [pattern, replacement] of SECRET_PATTERNS) {
-    out = out.replace(pattern, replacement);
-  }
-  return out;
+  const bounded = raw.length > MAX_REDACT_INPUT ? raw.slice(0, MAX_REDACT_INPUT) : raw;
+  return baseRedactSecrets(bounded).replace(/\[redacted\]/g, '[REDACTED]');
 }
 
 function sanitizeSingleLine(raw: string, maxChars: number): string {

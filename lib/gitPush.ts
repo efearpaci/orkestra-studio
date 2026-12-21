@@ -1,6 +1,7 @@
 import {execFile} from 'node:child_process'
 import {realpath,stat} from 'node:fs/promises'
 import {resolve} from 'node:path'
+import {redactSecrets as baseRedactSecrets} from './redact'
 
 const GITHUB_OWNER_RE=/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/
 const GITHUB_REPO_RE=/^[A-Za-z0-9._-]+$/
@@ -17,6 +18,8 @@ const INSPECT_TIMEOUT_MS=10_000
 const PUSH_TIMEOUT_MS=60_000
 const MAX_BUFFER_BYTES=1024*1024
 const ENV_SAFE_NAMES=new Set(['.env.example','.env.sample','.env.template'])
+const SENSITIVE_DIRS=new Set(['.ssh','.aws','.gnupg','secrets'])
+const SENSITIVE_FILES=new Set(['.envrc','.git-credentials','.netrc','.npmrc','.pypirc'])
 const SENSITIVE_EXT_RE=/\.(?:pem|key|p12|pfx|keystore)$/
 const SENSITIVE_KEY_RE=/^(?:id_rsa|id_ed25519)/
 const SENSITIVE_CREDS_RE=/^credentials.*\.json$/
@@ -49,6 +52,7 @@ export type GitUncommittedCounts={
 
 export type GitStatusChange={
  path:string
+ origPath?:string
  status:string
  sensitive:boolean
 }
@@ -287,13 +291,15 @@ export function validateSha(raw:string):string{
 }
 
 export function redactSecrets(raw:string):string{
- return raw
-  .replace(ANSI_RE,'')
-  .replace(URL_CRED_RE,'$1***@')
-  .replace(SECRET_RE,'[redacted]')
-  .replace(AUTH_HEADER_RE,'[redacted]')
-  .replace(KV_SECRET_RE,'$1$2[redacted]')
-  .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g,' ')
+ return baseRedactSecrets(
+  raw
+   .replace(ANSI_RE,'')
+   .replace(URL_CRED_RE,'$1***@')
+   .replace(SECRET_RE,'[redacted]')
+   .replace(AUTH_HEADER_RE,'[redacted]')
+   .replace(KV_SECRET_RE,'$1$2[redacted]')
+   .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g,' '),
+ )
 }
 
 export function sanitizeCommitSubject(raw:string):string{
@@ -346,15 +352,23 @@ export function sanitizeGitError(raw:string,timedOut=false):string{
 
 export function isSensitivePath(filePath:string):boolean{
  if(typeof filePath!=='string'||!filePath)return false
- const base=(filePath.replace(/[\\/]+$/,'').split(/[\\/]/).pop()||'').toLowerCase()
- if(!base)return false
- if(base==='.env')return true
- if(base.startsWith('.env.'))return !ENV_SAFE_NAMES.has(base)
- if(SENSITIVE_EXT_RE.test(base))return true
- if(SENSITIVE_KEY_RE.test(base))return true
- if(SENSITIVE_CREDS_RE.test(base))return true
- if(base.startsWith('secrets.'))return true
- return base==='.npmrc'||base==='.netrc'||base==='.pypirc'
+ const segments=filePath.split(/[\\/]+/).filter(seg=>Boolean(seg)&&seg!=='.').map(seg=>seg.toLowerCase())
+ if(segments.length===0)return false
+ for(let i=0;i<segments.length;i++){
+  const seg=segments[i]
+  const next=segments[i+1]
+  if(SENSITIVE_DIRS.has(seg))return true
+  if(seg==='.docker'&&next==='config.json')return true
+  if(seg==='.kube'&&next==='config')return true
+  if(seg==='.env')return true
+  if(seg.startsWith('.env.')&&!ENV_SAFE_NAMES.has(seg))return true
+  if(SENSITIVE_FILES.has(seg))return true
+  if(SENSITIVE_EXT_RE.test(seg))return true
+  if(SENSITIVE_KEY_RE.test(seg))return true
+  if(SENSITIVE_CREDS_RE.test(seg))return true
+  if(seg.startsWith('secrets.'))return true
+ }
+ return false
 }
 
 function isConflictedStatus(status:string):boolean{
@@ -403,6 +417,7 @@ function parseStatusEntries(output:string):{
   if(changes.length<MAX_PREVIEW_CHANGES){
    changes.push({
     path,
+    ...(origPath?{origPath}:{}),
     status:(x+y).trim(),
     sensitive:isSensitivePath(path)||(origPath?isSensitivePath(origPath):false),
    })
@@ -464,19 +479,44 @@ export function buildGitEnv(
  return env
 }
 
-export function buildPushArgs(branch:string,sha:string):string[]{
+function nullHooksPath(platform:NodeJS.Platform=process.platform):string{
+ return platform==='win32'?'NUL':'/dev/null'
+}
+
+export function buildHardenedGitArgs(
+ args:string[],
+ opts:{disableHooks?:boolean;platform?:NodeJS.Platform}={},
+):string[]{
+ const prefix=[
+  '-c','core.fsmonitor=false',
+  '-c','core.pager=cat',
+  '-c','diff.external=',
+ ]
+ if(opts.disableHooks){
+  prefix.push('-c',`core.hooksPath=${nullHooksPath(opts.platform)}`)
+ }
+ return [...prefix,...args]
+}
+
+export function buildPushArgs(
+ branch:string,
+ sha:string,
+ platform:NodeJS.Platform=process.platform,
+):string[]{
  const safeBranch=validateBranchName(branch)
  const safeSha=validateSha(sha)
- return [
-  '-c','core.hooksPath=/dev/null',
-  'push',
-  '--no-verify',
-  '--no-follow-tags',
-  '--porcelain',
-  '--',
-  'origin',
-  `${safeSha}:refs/heads/${safeBranch}`,
- ]
+ return buildHardenedGitArgs(
+  [
+   'push',
+   '--no-verify',
+   '--no-follow-tags',
+   '--porcelain',
+   '--',
+   'origin',
+   `${safeSha}:refs/heads/${safeBranch}`,
+  ],
+  {disableHooks:true,platform},
+ )
 }
 
 export const defaultGitRunner:GitRunner=(args,opts)=>
@@ -641,7 +681,7 @@ async function inspectRepoForPush(
  const headSha=validateSha(stripTrailingNewline(shaRes.stdout))
  const shortSha=headSha.slice(0,7)
 
- const statusRes=await run(['status','--porcelain=v1','-z','--untracked-files=all'])
+ const statusRes=await run(buildHardenedGitArgs(['status','--porcelain=v1','-z','--untracked-files=all']))
  if(statusRes.code!==0){
   throw Error(sanitizeGitError(statusRes.stderr,statusRes.timedOut))
  }
@@ -666,12 +706,12 @@ async function inspectRepoForPush(
    behindCount=Number.parseInt(behindRes.stdout.trim(),10)||0
   }
   if(commitsToPush>0){
-   const logRes=await run([
+   const logRes=await run(buildHardenedGitArgs([
     'log',
     '-n',String(MAX_PREVIEW_COMMITS),
     '--format=%H%x00%h%x00%s%x00%cI%x1e',
     `${remoteRef}..${headSha}`,
-   ])
+   ]))
    if(logRes.code===0)recentCommits=parseCommitLog(logRes.stdout)
   }
  }else{
@@ -679,14 +719,14 @@ async function inspectRepoForPush(
   if(aheadRes.code===0){
    commitsToPush=Number.parseInt(aheadRes.stdout.trim(),10)||0
   }
-  const logRes=await run([
+  const logRes=await run(buildHardenedGitArgs([
    'log',
    '-n',String(MAX_PREVIEW_COMMITS),
    '--format=%H%x00%h%x00%s%x00%cI%x1e',
    headSha,
    '--not',
    '--remotes=origin',
-  ])
+  ]))
   if(logRes.code===0)recentCommits=parseCommitLog(logRes.stdout)
  }
 
@@ -824,28 +864,41 @@ export async function executeGitCommit(
   }
 
   const changeMap=new Map(inspected.changes.map(c=>[c.path,c]))
+  const stageSeen=new Set<string>()
+  const stagePaths:string[]=[]
+  const addStagePath=(p:string)=>{
+   if(!stageSeen.has(p)){
+    stageSeen.add(p)
+    stagePaths.push(p)
+   }
+  }
   for(const file of files){
    const entry=changeMap.get(file)
    if(!entry){
     throw Error('One or more selected files are not in the current list of changes. Refresh the preview and try again.')
    }
-   if(entry.sensitive||isSensitivePath(file)){
+   if(entry.sensitive||isSensitivePath(file)||(entry.origPath?isSensitivePath(entry.origPath):false)){
     throw Error('Secret-like files cannot be committed from Studio.')
    }
    if(isConflictedStatus(entry.status)){
     throw Error('Resolve merge conflicts before committing.')
    }
+   if(entry.origPath&&entry.status.includes('R')){
+    addStagePath(entry.origPath)
+   }
+   addStagePath(file)
   }
 
   const execGit=deps.execGit||defaultGitRunner
   const env=buildGitEnv(inspected.hasCustomSshCommand)
-  const hooksPath=platform==='win32'?'NUL':'/dev/null'
-  const addArgs=[
-   '-c',`core.hooksPath=${hooksPath}`,
-   '--literal-pathspecs',
-   'add','-A','--',
-   ...files,
-  ]
+  const addArgs=buildHardenedGitArgs(
+   [
+    '--literal-pathspecs',
+    'add','-A','--',
+    ...stagePaths,
+   ],
+   {disableHooks:true,platform},
+  )
   const addRes=await execGit(addArgs,{
    cwd:inspected.canonicalRoot,
    timeoutMs:PUSH_TIMEOUT_MS,
@@ -856,12 +909,14 @@ export async function executeGitCommit(
    throw Error(sanitizeGitError(combined,addRes.timedOut))
   }
 
-  const commitArgs=[
-   '-c',`core.hooksPath=${hooksPath}`,
-   '--literal-pathspecs',
-   'commit','--no-verify','--only','-m',message,'--',
-   ...files,
-  ]
+  const commitArgs=buildHardenedGitArgs(
+   [
+    '--literal-pathspecs',
+    'commit','--no-verify','--only','-m',message,'--',
+    ...stagePaths,
+   ],
+   {disableHooks:true,platform},
+  )
   const commitRes=await execGit(commitArgs,{
    cwd:inspected.canonicalRoot,
    timeoutMs:PUSH_TIMEOUT_MS,
@@ -929,7 +984,8 @@ export async function executeGitPush(
  let pathLock=''
  try{
   const inspected=await inspectRepoForPush(projectPath,deps)
-  pathLock=`path:${(deps.platform||process.platform)==='win32'?inspected.canonicalRoot.toLowerCase():inspected.canonicalRoot}`
+  const platform=deps.platform||process.platform
+  pathLock=`path:${platform==='win32'?inspected.canonicalRoot.toLowerCase():inspected.canonicalRoot}`
   if(locks.has(pathLock)){
    throw Error('A push is already in progress for this repository.')
   }
@@ -958,7 +1014,7 @@ export async function executeGitPush(
 
   const execGit=deps.execGit||defaultGitRunner
   const env=buildGitEnv(inspected.hasCustomSshCommand)
-  const pushArgs=buildPushArgs(inspected.branch,inspected.headSha)
+  const pushArgs=buildPushArgs(inspected.branch,inspected.headSha,platform)
   const pushRes=await execGit(pushArgs,{
    cwd:inspected.canonicalRoot,
    timeoutMs:PUSH_TIMEOUT_MS,

@@ -7,6 +7,7 @@ import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {
  buildGitEnv,
+ buildHardenedGitArgs,
  buildPushArgs,
  canonicalPathsEqual,
  defaultGitRunner,
@@ -28,6 +29,12 @@ import {
 
 const SHA_A='a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0'
 const SHA_B='f0e1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d'
+const HARDENED_PREFIX=['-c','core.fsmonitor=false','-c','core.pager=cat','-c','diff.external=']
+const HARDENED_KEY=HARDENED_PREFIX.join(' ')
+const HOOKS_POSIX=`${HARDENED_KEY} -c core.hooksPath=/dev/null`
+const HOOKS_WIN32=`${HARDENED_KEY} -c core.hooksPath=NUL`
+const STATUS_KEY=`${HARDENED_KEY} status --porcelain=v1 -z --untracked-files=all`
+const LOG_KEY=`${HARDENED_KEY} log -n 10`
 
 function runRealGit(cwd:string,args:string[]):Promise<string>{
  return new Promise((resolve,reject)=>{
@@ -71,10 +78,10 @@ function baseHandlers(overrides:Record<string,GitRunResult|((args:string[])=>Git
   'config --get-all remote.origin.url':{stdout:'https://github.com/octocat/hello-world.git\n',stderr:'',code:0},
   'symbolic-ref --quiet --short HEAD':{stdout:'main\n',stderr:'',code:0},
   'rev-parse --verify --quiet HEAD^{commit}':{stdout:`${SHA_A}\n`,stderr:'',code:0},
-  'status --porcelain=v1 -z --untracked-files=all':{stdout:'',stderr:'',code:0},
+  [STATUS_KEY]:{stdout:'',stderr:'',code:0},
   'rev-parse --verify --quiet refs/remotes/origin/main^{commit}':{stdout:'',stderr:'',code:1},
   'rev-list --count':{stdout:'1\n',stderr:'',code:0},
-  'log -n 10':{stdout:`${SHA_A}\x00a1b2c3d\x00Initial commit\x002026-12-19T10:00:00Z\x1e`,stderr:'',code:0},
+  [LOG_KEY]:{stdout:`${SHA_A}\x00a1b2c3d\x00Initial commit\x002026-12-19T10:00:00Z\x1e`,stderr:'',code:0},
   'config --get core.sshCommand':{stdout:'',stderr:'',code:1},
   ...overrides,
  }
@@ -153,9 +160,31 @@ test('validateBranchName, validateSha, canonicalPathsEqual, and buildPushArgs en
  assert.equal(canonicalPathsEqual('/repo/sub','/repo','darwin'),false)
  assert.equal(canonicalPathsEqual('C:\\Repo\\','c:\\repo','win32'),true)
 
- const args=buildPushArgs('feat/test',SHA_A)
+ assert.deepEqual(buildHardenedGitArgs(['status']),[
+  ...HARDENED_PREFIX,
+  'status',
+ ])
+ assert.deepEqual(buildHardenedGitArgs(['push'],{disableHooks:true,platform:'win32'}),[
+  ...HARDENED_PREFIX,
+  '-c','core.hooksPath=NUL',
+  'push',
+ ])
+
+ const args=buildPushArgs('feat/test',SHA_A,'darwin')
  assert.deepEqual(args,[
+  ...HARDENED_PREFIX,
   '-c','core.hooksPath=/dev/null',
+  'push',
+  '--no-verify',
+  '--no-follow-tags',
+  '--porcelain',
+  '--',
+  'origin',
+  `${SHA_A}:refs/heads/feat/test`,
+ ])
+ assert.deepEqual(buildPushArgs('feat/test',SHA_A,'win32'),[
+  ...HARDENED_PREFIX,
+  '-c','core.hooksPath=NUL',
   'push',
   '--no-verify',
   '--no-follow-tags',
@@ -225,7 +254,7 @@ test('executeGitPush classifies errors split across stderr and stdout without le
  ]
  for(const [stderr,stdout,expected] of cases){
   const mock=makeMockGit(baseHandlers({
-   '-c core.hooksPath=/dev/null push':{stdout,stderr,code:1},
+   [`${HOOKS_POSIX} push`]:{stdout,stderr,code:1},
   }))
   await assert.rejects(
    ()=>executeGitPush(
@@ -336,7 +365,7 @@ test('preview and push guards reject non-root, multiple push URLs, mirror, detac
 
  // Mock push succeeds with pinned refspec and sanitized commit URL
  const mock=makeMockGit(baseHandlers({
-  '-c core.hooksPath=/dev/null push':{stdout:`*\t${SHA_A}:refs/heads/main\t[new branch]\n`,stderr:'',code:0},
+  [`${HOOKS_POSIX} push`]:{stdout:`*\t${SHA_A}:refs/heads/main\t[new branch]\n`,stderr:'',code:0},
  }))
  const res=await executeGitPush(
   {project:'p1',expectedRepo:'octocat/hello-world',expectedBranch:'main',expectedSha:SHA_A,confirmed:true},
@@ -346,19 +375,51 @@ test('preview and push guards reject non-root, multiple push URLs, mirror, detac
  assert.equal(res.status,'created')
  assert.equal(res.commitUrl,`https://github.com/octocat/hello-world/commit/${SHA_A}`)
  const pushCall=mock.calls.find(c=>c.includes('push'))
- assert.deepEqual(pushCall,buildPushArgs('main',SHA_A))
+ assert.deepEqual(pushCall,buildPushArgs('main',SHA_A,'darwin'))
+ const statusCall=mock.calls.find(c=>c.includes('status'))
+ assert.deepEqual(statusCall?.slice(0,HARDENED_PREFIX.length),HARDENED_PREFIX)
+ const logCall=mock.calls.find(c=>c.includes('log'))
+ assert.deepEqual(logCall?.slice(0,HARDENED_PREFIX.length),HARDENED_PREFIX)
+
+ const winPushMock=makeMockGit(baseHandlers({
+  [`${HOOKS_WIN32} push`]:{stdout:`*\t${SHA_A}:refs/heads/main\t[new branch]\n`,stderr:'',code:0},
+ }))
+ await executeGitPush(
+  {project:'p1',expectedRepo:'octocat/hello-world',expectedBranch:'main',expectedSha:SHA_A,confirmed:true},
+  '/repo',
+  {...mockFs,platform:'win32',execGit:winPushMock.runner,locks:new Set()},
+ )
+ assert.deepEqual(winPushMock.calls.find(c=>c.includes('push')),buildPushArgs('main',SHA_A,'win32'))
 })
 
 test('preview lists changes, flags sensitive paths, truncates at 300, and updates blockedReason',async()=>{
- const sensitive=['.env','sub/.env.local','.env.production','cert.pem','private.key','store.p12','cert.pfx','id_rsa','id_rsa.pub','id_ed25519','id_ed25519.pub','app.keystore','credentials.json','credentials-prod.json','secrets.yaml','.npmrc','.netrc','.pypirc','a\\b\\.env']
+ const sensitive=[
+  '.env','sub/.env.local','.env.production','.env/foo.txt','sub/.ENV.LOCAL/bar','sub/.ENV.PRODUCTION',
+  '.envrc','sub/.ENVRC','.git-credentials','home/.GIT-CREDENTIALS',
+  '.ssh/config','home/.SSH/authorized_keys','.ssh/.env.example',
+  '.aws/credentials','users/me/.AWS/config','a\\b\\.aws\\credentials',
+  '.gnupg/pubring.kbx','dir/.GNUPG/trustdb.gpg',
+  '.docker/config.json','home/dev/.DOCKER/Config.JSON','./.docker/./config.json',
+  '.kube/config','home/dev/.KUBE/Config',
+  'secrets/prod.json','app/SECRETS/db.yml','secrets/',
+  'cert.pem','certs/server.PEM','private.key','certs/app.KEY','store.p12','certs/store.P12','cert.pfx','certs/cert.PFX',
+  'id_rsa','keys/ID_RSA.PUB','id_ed25519','id_ed25519.pub','keys/ID_ED25519_work',
+  'app.keystore','credentials.json','credentials-prod.json','secrets.yaml',
+  '.npmrc','sub/.NPMRC','.netrc','sub/.NETRC','.pypirc','sub/.PYPIRC','a\\b\\.env',
+ ]
  for(const p of sensitive)assert.equal(isSensitivePath(p),true,p)
- const safe=['.env.example','.env.sample','.env.template','src/index.ts','README.md','credentials.ts','mysecrets.json','key.txt']
+ const safe=[
+  '.env.example','sub/.ENV.EXAMPLE','.env.sample','sub/.env.sample','.env.template',
+  'keyboard.ts','src/components/keyboard.ts',
+  'docker/config.json','kube/config','.docker/Dockerfile','.kube/cache/item',
+  'my-secrets/notes.md','src/index.ts','README.md','credentials.ts','mysecrets.json','key.txt',
+ ]
  for(const p of safe)assert.equal(isSensitivePath(p),false,p)
 
  const preview=await previewGitPush('p1','/repo',{
   ...mockFs,
   execGit:makeMockGit(baseHandlers({
-   'status --porcelain=v1 -z --untracked-files=all':{
+   [STATUS_KEY]:{
     stdout:'M  src/app.ts\0?? .env\0?? .env.example\0R  safe.txt\0.env.prod\0',
     stderr:'',
     code:0,
@@ -371,7 +432,7 @@ test('preview lists changes, flags sensitive paths, truncates at 300, and update
   {path:'src/app.ts',status:'M',sensitive:false},
   {path:'.env',status:'??',sensitive:true},
   {path:'.env.example',status:'??',sensitive:false},
-  {path:'safe.txt',status:'R',sensitive:true},
+  {path:'safe.txt',origPath:'.env.prod',status:'R',sensitive:true},
  ])
  assert.equal(preview.changesTruncated,false)
  assert.equal(preview.canPush,false)
@@ -392,7 +453,7 @@ test('preview lists changes, flags sensitive paths, truncates at 300, and update
  const truncated=await previewGitPush('p1','/repo',{
   ...mockFs,
   execGit:makeMockGit(baseHandlers({
-   'status --porcelain=v1 -z --untracked-files=all':{stdout:many,stderr:'',code:0},
+   [STATUS_KEY]:{stdout:many,stderr:'',code:0},
   })).runner,
  })
  assert.equal(truncated.uncommitted.total,305)
@@ -417,7 +478,7 @@ test('executeGitCommit validates inputs, guards, and commits only selected files
  ]
  for(const [req,pattern,extra] of rejectCases){
   const mock=makeMockGit(baseHandlers({
-   'status --porcelain=v1 -z --untracked-files=all':{stdout:status,stderr:'',code:0},
+   [STATUS_KEY]:{stdout:status,stderr:'',code:0},
   }))
   await assert.rejects(
    ()=>executeGitCommit(req,'/repo',{...mockFs,execGit:mock.runner,locks:new Set<string>(),...extra}),
@@ -427,9 +488,9 @@ test('executeGitCommit validates inputs, guards, and commits only selected files
  }
 
  const mock=makeMockGit(baseHandlers({
-  'status --porcelain=v1 -z --untracked-files=all':{stdout:'M  src/a.ts\0?? src/b.ts\0?? .env\0',stderr:'',code:0},
-  '-c core.hooksPath=/dev/null --literal-pathspecs add':{stdout:'',stderr:'',code:0},
-  '-c core.hooksPath=/dev/null --literal-pathspecs commit':{stdout:'',stderr:'',code:0},
+  [STATUS_KEY]:{stdout:'M  src/a.ts\0?? src/b.ts\0?? .env\0',stderr:'',code:0},
+  [`${HOOKS_POSIX} --literal-pathspecs add`]:{stdout:'',stderr:'',code:0},
+  [`${HOOKS_POSIX} --literal-pathspecs commit`]:{stdout:'',stderr:'',code:0},
   'rev-parse HEAD':{stdout:`${SHA_B}\n`,stderr:'',code:0},
  }))
  const res=await executeGitCommit(
@@ -448,12 +509,14 @@ test('executeGitCommit validates inputs, guards, and commits only selected files
  const revIdx=mock.calls.findIndex(c=>c.join(' ')==='rev-parse HEAD')
  assert.ok(addIdx>=0&&commitIdx>addIdx&&revIdx>commitIdx)
  assert.deepEqual(mock.calls[addIdx],[
+  ...HARDENED_PREFIX,
   '-c','core.hooksPath=/dev/null',
   '--literal-pathspecs',
   'add','-A','--',
   'src/a.ts','src/b.ts',
  ])
  assert.deepEqual(mock.calls[commitIdx],[
+  ...HARDENED_PREFIX,
   '-c','core.hooksPath=/dev/null',
   '--literal-pathspecs',
   'commit','--no-verify','--only','-m','feat: add\nthings','--',
@@ -462,9 +525,9 @@ test('executeGitCommit validates inputs, guards, and commits only selected files
  assert.equal(mock.calls.some(c=>c.includes('push')),false)
 
  const winMock=makeMockGit(baseHandlers({
-  'status --porcelain=v1 -z --untracked-files=all':{stdout:'M  src/a.ts\0',stderr:'',code:0},
-  '-c core.hooksPath=NUL --literal-pathspecs add':{stdout:'',stderr:'',code:0},
-  '-c core.hooksPath=NUL --literal-pathspecs commit':{stdout:'',stderr:'',code:0},
+  [STATUS_KEY]:{stdout:'M  src/a.ts\0',stderr:'',code:0},
+  [`${HOOKS_WIN32} --literal-pathspecs add`]:{stdout:'',stderr:'',code:0},
+  [`${HOOKS_WIN32} --literal-pathspecs commit`]:{stdout:'',stderr:'',code:0},
   'rev-parse HEAD':{stdout:`${SHA_B}\n`,stderr:'',code:0},
  }))
  await executeGitCommit(
@@ -472,13 +535,13 @@ test('executeGitCommit validates inputs, guards, and commits only selected files
   '/repo',
   {...mockFs,platform:'win32',execGit:winMock.runner,locks:new Set()},
  )
- assert.ok(winMock.calls.some(c=>c[1]==='core.hooksPath=NUL'&&c.includes('add')))
- assert.ok(winMock.calls.some(c=>c[1]==='core.hooksPath=NUL'&&c.includes('commit')))
+ assert.ok(winMock.calls.some(c=>c.slice(0,8).join(' ')===HOOKS_WIN32&&c.includes('add')))
+ assert.ok(winMock.calls.some(c=>c.slice(0,8).join(' ')===HOOKS_WIN32&&c.includes('commit')))
 
  const failMock=makeMockGit(baseHandlers({
-  'status --porcelain=v1 -z --untracked-files=all':{stdout:'M  src/a.ts\0',stderr:'',code:0},
-  '-c core.hooksPath=/dev/null --literal-pathspecs add':{stdout:'',stderr:'',code:0},
-  '-c core.hooksPath=/dev/null --literal-pathspecs commit':{
+  [STATUS_KEY]:{stdout:'M  src/a.ts\0',stderr:'',code:0},
+  [`${HOOKS_POSIX} --literal-pathspecs add`]:{stdout:'',stderr:'',code:0},
+  [`${HOOKS_POSIX} --literal-pathspecs commit`]:{
    stdout:'',
    stderr:'fatal: could not commit /Users/dev/secret/repo with ghp_secretToken123456',
    code:1,
@@ -497,6 +560,96 @@ test('executeGitCommit validates inputs, guards, and commits only selected files
    return true
   },
  )
+})
+
+test('executeGitCommit stages both rename paths and enforces sensitive check on origPath',async()=>{
+ const status=[
+  'R  src/new.ts\0src/old.ts\0',
+  'R  src/safe.txt\0.ssh/config\0',
+  'R  secrets/out.txt\0src/in.txt\0',
+  'C  src/copy.ts\0src/orig.ts\0',
+  'C  src/copy-safe.ts\0.env\0',
+ ].join('')
+
+ const mock=makeMockGit(baseHandlers({
+  [STATUS_KEY]:{stdout:status,stderr:'',code:0},
+  [`${HOOKS_POSIX} --literal-pathspecs add`]:{stdout:'',stderr:'',code:0},
+  [`${HOOKS_POSIX} --literal-pathspecs commit`]:{stdout:'',stderr:'',code:0},
+  'rev-parse HEAD':{stdout:`${SHA_B}\n`,stderr:'',code:0},
+ }))
+ const res=await executeGitCommit(
+  {project:'p1',message:'rename file',files:['src/new.ts'],expectedSha:SHA_A,confirmed:true},
+  '/repo',
+  {...mockFs,execGit:mock.runner,locks:new Set()},
+ )
+ assert.equal(res.summary,`Committed 1 file as ${SHA_B.slice(0,7)}.`)
+ assert.deepEqual(mock.calls.find(c=>c.includes('add')),[
+  ...HARDENED_PREFIX,
+  '-c','core.hooksPath=/dev/null',
+  '--literal-pathspecs',
+  'add','-A','--',
+  'src/old.ts','src/new.ts',
+ ])
+ assert.deepEqual(mock.calls.find(c=>c.includes('commit')),[
+  ...HARDENED_PREFIX,
+  '-c','core.hooksPath=/dev/null',
+  '--literal-pathspecs',
+  'commit','--no-verify','--only','-m','rename file','--',
+  'src/old.ts','src/new.ts',
+ ])
+
+ const copyMock=makeMockGit(baseHandlers({
+  [STATUS_KEY]:{stdout:status,stderr:'',code:0},
+  [`${HOOKS_POSIX} --literal-pathspecs add`]:{stdout:'',stderr:'',code:0},
+  [`${HOOKS_POSIX} --literal-pathspecs commit`]:{stdout:'',stderr:'',code:0},
+  'rev-parse HEAD':{stdout:`${SHA_B}\n`,stderr:'',code:0},
+ }))
+ await executeGitCommit(
+  {project:'p1',message:'copy file',files:['src/copy.ts'],expectedSha:SHA_A,confirmed:true},
+  '/repo',
+  {...mockFs,execGit:copyMock.runner,locks:new Set()},
+ )
+ assert.deepEqual(copyMock.calls.find(c=>c.includes('add')),[
+  ...HARDENED_PREFIX,
+  '-c','core.hooksPath=/dev/null',
+  '--literal-pathspecs',
+  'add','-A','--',
+  'src/copy.ts',
+ ])
+
+ const dupMock=makeMockGit(baseHandlers({
+  [STATUS_KEY]:{stdout:'R  src/new.ts\0src/old.ts\0?? src/old.ts\0',stderr:'',code:0},
+  [`${HOOKS_POSIX} --literal-pathspecs add`]:{stdout:'',stderr:'',code:0},
+  [`${HOOKS_POSIX} --literal-pathspecs commit`]:{stdout:'',stderr:'',code:0},
+  'rev-parse HEAD':{stdout:`${SHA_B}\n`,stderr:'',code:0},
+ }))
+ await executeGitCommit(
+  {project:'p1',message:'rename with recreated old',files:['src/new.ts','src/old.ts'],expectedSha:SHA_A,confirmed:true},
+  '/repo',
+  {...mockFs,execGit:dupMock.runner,locks:new Set()},
+ )
+ assert.deepEqual(dupMock.calls.find(c=>c.includes('add')),[
+  ...HARDENED_PREFIX,
+  '-c','core.hooksPath=/dev/null',
+  '--literal-pathspecs',
+  'add','-A','--',
+  'src/old.ts','src/new.ts',
+ ])
+
+ for(const blocked of ['src/safe.txt','secrets/out.txt','src/copy-safe.ts']){
+  const blockedMock=makeMockGit(baseHandlers({
+   [STATUS_KEY]:{stdout:status,stderr:'',code:0},
+  }))
+  await assert.rejects(
+   ()=>executeGitCommit(
+    {project:'p1',message:'blocked',files:[blocked],expectedSha:SHA_A,confirmed:true},
+    '/repo',
+    {...mockFs,execGit:blockedMock.runner,locks:new Set()},
+   ),
+   /Secret-like/i,
+  )
+  assert.equal(blockedMock.calls.some(c=>c.includes('add')||c.includes('commit')),false)
+ }
 })
 
 test('end-to-end local git fake transport pushes only committed HEAD and rejects non-fast-forward',async()=>{

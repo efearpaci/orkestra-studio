@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, extname, posix } from 'node:path';
 import { compare, type Frame } from './changes';
+import { redactSecrets } from './redact';
 
 export type ValidationState = 'passed' | 'partial' | 'skipped' | 'failed' | 'escalated';
 
@@ -116,8 +117,7 @@ const MODULE_AMBIGUITY_RE =
   /Cannot use import statement outside a module|Unexpected token ['"]export['"]|Cannot use ['"]import\.meta['"] outside a module|await is only valid in async functions|top-level await/i;
 
 function sanitizeText(raw: string, maxLen: number): string {
-  const redacted = raw
-    .replace(/(?:sk-|ghp_|github_pat_|AIza)[\w-]{15,}/g, '[redacted]')
+  const redacted = redactSecrets(raw)
     .replace(/((?:api[_-]?key|password|token|secret|authorization)\s*[:=]\s*)[^\n]+/gi, '$1[redacted]')
     .replace(/[\x00-\x1f\x7f]+/g, ' ')
     .replace(/\s+/g, ' ')

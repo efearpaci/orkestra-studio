@@ -6,6 +6,7 @@ import {homedir} from 'node:os'
 import {join} from 'node:path'
 import {capture,compare,type Frame} from './changes'
 import {parseHelium} from './history'
+import {redactSecrets} from './redact'
 import {
  MIN_REPAIR_TIME_MS,
  TOTAL_VALIDATION_TIMEOUT_MS,
@@ -18,7 +19,13 @@ import type {Run,Usage} from './types'
 export const helium=join(homedir(),windows?'.local/bin/helium.mjs':'.local/bin/helium'), opus=join(homedir(),'.agents/skills/orkestra/opus-worker')
 export const logDir=join(homedir(),'.claude/helium/runs')
 export const empty=():Usage=>({input:0,output:0,thinking:0,cached:0,total:0})
-export const clean=(s:string)=>s.replace(/(?:sk-|ghp_|github_pat_|AIza)[\w-]{15,}/g,'[redacted]').replace(/((?:api[_-]?key|password|token|secret|authorization)\s*[:=]\s*)[^\n]+/gi,'$1[redacted]')
+export const clean=(s:string)=>redactSecrets(s).replace(/((?:api[_-]?key|password|token|secret|authorization)\s*[:=]\s*)[^\n]+/gi,'$1[redacted]')
+export function parseOpusUsage(u:Record<string,any>):Usage{
+ const cached=u.cache_read_input_tokens||0
+ const input=(u.input_tokens||0)+(u.cache_creation_input_tokens||0)
+ const output=u.output_tokens||0
+ return {input,output,thinking:u.output_tokens_details?.thinking_tokens||0,cached,total:input+output}
+}
 export const active=new Map<string,{cancel:()=>void}>()
 export type ExecuteOptions={
  spawn?:typeof spawn;
@@ -232,8 +239,7 @@ export async function execute(r:Run,dir:string,notify:()=>void,options?:ExecuteO
    const lines=initial.stdout.trim().split('\n')
    const info=JSON.parse(lines.pop()||'{}'),u=info.usage
    if(!u||info.model!=='claude-opus-5-5')throw Error('Cannot verify Opus result')
-   const cached=u.cache_read_input_tokens||0,input=(u.input_tokens||0)+(u.cache_creation_input_tokens||0)+cached
-   r.usage={input,output:u.output_tokens,thinking:u.output_tokens_details?.thinking_tokens||0,cached,total:input+u.output_tokens}
+   r.usage=parseOpusUsage(u)
    r.report=clean(lines.join('\n'))
    pushPhaseEvent('Claude Code returned a verified model result')
   }

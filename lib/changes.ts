@@ -4,6 +4,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { TextDecoder } from 'node:util';
 import { createTwoFilesPatch } from 'diff';
+import { redactSecrets } from './redact';
 import type { Run } from './types';
 
 export type Frame = {
@@ -267,6 +268,14 @@ function redactTokens(text: string): { text: string; count: number } {
     count++;
     return `${prefix}[REDACTED]`;
   });
+
+  const next = redactSecrets(out);
+  if (next !== out) {
+    const prevMarkers = out.split('[redacted]').length - 1;
+    const nextMarkers = next.split('[redacted]').length - 1;
+    count += Math.max(1, nextMarkers - prevMarkers);
+    out = next.replace(/\[redacted\]/g, '[REDACTED]');
+  }
 
   return { text: out, count };
 }
