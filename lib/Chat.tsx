@@ -14,6 +14,7 @@ import {
  type Dispatch,
  type DragEvent as ReactDragEvent,
  type KeyboardEvent as ReactKeyboardEvent,
+ type MouseEvent as ReactMouseEvent,
  type SetStateAction,
 } from 'react'
 import {
@@ -97,6 +98,7 @@ import {
  QUEUED_PAUSED_BADGE,
 } from './messageQueue'
 import {DeviceFolderDialog} from './DeviceFolderPicker'
+import {ContextUsagePopover,ContextUsageRing,computeContextUsage,type ContextUsageInput} from './ContextUsage'
 import {isPausedConfig} from './LiveRoster'
 import {createRefreshThrottle,type RefreshThrottle} from './refreshThrottle'
 import {
@@ -127,7 +129,7 @@ const MAX_DRAFT_LEN=12000
 
 type DispatchProposal={name:string;brief:string;mode:'plan'|'edit';effort:'medium'|'high'|'xhigh'}
 type SessionWithProposal=Session&{proposal?:DispatchProposal;proposalMessageId?:string}
-type PopoverKind=''|'plus'|'project'|'model'|'access'
+type PopoverKind=''|'plus'|'project'|'model'|'access'|'context'
 type PendingImage={key:string;file:File;name:string;mime:string;size:number;previewUrl:string}
 
 export type SessionGroup={project:string;label:string;sessions:SessionInfo[];latest:number}
@@ -1675,6 +1677,7 @@ export default function Chat({
  const projectBtnRef=useRef<HTMLButtonElement>(null)
  const modelBtnRef=useRef<HTMLButtonElement>(null)
  const accessBtnRef=useRef<HTMLButtonElement>(null)
+ const contextBtnRef=useRef<HTMLButtonElement>(null)
  const headMenuWrapRef=useRef<HTMLDivElement>(null)
  const headMenuBtnRef=useRef<HTMLButtonElement>(null)
  const composingRef=useRef(false)
@@ -1884,7 +1887,9 @@ export default function Chat({
       ?projectBtnRef
       :activeKind==='model'
        ?modelBtnRef
-       :accessBtnRef
+       :activeKind==='context'
+        ?contextBtnRef
+        :accessBtnRef
     ref.current?.focus()
    }
   }
@@ -2290,7 +2295,9 @@ export default function Chat({
      ?projectBtnRef.current
      :openPop==='model'
       ?modelBtnRef.current
-      :accessBtnRef.current
+      :openPop==='context'
+       ?contextBtnRef.current
+       :accessBtnRef.current
    if(!pop||!trigger||window.innerWidth<=640){
     setPopStyle(undefined)
     return
@@ -2302,12 +2309,17 @@ export default function Chat({
    const spaceBelow=Math.max(0,window.innerHeight-tr.bottom-margin-gap)
    const borderY=Math.max(0,pop.offsetHeight-pop.clientHeight)
    const naturalH=pop.scrollHeight+borderY
-   const openUp=spaceAbove>=Math.min(naturalH,320)||spaceAbove>=spaceBelow
+   const openUp=openPop==='context'
+    ?(spaceAbove>=Math.min(naturalH,240)||spaceAbove>=spaceBelow)
+    :(spaceAbove>=Math.min(naturalH,320)||spaceAbove>=spaceBelow)
    const available=openUp?spaceAbove:spaceBelow
    const maxHeight=Math.max(0,Math.min(440,Math.floor(available)))
    const maxW=Math.max(0,window.innerWidth-margin*2)
-   const measuredW=Math.min(Math.max(pop.offsetWidth,236),320,maxW)
-   const left=Math.max(margin,Math.min(tr.left,window.innerWidth-margin-measuredW))
+   const measuredW=openPop==='context'
+    ?Math.min(Math.max(pop.offsetWidth,268),308,maxW)
+    :Math.min(Math.max(pop.offsetWidth,236),320,maxW)
+   const preferredLeft=openPop==='context'?tr.right-measuredW:tr.left
+   const left=Math.max(margin,Math.min(preferredLeft,window.innerWidth-margin-measuredW))
    const next:CSSProperties=openUp
     ?{
      position:'fixed',
@@ -3213,6 +3225,32 @@ export default function Chat({
    :status==='running'
     ?'Add a message…'
     :'Message…'
+  const contextProjectName=isHome
+   ?selectedHomeProject?.name
+   :(s.projects.find(p=>p.id===headerData?.project)?.name
+    ||(home.extraProject&&home.extraProject.id===headerData?.project?home.extraProject.name:undefined))
+  const contextInput:ContextUsageInput={
+   mode:isHome?'home':'session',
+   usage:isHome?undefined:(activeSession?.usage||headerData?.usage),
+   provider:isHome
+    ?(isTeamHome?teamAvailability.pmMeta.provider:(resolvedHome.singleProvider||homeManager?.provider))
+    :headerData?.provider,
+   modelLabel:modelButtonText,
+   access:activeAccess,
+   isTeam:isTeamActive,
+   messageCount:isHome?undefined:(activeSession?.messages.length??info?.count),
+   queuedCount:isHome?undefined:queuedMessages.length,
+   draftText:composerValue,
+   pendingImageCount:pendingImages.length,
+   projectName:contextProjectName,
+  }
+  const contextSummary=computeContextUsage(contextInput)
+  const handleToolbarGapClick=(e:ReactMouseEvent<HTMLDivElement>)=>{
+   const target=e.target
+   if(!(target instanceof Element))return
+   if(target.closest('button,a,input,select,textarea,label,[role="dialog"],[role="menu"],.composer-popover,.composer-ctrl-wrap'))return
+   togglePop('context')
+  }
 
   return <>
    {activeError&&<div className="composer-guidance composer-guidance-err" role="alert">
@@ -3396,7 +3434,7 @@ export default function Chat({
      onConfigure={()=>{setOpenPop('model');modelBtnRef.current?.focus()}}
     />}
 
-    <div className="composer-bar" ref={controlsRef}>
+    <div className="composer-bar" ref={controlsRef} onClick={handleToolbarGapClick} data-context-gap="true">
      <div className="composer-controls">
       {/* + Menu (handoff & /dispatch shortcut) */}
       <div className="composer-ctrl-wrap">
@@ -3685,6 +3723,24 @@ export default function Chat({
        <Square size={12}/>
        <span>{isStopping?'Stopping…':'Stop'}</span>
       </button>}
+      <div className="composer-ctrl-wrap composer-context-wrap">
+       <ContextUsageRing
+        summary={contextSummary}
+        open={openPop==='context'}
+        buttonRef={contextBtnRef}
+        mode={isHome?'home':'session'}
+        onClick={()=>togglePop('context')}
+       />
+       {openPop==='context'&&<div
+        ref={popRef}
+        style={popStyle}
+        className="composer-popover composer-popover-context"
+        role="dialog"
+        aria-label="Context usage"
+       >
+        <ContextUsagePopover input={contextInput} summary={contextSummary}/>
+       </div>}
+      </div>
       <button
        type="button"
        className="composer-send"
