@@ -7,9 +7,10 @@ import {fileURLToPath} from 'node:url'
 import {homedir} from 'node:os'
 import {constants as fsConstants} from 'node:fs'
 import {access,realpath,mkdir,open,rm} from 'node:fs/promises'
+import {createHash} from 'node:crypto'
 import {execFile} from 'node:child_process'
 import {promisify} from 'node:util'
-import {connect} from './lib/database'
+import {connect,MAX_RUN_CACHE,buildSnapshot,createRunLru,summarizeRun} from './lib/database'
 import {active,execute,empty,clean,helium,opus,logDir} from './lib/runner'
 import {scanHelium,externalDirectory} from './lib/history'
 import {managers,providerAvailability,validChoice,newSession,turn,info,running,injectIntoSession,PreClaimError,type Live,type TurnAttachments,type TurnOutcome} from './lib/manager'
@@ -41,7 +42,7 @@ await mkdir(temp,{recursive:true,mode:0o700}); await mkdir(sandbox,{recursive:tr
 const app=next({dev:process.env.STUDIO_DEV==='1',hostname:host,port})
 await app.prepare()
 const handler=app.getRequestHandler()
-const {state,db,save,remove}=await connect(join(root,'postgres'))
+const {state,db,save,remove,getRun}=await connect(join(root,'postgres'))
 const serverDir=dirname(fileURLToPath(import.meta.url))
 let closing=false
 const engine=createEngineStudio({
@@ -55,18 +56,54 @@ const picker=createFolderPicker({disabled:testing})
 const ws=new WebSocketServer({noServer:true,maxPayload:512})
 const uid=()=>crypto.randomUUID()
 const wait=(r:Pick<Run,'status'>)=>r.status==='queued'||r.status==='running'
+const activeFullRuns=new Map<string,Run>()
+const runLru=createRunLru(MAX_RUN_CACHE)
+const externalHashes=new Map<string,string>()
+const runHash=(r:Run)=>createHash('sha256').update(JSON.stringify(r)).digest('hex').slice(0,16)
+function syncRunSummary(r:Run){
+ const summary=summarizeRun(r)
+ const idx=state.runs.findIndex(x=>x.id===r.id)
+ if(idx>=0)state.runs[idx]=summary
+ else state.runs.push(summary)
+}
+async function saveRun(r:Run){
+ await save('runs',r)
+ if(runLru.has(r.id))runLru.set(r.id,r)
+ if(r.source==='external')externalHashes.set(r.id,runHash(r))
+ syncRunSummary(r)
+}
+function finalizeRun(r:Run){
+ activeFullRuns.delete(r.id)
+ runLru.set(r.id,r)
+ syncRunSummary(r)
+}
+async function loadRun(id:string):Promise<Run|undefined>{
+ const live=activeFullRuns.get(id)
+ if(live)return live
+ const cached=runLru.get(id)
+ if(cached)return cached
+ if(!state.runs.some(r=>r.id===id))return undefined
+ const loaded=await getRun(id)
+ if(!loaded)return undefined
+ if(!wait(loaded))runLru.set(id,loaded)
+ return loaded
+}
 if(!state.projects.length){
  const p={id:uid(),name:'Playground',path:sandbox};await save('projects',p);state.projects.push(p)
 }
-for(const r of state.runs)if(r.source==='studio'&&wait(r)){
+for(const summary of state.runs)if(summary.source==='studio'&&wait(summary)){
+ const r=await getRun(summary.id)
+ if(!r)continue
  if(r.model==='helium'){
   const jobId=await engine.resolveExistingJob(r)
   if(jobId){
-   if(r.status==='queued'){r.status='running';await save('runs',r)}
+   if(r.status==='queued'){r.status='running';await saveRun(r)}
+   else syncRunSummary(r)
+   activeFullRuns.set(r.id,r)
    continue
   }
  }
- r.status='interrupted';r.warn='Studio restarted. Inspect the work folder before retrying.';r.end=Date.now();await save('runs',r)
+ r.status='interrupted';r.warn='Studio restarted. Inspect the work folder before retrying.';r.end=Date.now();await saveRun(r)
 }
 for(const s of state.sessions){
  if(s.status==='running'){
@@ -87,38 +124,8 @@ const flushingSessions=new Set<string>()
 const lastTurnOutcome=new Map<string,TurnOutcome>()
 const projectGitLocks=createProjectLocks()
 const GIT_OP_LOCK_ERROR='Git operation in progress for this project. Wait for it to finish and try again.'
-const SECRET_ACTIVITY_RE=/(?:sk-|gh[pousr]_|github_pat_|glpat-|aiza|xox[baprs]-|akia|asia|hf_|npm_|eyj|\bbearer\b|\bbasic\b|\.env\b|\.\.|[0-9a-f]{16,})/i
-const SAFE_ACTIVITY_PATTERNS:readonly RegExp[]=[
- /^Worker starting$/,
- /^Claude Code returned a verified model result$/,
- /^init (?:helium|opus) (?:low|medium|high|xhigh) (?:plan|edit)$/,
- /^(?:error|tool|thinking)$/,
- /^[a-zA-Z][a-zA-Z0-9_.-]{0,40} [a-z_]{1,20}$/,
- /^response [a-z_]{1,20}(?: \(\d{1,12} tok\))?$/,
- /^result [a-z_]{1,20}(?: \(\d{1,9}(?:\.\d{1,3})?s\))?(?: \d{1,12} tok)?$/,
- /^(?:Validation|Revalidation) (?:started|escalated)(?: \((?:attempt \d{1,2}|project root changed|token budget|time budget)\))?$/,
- /^(?:Validation|Revalidation) (?:passed|partial|skipped|failed) \((?:\d{1,6} checked|after \d{1,2} correction)\)$/,
- /^Validation failed \(\d{1,6} syntax error\(s\)\); starting correction \d{1,2}\/\d{1,2}$/,
- /^Revalidation [a-z_]{1,20}; escalated after \d{1,2} correction$/,
- /^Correction failed; escalated without retry$/,
-]
-function sanitizeActivity(raw:unknown):string|undefined{
- if(typeof raw!=='string'||/[\x00-\x1f\x7f]/.test(raw))return undefined
- const text=raw.replace(/\s+/g,' ').trim()
- if(!text||text.length>120||SECRET_ACTIVITY_RE.test(text))return undefined
- if(!SAFE_ACTIVITY_PATTERNS.some(re=>re.test(text)))return undefined
- return text
-}
-function recentActivity(events:unknown):string[]{
- if(!Array.isArray(events))return []
- for(let i=events.length-1;i>=0;i--){
-  const safe=sanitizeActivity(events[i])
-  if(safe)return [safe]
- }
- return []
-}
 function snapshot(){
- return {...snap,now:Date.now(),managers:managers(),sessions:state.sessions.map(info).sort((a,b)=>b.updated-a.updated),runs:state.runs.map(({diff,brief,report,events,cwd,...r})=>({...r,events:wait(r)?recentActivity(events):[],report:'',diff:''})).sort((a,b)=>b.start-a.start)}
+ return buildSnapshot(snap,state.sessions,state.runs,info,Date.now(),managers())
 }
 function safeProjectLabel(raw:unknown):string|undefined{
  if(typeof raw!=='string')return undefined
@@ -175,23 +182,29 @@ async function sync(){
    const old=state.runs.find(x=>x.id===r.id)
    if(old&&old.source!=='external')continue
    const mapped=mapExternalRun(r)
-   if(!old||JSON.stringify(old)!==JSON.stringify(mapped)){
-    await save('runs',mapped)
-    const idx=state.runs.findIndex(x=>x.id===mapped.id)
-    if(idx>=0)state.runs[idx]=mapped;else state.runs.push(mapped)
-    changed=true
+   const nextHash=runHash(mapped)
+   const prevHash=externalHashes.get(mapped.id)
+   if(prevHash===nextHash)continue
+   if(!prevHash&&old){
+    const existing=await getRun(mapped.id)
+    if(existing&&runHash(existing)===nextHash){externalHashes.set(mapped.id,nextHash);continue}
    }
+   await saveRun(mapped)
+   changed=true
   }
   for(const r of engineRuns){
    if(hiddenRunIds.has(r.id))continue
    const old=state.runs.find(x=>x.id===r.id)
    if(old&&old.source!=='external')continue
-   if(!old||JSON.stringify(old)!==JSON.stringify(r)){
-    await save('runs',r)
-    const idx=state.runs.findIndex(x=>x.id===r.id)
-    if(idx>=0)state.runs[idx]=r;else state.runs.push(r)
-    changed=true
+   const nextHash=runHash(r)
+   const prevHash=externalHashes.get(r.id)
+   if(prevHash===nextHash)continue
+   if(!prevHash&&old){
+    const existing=await getRun(r.id)
+    if(existing&&runHash(existing)===nextHash){externalHashes.set(r.id,nextHash);continue}
    }
+   await saveRun(r)
+   changed=true
   }
   if(changed)notify()
  }catch(e){console.error('Telemetry unavailable',String(e))}finally{reading=false}
@@ -220,14 +233,14 @@ async function pollEngine(){
  if(pollingEngine||closing)return
  pollingEngine=true
  try{
-  const updates=await engine.pollActive(state.runs)
+  const updates=await engine.pollActive([...activeFullRuns.values()])
   let changed=false
   let terminal=false
   for(const upd of updates){
-   const r=state.runs.find(x=>x.id===upd.runId&&x.source==='studio')
+   const r=activeFullRuns.get(upd.runId)
    if(!r)continue
    if(upd.changed){
-    await save('runs',r)
+    await saveRun(r)
     changed=true
    }
    const task=state.tasks.find(t=>t.runId===r.id)
@@ -241,6 +254,7 @@ async function pollEngine(){
      }
     }
    }
+   if(upd.completed&&!wait(r))finalizeRun(r)
    if(upd.becameTerminal)terminal=true
   }
   if(terminal)void quota()
@@ -253,17 +267,28 @@ function runningCount(){
 function pump(){
  if(state.config.paused||closing){notify();return}
  const taken=new Set(state.runs.filter(r=>r.status==='running'&&r.source==='studio').map(r=>r.project))
- for(const r of state.runs.filter(r=>r.status==='queued').sort((a,b)=>a.start-b.start)){
+ for(const summary of state.runs.filter(r=>r.status==='queued').sort((a,b)=>a.start-b.start)){
   if(runningCount()>=state.config.limit)break
-  if(taken.has(r.project)||projectGitLocks.isHeld(r.project))continue
+  if(taken.has(summary.project)||projectGitLocks.isHeld(summary.project))continue
+  const r=activeFullRuns.get(summary.id)
+  if(!r){
+   void loadRun(summary.id).then(loaded=>{
+    if(!loaded||loaded.status!=='queued')return
+    activeFullRuns.set(loaded.id,loaded)
+    pump()
+   }).catch(e=>console.error('Worker load failed',safeErrorText(e)))
+   continue
+  }
   taken.add(r.project)
   r.status='running';r.start=Date.now();r.lastActivity=r.start;r.events=['Worker starting']
-  void save('runs',r).catch(e=>console.error('Worker start persistence failed',safeErrorText(e)))
+  syncRunSummary(r)
+  void saveRun(r).catch(e=>console.error('Worker start persistence failed',safeErrorText(e)))
   if(r.model==='helium'){
    const cwd=r.cwd||state.projects.find(p=>p.id===r.project)?.path
    if(!cwd){
     r.status='failed';r.end=Date.now();r.lastActivity=r.end;r.report='Project folder unavailable.'
-    void save('runs',r).then(async()=>{
+    void saveRun(r).then(async()=>{
+     finalizeRun(r)
      const task=state.tasks.find(t=>t.runId===r.id)
      if(task&&task.stage==='doing'){task.stage='ready';await save('tasks',task)}
      notify();pump()
@@ -277,15 +302,15 @@ function pump(){
     r.status=engine.wasCancelledBeforeTrack(r.id)?'cancelled':'failed'
     r.end=Date.now();r.lastActivity=r.end
     r.report=clean(e instanceof Error?e.message:String(e)).slice(-4500)
-    await save('runs',r)
+    await saveRun(r);finalizeRun(r)
     const task=state.tasks.find(t=>t.runId===r.id)
     if(task&&task.stage==='doing'){task.stage='ready';await save('tasks',task)}
     notify();pump();void quota()
    }).catch(e=>console.error('Worker persistence failed',String(e)))
    continue
   }
-  void execute(r,temp,notify).then(async()=>{
-   await save('runs',r)
+  void execute(r,temp,()=>{syncRunSummary(r);notify()}).then(async()=>{
+   await saveRun(r);finalizeRun(r)
    const task=state.tasks.find(t=>t.runId===r.id)
    if(task&&task.stage==='doing'){task.stage=r.status==='success'?'done':'ready';await save('tasks',task)}
    notify();pump();void quota()
@@ -646,29 +671,35 @@ async function change(b:any):Promise<any>{
   if(b.taskId)check(task&&task.project===project.id&&!state.runs.some(r=>r.id===task.runId&&wait(r)),'Task already running or project changed.')
   const parent=state.runs.find(r=>r.id===b.parent&&r.source==='studio'&&!wait(r))
   const r:Run={id:uid(),name:field(b.name),project:project.id,model:b.model,effort:b.effort,mode:b.mode,status:'queued',start:Date.now(),end:null,usage:empty(),events:[],files:[],report:'',diff:'',source:'studio',parent:parent?.id,brief:field(b.brief,8000),cwd:project.path,...(verify?{verify:true}:{})}
-  await save('runs',r);state.runs.push(r)
+  await save('runs',r);activeFullRuns.set(r.id,r);state.runs.push(summarizeRun(r))
   if(task){task.runId=r.id;task.stage='doing';await save('tasks',task)}
   pump();return {id:r.id}
  }
  case 'cancel':{
-  const run=state.runs.find(r=>r.id===b.id&&r.source==='studio'&&wait(r))
-  check(run,'Can only stop a Studio job that is still active.')
-  if(run.status==='queued'){run.status='cancelled';run.end=Date.now();run.lastActivity=run.end;await save('runs',run)
+  const summary=state.runs.find(r=>r.id===b.id&&r.source==='studio'&&wait(r))
+  check(summary,'Can only stop a Studio job that is still active.')
+  if(summary.status==='queued'){
+   const run=await loadRun(summary.id)
+   check(run,'Run not found.')
+   run.status='cancelled';run.end=Date.now();run.lastActivity=run.end;await saveRun(run);finalizeRun(run)
    const card=state.tasks.find(t=>t.runId===run.id&&t.stage==='doing')
    if(card){card.stage='ready';card.runId=undefined;await save('tasks',card)}
-  }else if(run.model==='helium'){
-   const res=await engine.cancel(run.id)
+  }else if(summary.model==='helium'){
+   const res=await engine.cancel(summary.id)
    if(res==='missing'){
-    run.status='cancelled';run.end=Date.now();run.lastActivity=run.end
-    run.warn=run.warn||'Engine job folder was not found; stopped tracking in Studio.'
-    await save('runs',run)
-    const card=state.tasks.find(t=>t.runId===run.id&&t.stage==='doing')
+    const run=await loadRun(summary.id)
+    if(run){
+     run.status='cancelled';run.end=Date.now();run.lastActivity=run.end
+     run.warn=run.warn||'Engine job folder was not found; stopped tracking in Studio.'
+     await saveRun(run);finalizeRun(run)
+    }
+    const card=state.tasks.find(t=>t.runId===summary.id&&t.stage==='doing')
     if(card){card.stage='ready';await save('tasks',card)}
     pump()
    }else if(res==='requested'){
     void pollEngine()
    }
-  }else active.get(run.id)?.cancel()
+  }else active.get(summary.id)?.cancel()
   notify();break
  }
  case 'sessionCreate':{
@@ -841,6 +872,9 @@ async function change(b:any):Promise<any>{
   const c={...state.config,pinnedRuns,hiddenRuns}
   await save('config',c);state.config=c
   await remove('runs',run.id)
+  activeFullRuns.delete(run.id)
+  runLru.delete(run.id)
+  externalHashes.delete(run.id)
   const idx=state.runs.findIndex(r=>r.id===run.id)
   if(idx>=0)state.runs.splice(idx,1)
   for(const t of state.tasks)if(t.runId===run.id){t.runId=undefined;await save('tasks',t)}
@@ -1076,7 +1110,7 @@ const server=createServer(async(req,res)=>{
     check(s,'Session not found.')
     res.end(JSON.stringify(publicSession(s)));return
    }
-   const data=id?state.runs.find(r=>r.id===id):snapshot()
+   const data=id?await loadRun(id):snapshot()
    check(data,'Run not found.');res.end(JSON.stringify(data));return
   }
   check(req.method==='POST'&&req.headers.origin===origin&&isJsonContentType(req.headers['content-type']),'Invalid origin or method')

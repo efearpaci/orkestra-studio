@@ -1,4 +1,5 @@
 'use client'
+import {memo} from 'react'
 import ReactMarkdown,{type Components} from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -15,6 +16,6 @@ const components:Components={
  table({children}){return <div className="md-table-wrap"><table>{children}</table></div>},
 }
 
-export function Markdown({text}:{text:string}){
+export const Markdown=memo(function Markdown({text}:{text:string}){
  return <div className="chat-md"><ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>{text}</ReactMarkdown></div>
-}
+})

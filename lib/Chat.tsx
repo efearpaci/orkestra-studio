@@ -1,6 +1,8 @@
 'use client'
 import {Markdown} from './Markdown'
 import {
+ memo,
+ useCallback,
  useEffect,
  useId,
  useLayoutEffect,
@@ -817,11 +819,39 @@ function focusMenuByKey(e:ReactKeyboardEvent<HTMLDivElement>){
  items[next].focus()
 }
 
-type TranscriptBlock=
+const EMPTY_MESSAGES:Message[]=[]
+
+function areAttachmentsEqual(a?:readonly Attachment[],b?:readonly Attachment[]):boolean{
+ if(a===b)return true
+ if(!a||!b||a.length!==b.length)return false
+ for(let i=0;i<a.length;i++){
+  const x=a[i],y=b[i]
+  if(x===y)continue
+  if(x.id!==y.id||x.url!==y.url||x.name!==y.name||x.mime!==y.mime||x.ext!==y.ext||x.size!==y.size)return false
+ }
+ return true
+}
+
+function areTeamPlansEqual(a?:TeamPlan|null,b?:TeamPlan|null):boolean{
+ if(a===b)return true
+ if(!a||!b)return false
+ return a.ceo===b.ceo&&a.ceoEffort===b.ceoEffort
+}
+
+function areToolItemsEqual(a:readonly Message[],b:readonly Message[]):boolean{
+ if(a===b)return true
+ if(a.length!==b.length)return false
+ for(let i=0;i<a.length;i++){
+  if(a[i].id!==b[i].id||a[i].text!==b[i].text)return false
+ }
+ return true
+}
+
+export type TranscriptBlock=
  |{kind:'msg';msg:Message}
  |{kind:'tools';id:string;items:Message[]}
 
-function groupMessages(messages:Message[]):TranscriptBlock[]{
+export function groupMessages(messages:readonly Message[]):TranscriptBlock[]{
  const blocks:TranscriptBlock[]=[]
  for(const msg of messages){
   if(msg.role==='tool'){
@@ -835,10 +865,11 @@ function groupMessages(messages:Message[]):TranscriptBlock[]{
  return blocks
 }
 
-function ToolGroup({items}:{items:Message[]}){
+export const ToolGroup=memo(function ToolGroup({items}:{items:readonly Message[]}){
  const [open,setOpen]=useState(false)
+ const toggle=useCallback(()=>setOpen(v=>!v),[])
  return <div className={'chat-tools'+(open?' chat-tools-open':'')}>
-  <button type="button" className="chat-tools-toggle" aria-expanded={open} onClick={()=>setOpen(v=>!v)}>
+  <button type="button" className="chat-tools-toggle" aria-expanded={open} onClick={toggle}>
    {open?<ChevronDown size={14}/>:<ChevronRight size={14}/>}
    <span>{items.length} {items.length===1?'action':'actions'}</span>
   </button>
@@ -846,7 +877,199 @@ function ToolGroup({items}:{items:Message[]}){
    {items.map(t=><div className="chat-tool-line" key={t.id}>{t.text}</div>)}
   </div>}
  </div>
+},(prev,next)=>areToolItemsEqual(prev.items,next.items))
+
+export type ChatMessageRowProps={
+ id:string
+ role:Message['role']
+ text:string
+ at:number
+ agent?:TeamAgent
+ delivery?:MessageDelivery
+ images?:readonly Attachment[]
+ isRunning:boolean
+ access?:Access
+ teamPlan:TeamPlan|null
+ onRender?:(id:string)=>void
 }
+
+function areChatMessageRowPropsEqual(prev:ChatMessageRowProps,next:ChatMessageRowProps):boolean{
+ return prev.id===next.id
+  &&prev.role===next.role
+  &&prev.text===next.text
+  &&prev.at===next.at
+  &&prev.agent===next.agent
+  &&prev.delivery===next.delivery
+  &&prev.isRunning===next.isRunning
+  &&prev.access===next.access
+  &&prev.onRender===next.onRender
+  &&areTeamPlansEqual(prev.teamPlan,next.teamPlan)
+  &&areAttachmentsEqual(prev.images,next.images)
+}
+
+export const ChatMessageRow=memo(function ChatMessageRow({
+ id,
+ role,
+ text,
+ at,
+ agent,
+ delivery,
+ images,
+ isRunning,
+ access,
+ teamPlan,
+ onRender,
+}:ChatMessageRowProps){
+ onRender?.(id)
+ if(role==='user'){
+  const badge=deliveryBadge(delivery,isRunning)
+  return <div className="chat-msg-user-wrap">
+   {images&&images.length>0&&<div className="chat-msg-images" role="list" aria-label="Attached images">
+    {images.map(img=><div className="chat-msg-thumb-item" role="listitem" key={img.id}>
+     <a
+      className="chat-msg-thumb"
+      href={img.url}
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label={`Open ${img.name} in new tab`}
+      title={img.name}
+     >
+      <img src={img.url} alt={img.name} loading="lazy"/>
+     </a>
+    </div>)}
+   </div>}
+   {text&&<div className="chat-msg-user">{text}</div>}
+   <div className={'chat-msg-meta'+(badge?' chat-msg-meta-always':'')}>
+    {badge&&<span
+     className={'chat-msg-badge '+(badge.kind==='delivered'?'chat-msg-badge-delivered':badge.kind==='queued-paused'?'chat-msg-badge-queued chat-msg-badge-paused':'chat-msg-badge-queued')}
+     data-delivery={badge.kind==='delivered'?'delivered':'queued'}
+    >{badge.label}</span>}
+    <span className="chat-msg-time">{clock(at)}</span>
+   </div>
+  </div>
+ }
+ if(role==='error')return <p className="chat-msg-error">{text}</p>
+ if(teamPlan&&agent){
+  return <TeamMessageBlock agent={agent} plan={teamPlan} access={access||'read'} at={at}>
+   <Markdown text={text}/>
+  </TeamMessageBlock>
+ }
+ return <div className="chat-msg-assistant">
+  <Markdown text={text}/>
+ </div>
+},areChatMessageRowPropsEqual)
+
+export type ChatTranscriptProps={
+ blocks:readonly TranscriptBlock[]
+ isRunning:boolean
+ access?:Access
+ teamPlan:TeamPlan|null
+ onRowRender?:(id:string)=>void
+}
+
+export const ChatTranscript=memo(function ChatTranscript({
+ blocks,
+ isRunning,
+ access,
+ teamPlan,
+ onRowRender,
+}:ChatTranscriptProps){
+ return <>{blocks.map(b=>{
+  if(b.kind==='tools')return <ToolGroup key={b.id} items={b.items}/>
+  const m=b.msg
+  const rowIsRunning=m.role==='user'&&m.delivery==='queued'?isRunning:false
+  const rowTeamPlan=m.role==='assistant'&&m.agent?teamPlan:null
+  const rowAccess=rowTeamPlan&&m.agent==='pm'?access:undefined
+  return <ChatMessageRow
+   key={m.id}
+   id={m.id}
+   role={m.role}
+   text={m.text}
+   at={m.at}
+   agent={m.agent}
+   delivery={m.delivery}
+   images={m.images}
+   isRunning={rowIsRunning}
+   access={rowAccess}
+   teamPlan={rowTeamPlan}
+   onRender={onRowRender}
+  />
+ })}</>
+},(prev,next)=>prev.blocks===next.blocks
+ &&prev.isRunning===next.isRunning
+ &&prev.access===next.access
+ &&prev.onRowRender===next.onRowRender
+ &&areTeamPlansEqual(prev.teamPlan,next.teamPlan))
+
+type QueuedMessageRowProps={
+ item:QueuedMessage
+ index:number
+ isRunning:boolean
+ isRemoving:boolean
+ isFlushing:boolean
+ onRemove:(id:string)=>void
+ onRegisterRemoveRef:(id:string,el:HTMLButtonElement|null)=>void
+}
+
+const QueuedMessageRow=memo(function QueuedMessageRow({
+ item,
+ index,
+ isRunning,
+ isRemoving,
+ isFlushing,
+ onRemove,
+ onRegisterRemoveRef,
+}:QueuedMessageRowProps){
+ const qBadge=deliveryBadge('queued',isRunning)
+ const handleClick=useCallback(()=>{onRemove(item.id)},[onRemove,item.id])
+ const handleRef=useCallback((el:HTMLButtonElement|null)=>{onRegisterRemoveRef(item.id,el)},[onRegisterRemoveRef,item.id])
+ return <div className="chat-msg-user-wrap chat-msg-queued-wrap" data-queued-id={item.id}>
+  {item.images&&item.images.length>0&&<div className="chat-msg-images" role="list" aria-label="Attached images">
+   {item.images.map(img=><div className="chat-msg-thumb-item" role="listitem" key={img.id}>
+    <a
+     className="chat-msg-thumb"
+     href={img.url}
+     target="_blank"
+     rel="noopener noreferrer"
+     aria-label={`Open ${img.name} in new tab`}
+     title={img.name}
+    >
+     <img src={img.url} alt={img.name} loading="lazy"/>
+    </a>
+   </div>)}
+  </div>}
+  {item.text&&<div className="chat-msg-user chat-msg-user-queued">{item.text}</div>}
+  <div className="chat-msg-meta chat-msg-meta-always">
+   {qBadge&&<span
+    className={'chat-msg-badge '+(qBadge.kind==='queued-paused'?'chat-msg-badge-queued chat-msg-badge-paused':'chat-msg-badge-queued')}
+    data-delivery="queued"
+   >
+    {qBadge.label}
+   </span>}
+   <button
+    type="button"
+    ref={handleRef}
+    className="chat-queued-remove"
+    disabled={isRemoving||isFlushing}
+    aria-label={formatQueuedRemoveLabel(index,item.text,item.images?.length||0)}
+    onClick={handleClick}
+   >
+    <X size={11}/>
+    <span>{isRemoving?'Removing…':'Remove'}</span>
+   </button>
+   <span className="chat-msg-time">{clock(item.at)}</span>
+  </div>
+ </div>
+},(prev,next)=>prev.index===next.index
+ &&prev.isRunning===next.isRunning
+ &&prev.isRemoving===next.isRemoving
+ &&prev.isFlushing===next.isFlushing
+ &&prev.onRemove===next.onRemove
+ &&prev.onRegisterRemoveRef===next.onRegisterRemoveRef
+ &&prev.item.id===next.item.id
+ &&prev.item.text===next.item.text
+ &&prev.item.at===next.item.at
+ &&areAttachmentsEqual(prev.item.images,next.item.images))
 
 export function ChatRailHistory({
  sessions,
@@ -1244,6 +1467,10 @@ export default function Chat({
  const dragDepthRef=useRef(0)
  const pendingByKeyRef=useRef(pendingByKey)
  pendingByKeyRef.current=pendingByKey
+ const sendRef=useRef(send)
+ sendRef.current=send
+ const activeQueueRef=useRef<QueuedMessage[]|undefined>(undefined)
+ const removingQueueRef=useRef<Set<string>>(new Set())
  const controlsRef=useRef<HTMLDivElement>(null)
  const popRef=useRef<HTMLDivElement>(null)
  const plusBtnRef=useRef<HTMLButtonElement>(null)
@@ -1296,7 +1523,7 @@ export default function Chat({
   })
  }
 
- async function reloadSession(targetSession:string):Promise<boolean>{
+ const reloadSession=useCallback(async(targetSession:string):Promise<boolean>=>{
   if(!mountedRef.current||selectedRef.current!==targetSession)return false
   const seq=++loadSeqRef.current
   const data=await loadSession(targetSession)
@@ -1304,7 +1531,7 @@ export default function Chat({
   setFull(data)
   setLoadError('')
   return true
- }
+ },[])
 
  function setChatSending(key:string,active:boolean){
   if(active)sendingKeysRef.current.add(key)
@@ -1320,9 +1547,14 @@ export default function Chat({
   })
  }
 
- function setChatError(key:string,message:string){
+ const setChatError=useCallback((key:string,message:string)=>{
   setActionErrorsByKey(prev=>reconcilePerChatErrors(prev,key,message))
- }
+ },[])
+
+ const registerQueuedRemoveRef=useCallback((id:string,el:HTMLButtonElement|null)=>{
+  if(el)queuedRemoveRefs.current.set(id,el)
+  else queuedRemoveRefs.current.delete(id)
+ },[])
 
  function setChatAttachError(key:string,message:string){
   setAttachErrorsByKey(prev=>reconcilePerChatErrors(prev,key,message))
@@ -1535,7 +1767,12 @@ export default function Chat({
  const sessionDraftRef=useRef(sessionDraft)
  sessionDraftRef.current=sessionDraft
  const composerValue=selected?sessionDraft:displayedHomeText
- const sessionTeam=headerData?normalizeTeamPlan(headerData.team):null
+ const rawTeamCeo=headerData?.team?.ceo
+ const rawTeamCeoEffort=headerData?.team?.ceoEffort
+ const sessionTeam=useMemo(
+  ()=>rawTeamCeo?normalizeTeamPlan({ceo:rawTeamCeo,ceoEffort:rawTeamCeoEffort}):null,
+  [rawTeamCeo,rawTeamCeoEffort],
+ )
  const sessionPhase:TeamPhase|undefined=headerData?.phase
  const sessionTeamPmEffort:TeamEffort=normalizeTeamEffort(headerData?.effort)
 
@@ -1650,7 +1887,8 @@ export default function Chat({
  const activeComposerModel=composerModels.find(m=>m.id===effectiveSessionModel)||composerModels[0]
  const composerEfforts=activeComposerModel?.efforts||[]
 
- const messages=activeSession?.messages||[]
+ const messages=useMemo(()=>activeSession?.messages||EMPTY_MESSAGES,[activeSession?.messages])
+ activeQueueRef.current=activeSession?.queue
  const queuedMessages=useMemo(()=>orderQueuedMessages(activeSession?.queue),[activeSession?.queue])
  const blocks=useMemo(()=>groupMessages(messages),[messages])
  const lastMsgLen=messages.at(-1)?.text.length||0
@@ -2282,16 +2520,17 @@ export default function Chat({
   }
  }
 
- async function handleRemoveQueued(messageId:string){
-  const targetSession=selected
-  if(!targetSession||removingQueueByKey[targetSession])return
-  const prevQueue=orderQueuedMessages(activeSession?.queue)
+ const handleRemoveQueued=useCallback(async(messageId:string)=>{
+  const targetSession=selectedRef.current
+  if(!targetSession||removingQueueRef.current.has(targetSession))return
+  const prevQueue=orderQueuedMessages(activeQueueRef.current)
   const idx=prevQueue.findIndex(item=>item.id===messageId)
   const nextFocusId=idx>=0?(prevQueue[idx+1]?.id??prevQueue[idx-1]?.id):undefined
+  removingQueueRef.current.add(targetSession)
   setRemovingQueueByKey(prev=>({...prev,[targetSession]:messageId}))
   setChatError(targetSession,'')
   try{
-   const res=await send({action:'sessionQueueRemove',id:targetSession,messageId})
+   const res=await sendRef.current({action:'sessionQueueRemove',id:targetSession,messageId})
    if(!mountedRef.current||selectedRef.current!==targetSession)return
    if(res?.session&&res.session.id===targetSession){
     loadSeqRef.current++
@@ -2311,6 +2550,7 @@ export default function Chat({
   }catch(err){
    if(mountedRef.current)setChatError(targetSession,errMsg(err))
   }finally{
+   removingQueueRef.current.delete(targetSession)
    if(mountedRef.current)setRemovingQueueByKey(prev=>{
     if(prev[targetSession]!==messageId)return prev
     const next={...prev}
@@ -2318,7 +2558,7 @@ export default function Chat({
     return next
    })
   }
- }
+ },[reloadSession,setChatError])
 
  async function handleFlushQueued(){
   const targetSession=selected
@@ -2475,10 +2715,6 @@ export default function Chat({
 
  function togglePop(kind:PopoverKind){
   setOpenPop(prev=>prev===kind?'':kind)
- }
-
- function renderMessageParts(text:string){
-  return <Markdown text={text}/>
  }
 
  function renderComposer(mode:'home'|'session'){
@@ -3048,7 +3284,10 @@ export default function Chat({
    ||(home.extraProject&&home.extraProject.id===headerData.project?home.extraProject:undefined))
   :undefined
  const sessionErr=activeSession?.error||info?.error
- const lastIsSameErr=sessionErr&&messages.some(m=>m.role==='error'&&m.text===sessionErr)
+ const lastIsSameErr=useMemo(
+  ()=>Boolean(sessionErr&&messages.some(m=>m.role==='error'&&m.text===sessionErr)),
+  [sessionErr,messages],
+ )
  const tokenTotal=(activeSession?.usage||headerData?.usage)?.total||0
 
  return <div className="chat-canvas">
@@ -3190,96 +3429,28 @@ export default function Chat({
    <div className="chat-transcript" ref={transcriptRef} onScroll={handleScroll}>
     <div className="chat-transcript-inner">
      {loadError&&<p className="chat-msg-error" role="alert">{loadError}</p>}
-     {blocks.map(b=>{
-      if(b.kind==='tools')return <ToolGroup key={b.id} items={b.items}/>
-      const m=b.msg
-      if(m.role==='user'){
-       const badge=deliveryBadge(m.delivery,status==='running')
-       return <div className="chat-msg-user-wrap" key={m.id}>
-        {m.images&&m.images.length>0&&<div className="chat-msg-images" role="list" aria-label="Attached images">
-         {m.images.map(img=><div className="chat-msg-thumb-item" role="listitem" key={img.id}>
-          <a
-           className="chat-msg-thumb"
-           href={img.url}
-           target="_blank"
-           rel="noopener noreferrer"
-           aria-label={`Open ${img.name} in new tab`}
-           title={img.name}
-          >
-           <img src={img.url} alt={img.name} loading="lazy"/>
-          </a>
-         </div>)}
-        </div>}
-        {m.text&&<div className="chat-msg-user">{m.text}</div>}
-        <div className={'chat-msg-meta'+(badge?' chat-msg-meta-always':'')}>
-         {badge&&<span
-          className={'chat-msg-badge '+(badge.kind==='delivered'?'chat-msg-badge-delivered':badge.kind==='queued-paused'?'chat-msg-badge-queued chat-msg-badge-paused':'chat-msg-badge-queued')}
-          data-delivery={badge.kind==='delivered'?'delivered':'queued'}
-         >{badge.label}</span>}
-         <span className="chat-msg-time">{clock(m.at)}</span>
-        </div>
-       </div>
-      }
-      if(m.role==='error')return <p className="chat-msg-error" key={m.id}>{m.text}</p>
-      const msgAgent:TeamAgent|undefined=m.agent
-      if(sessionTeam&&msgAgent){
-       return <TeamMessageBlock key={m.id} agent={msgAgent} plan={sessionTeam} access={headerData.access} at={m.at}>
-        {renderMessageParts(m.text)}
-       </TeamMessageBlock>
-      }
-      return <div className="chat-msg-assistant" key={m.id}>
-       {renderMessageParts(m.text)}
-      </div>
-     })}
+     <ChatTranscript
+      blocks={blocks}
+      isRunning={status==='running'}
+      access={headerData.access}
+      teamPlan={sessionTeam}
+     />
      {sessionErr&&!lastIsSameErr&&<p className="chat-msg-error" role="alert">{sessionErr}</p>}
      {status==='running'&&(sessionTeam?<TeamPhaseStatus plan={sessionTeam} phase={sessionPhase}/>:<div className="chat-working" role="status" aria-live="polite">
       <Loader2 size={14} className="spin"/>
       <span>Working…</span>
      </div>)}
 
-     {queuedMessages.map((qm,idx)=>{
-      const qBadge=deliveryBadge('queued',status==='running')
-      return <div className="chat-msg-user-wrap chat-msg-queued-wrap" key={qm.id} data-queued-id={qm.id}>
-       {qm.images&&qm.images.length>0&&<div className="chat-msg-images" role="list" aria-label="Attached images">
-        {qm.images.map(img=><div className="chat-msg-thumb-item" role="listitem" key={img.id}>
-         <a
-          className="chat-msg-thumb"
-          href={img.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          aria-label={`Open ${img.name} in new tab`}
-          title={img.name}
-         >
-          <img src={img.url} alt={img.name} loading="lazy"/>
-         </a>
-        </div>)}
-       </div>}
-       {qm.text&&<div className="chat-msg-user chat-msg-user-queued">{qm.text}</div>}
-       <div className="chat-msg-meta chat-msg-meta-always">
-        {qBadge&&<span
-         className={'chat-msg-badge '+(qBadge.kind==='queued-paused'?'chat-msg-badge-queued chat-msg-badge-paused':'chat-msg-badge-queued')}
-         data-delivery="queued"
-        >
-         {qBadge.label}
-        </span>}
-        <button
-         type="button"
-         ref={el=>{
-          if(el)queuedRemoveRefs.current.set(qm.id,el)
-          else queuedRemoveRefs.current.delete(qm.id)
-         }}
-         className="chat-queued-remove"
-         disabled={removingQueueId===qm.id||isFlushingQueue}
-         aria-label={formatQueuedRemoveLabel(idx,qm.text,qm.images?.length||0)}
-         onClick={()=>void handleRemoveQueued(qm.id)}
-        >
-         <X size={11}/>
-         <span>{removingQueueId===qm.id?'Removing…':'Remove'}</span>
-        </button>
-        <span className="chat-msg-time">{clock(qm.at)}</span>
-       </div>
-      </div>
-     })}
+     {queuedMessages.map((qm,idx)=><QueuedMessageRow
+      key={qm.id}
+      item={qm}
+      index={idx}
+      isRunning={status==='running'}
+      isRemoving={removingQueueId===qm.id}
+      isFlushing={isFlushingQueue}
+      onRemove={handleRemoveQueued}
+      onRegisterRemoveRef={registerQueuedRemoveRef}
+     />)}
 
      {status!=='running'&&queuedMessages.length>0&&<div className="chat-queued-flush-row">
       <button

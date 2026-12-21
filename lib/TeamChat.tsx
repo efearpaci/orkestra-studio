@@ -1,5 +1,5 @@
 'use client'
-import {type ReactNode} from 'react'
+import {memo,type ReactNode} from 'react'
 import {
  AlertTriangle,
  Eye,
@@ -474,19 +474,21 @@ export function TeamThreadHeader({
  </section>
 }
 
-export function TeamMessageBlock({
- agent,
- plan,
- access,
- at,
- children,
-}:{
+export type TeamMessageBlockProps={
  agent:TeamAgent
  plan:TeamPlan
  access:Access
  at:number
  children:ReactNode
-}){
+}
+
+export const TeamMessageBlock=memo(function TeamMessageBlock({
+ agent,
+ plan,
+ access,
+ at,
+ children,
+}:TeamMessageBlockProps){
  const {ceo,pm}=getTeamRoles(plan)
  const meta=agent==='ceo'?ceo:pm
  const isCeo=agent==='ceo'
@@ -509,7 +511,12 @@ export function TeamMessageBlock({
   </header>
   <div className="chat-msg-assistant">{children}</div>
  </article>
-}
+},(prev,next)=>prev.agent===next.agent
+ &&prev.at===next.at
+ &&prev.plan.ceo===next.plan.ceo
+ &&prev.plan.ceoEffort===next.plan.ceoEffort
+ &&(prev.agent==='ceo'||prev.access===next.access)
+ &&prev.children===next.children)
 
 export function TeamPhaseStatus({
  plan,
