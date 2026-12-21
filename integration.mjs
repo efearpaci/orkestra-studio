@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -25,12 +25,35 @@ function getFreePort() {
   });
 }
 
-async function waitForReady(base, timeoutMs = 30000) {
+const makeToken = () => randomBytes(32).toString('base64url');
+
+function makeClient(token) {
+  const cookie = `orkestra_auth=${token}`;
+  const authGet = (url, headers = {}) =>
+    fetch(url, { headers: { 'x-orkestra': '1', cookie, ...headers } });
+  const post = (base, body, headers = {}) =>
+    fetch(`${base}/api/studio`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-orkestra': '1',
+        origin: base,
+        cookie,
+        ...headers,
+      },
+      body: JSON.stringify(body),
+    });
+  return { cookie, authGet, post };
+}
+
+async function waitForReady(base, token, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   let lastErr;
   while (Date.now() < deadline) {
     try {
-      const r = await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } });
+      const r = await fetch(`${base}/api/studio`, {
+        headers: { 'x-orkestra': '1', cookie: `orkestra_auth=${token}` },
+      });
       if (r.ok) return await r.json();
       lastErr = new Error(`HTTP ${r.status}`);
     } catch (e) {
@@ -41,7 +64,7 @@ async function waitForReady(base, timeoutMs = 30000) {
   throw new Error(`Server not ready within ${timeoutMs}ms: ${lastErr}`);
 }
 
-function startServer(port, dataDir) {
+function startServer(port, dataDir, token) {
   const child = spawn(process.execPath, ['--import', 'tsx', serverFile], {
     cwd: root,
     env: {
@@ -49,6 +72,7 @@ function startServer(port, dataDir) {
       PORT: String(port),
       STUDIO_TEST: '1',
       STUDIO_DATA: dataDir,
+      ORKESTRA_STUDIO_TOKEN: token,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -69,22 +93,12 @@ function startServer(port, dataDir) {
   return { child, stop, getLogs: () => logs };
 }
 
-function post(base, body, headers = {}) {
-  return fetch(`${base}/api/studio`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-orkestra': '1',
-      origin: base,
-      ...headers,
-    },
-    body: JSON.stringify(body),
-  });
-}
-
-function openWs(url, origin, timeoutMs = 5000) {
+function openWs(url, origin, cookie, timeoutMs = 5000) {
   return new Promise((res, rej) => {
-    const ws = new WebSocket(url, { headers: origin ? { Origin: origin } : {} });
+    const headers = {};
+    if (origin) headers.Origin = origin;
+    if (cookie) headers.Cookie = cookie;
+    const ws = new WebSocket(url, { headers });
     const timer = setTimeout(() => {
       ws.terminate();
       rej(new Error('WS timeout'));
@@ -201,24 +215,54 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
   const dataDir = resolve(baseTmp, 'data');
   let port = await getFreePort();
   let base = `http://127.0.0.1:${port}`;
-  let srv = startServer(port, dataDir);
+  let token = makeToken();
+  let { cookie, authGet, post } = makeClient(token);
+  let srv = startServer(port, dataDir, token);
   let ws;
 
   try {
     // Readiness + initial Snapshot
-    const init = await waitForReady(base);
+    const init = await waitForReady(base, token);
+    assert.ok(srv.getLogs().includes(`Studio URL: ${base}/?token=${token}`), 'Missing Studio URL boot line');
     assert.ok(Array.isArray(init.projects));
     assert.ok(init.projects.some((p) => p.name === 'Playground'), 'Missing built-in Playground project');
     assert.ok(Array.isArray(init.runs));
     assert.ok(init.runs.every((r) => r.source !== 'external'), 'External runs must be excluded in test mode');
 
-    // HTTP rejects missing header & cross-origin
-    const noHeaderGet = await fetch(`${base}/api/studio`);
+    // Per-boot auth enforcement
+    const noCookieGet = await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } });
+    assert.equal(noCookieGet.status, 401);
+    const badCookieGet = await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1', cookie: `orkestra_auth=${makeToken()}` } });
+    assert.equal(badCookieGet.status, 401);
+    const authedGet = await authGet(`${base}/api/studio`);
+    assert.equal(authedGet.status, 200);
+    const noCookiePost = await fetch(`${base}/api/studio`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-orkestra': '1', origin: base },
+      body: JSON.stringify({ action: 'project', name: 'Denied' }),
+    });
+    assert.equal(noCookiePost.status, 401);
+    const unauthPage = await fetch(`${base}/`);
+    assert.equal(unauthPage.status, 401);
+    assert.match(await unauthPage.text(), /Start Studio/);
+    assert.equal((await fetch(`${base}/?token=${makeToken()}`)).status, 401);
+    const exchange = await fetch(`${base}/?token=${token}`, { redirect: 'manual' });
+    assert.equal(exchange.status, 302);
+    assert.equal(exchange.headers.get('location'), '/');
+    const setCookie = exchange.headers.get('set-cookie') || '';
+    assert.ok(setCookie.includes(`orkestra_auth=${token}`));
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Strict/i);
+    assert.match(setCookie, /Path=\//i);
+    assert.equal(/max-age|expires/i.test(setCookie), false);
+
+    // HTTP rejects missing header & cross-origin (even with valid cookie)
+    const noHeaderGet = await fetch(`${base}/api/studio`, { headers: { cookie } });
     assertRejected(noHeaderGet.status);
 
     const noHeaderPost = await fetch(`${base}/api/studio`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin: base },
+      headers: { 'content-type': 'application/json', origin: base, cookie },
       body: JSON.stringify({ action: 'project', name: 'Denied' }),
     });
     assertRejected(noHeaderPost.status);
@@ -226,12 +270,14 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     const crossOrigin = await post(base, { action: 'project', name: 'Evil' }, { origin: 'https://evil.example' });
     assertRejected(crossOrigin.status);
 
-    // WebSocket rejects arbitrary origin
-    await assert.rejects(() => openWs(`ws://127.0.0.1:${port}/live`, 'https://evil.example'));
+    // WebSocket rejects missing cookie, wrong cookie, and arbitrary origin
+    await assert.rejects(() => openWs(`ws://127.0.0.1:${port}/live`, base), (err) => err.status === 401);
+    await assert.rejects(() => openWs(`ws://127.0.0.1:${port}/live`, base, `orkestra_auth=${makeToken()}`), (err) => err.status === 401);
+    await assert.rejects(() => openWs(`ws://127.0.0.1:${port}/live`, 'https://evil.example', cookie));
 
-    // WebSocket same-origin receives initial revision string
+    // WebSocket same-origin with cookie receives initial revision string
     let initialRev;
-    ({ ws, initial: initialRev } = await openWs(`ws://127.0.0.1:${port}/live`, base));
+    ({ ws, initial: initialRev } = await openWs(`ws://127.0.0.1:${port}/live`, base, cookie));
     assert.equal(typeof initialRev, 'string');
     assert.ok(initialRev.length > 0);
 
@@ -242,7 +288,7 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     const updatedRev = await revChanged;
     assert.notEqual(updatedRev, initialRev);
 
-    const afterProj = await (await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } })).json();
+    const afterProj = await (await authGet(`${base}/api/studio`)).json();
     const project = afterProj.projects.find((p) => p.name === 'SmokeProj');
     assert.ok(project, 'Created project not in snapshot');
     assert.ok(
@@ -262,13 +308,13 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     });
     assert.equal(taskRes.status, 200);
 
-    const afterTask = await (await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } })).json();
+    const afterTask = await (await authGet(`${base}/api/studio`)).json();
     assert.ok(afterTask.tasks.some((t) => t.id === taskId && t.title === 'Verify API'));
 
     // Guarded handoff action returns sanitized deterministic project summary
     const handoffNoHeader = await fetch(`${base}/api/studio`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin: base },
+      headers: { 'content-type': 'application/json', origin: base, cookie },
       body: JSON.stringify({ action: 'handoff', project: project.id }),
     });
     assertRejected(handoffNoHeader.status);
@@ -295,20 +341,20 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     // Guarded dispatchApprove and session GET validation
     const approveNoHeader = await fetch(`${base}/api/studio`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin: base },
+      headers: { 'content-type': 'application/json', origin: base, cookie },
       body: JSON.stringify({ action: 'dispatchApprove', id: randomUUID(), messageId: 'm-1' }),
     });
     assertRejected(approveNoHeader.status);
     assertRejected((await post(base, { action: 'dispatchApprove', id: randomUUID(), messageId: 'm-1' }, { origin: 'https://evil.example' })).status);
     assertRejected((await post(base, { action: 'dispatchApprove', id: randomUUID(), messageId: 'm-1' })).status);
     assertRejected((await post(base, { action: 'dispatchApprove', id: randomUUID(), messageId: 'm-1', verify: 'yes' })).status);
-    const missingSession = await fetch(`${base}/api/studio?session=${randomUUID()}`, { headers: { 'x-orkestra': '1' } });
+    const missingSession = await authGet(`${base}/api/studio?session=${randomUUID()}`);
     assertRejected(missingSession.status);
 
     // Guarded pickFolder rejects missing header, cross-origin, and disables spawn in test mode
     const pickNoHeader = await fetch(`${base}/api/studio`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin: base },
+      headers: { 'content-type': 'application/json', origin: base, cookie },
       body: JSON.stringify({ action: 'pickFolder' }),
     });
     assertRejected(pickNoHeader.status);
@@ -352,7 +398,7 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     // Guarded listDirs rejects missing header, cross-origin, UNC, symlinks, and system paths
     const listNoHeader = await fetch(`${base}/api/studio`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin: base },
+      headers: { 'content-type': 'application/json', origin: base, cookie },
       body: JSON.stringify({ action: 'listDirs' }),
     });
     assertRejected(listNoHeader.status);
@@ -444,7 +490,7 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     assert.equal(pauseRes.status, 200);
     assert.equal((await pauseRes.json()).paused, true);
 
-    const pausedSnap = await (await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } })).json();
+    const pausedSnap = await (await authGet(`${base}/api/studio`)).json();
     assert.equal(pausedSnap.config.paused, true);
 
     // Launch validation guards in test mode (including verify)
@@ -455,7 +501,7 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     const settingsRes = await post(base, { action: 'settings', limit: 3, budget: 250000, effort: 'high' });
     assert.equal(settingsRes.status, 200);
 
-    const afterSettings = await (await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } })).json();
+    const afterSettings = await (await authGet(`${base}/api/studio`)).json();
     assert.equal(afterSettings.config.limit, 3);
     assert.equal(afterSettings.config.budget, 250000);
     assert.equal(afterSettings.config.effort, 'high');
@@ -480,7 +526,7 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     const delRes = await post(base, { action: 'deleteTask', id: taskId });
     assert.equal(delRes.status, 200);
 
-    const afterDel = await (await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } })).json();
+    const afterDel = await (await authGet(`${base}/api/studio`)).json();
     assert.ok(!afterDel.tasks.some((t) => t.id === taskId), 'Task was not deleted');
 
     const handoffAfterDelRes = await post(base, { action: 'handoff', project: project.id });
@@ -523,10 +569,14 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
       await seedDb.close();
     }
 
+    const prevCookie = cookie;
+    token = makeToken();
+    ({ cookie, authGet, post } = makeClient(token));
     port = await getFreePort();
     base = `http://127.0.0.1:${port}`;
-    srv = startServer(port, dataDir);
-    const persisted = await waitForReady(base);
+    srv = startServer(port, dataDir, token);
+    const persisted = await waitForReady(base, token);
+    assert.equal((await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1', cookie: prevCookie } })).status, 401);
 
     assert.ok(persisted.projects.some((p) => p.name === 'SmokeProj'), 'Project did not persist');
     assert.ok(!persisted.tasks.some((t) => t.id === taskId), 'Deleted task reappeared');
@@ -544,7 +594,7 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     assertRejected((await post(base, { action: 'sessionUpdate', id: seededSessionId, pinned: 'yes' })).status);
     const pinSessRes = await post(base, { action: 'sessionUpdate', id: seededSessionId, pinned: true });
     assert.equal(pinSessRes.status, 200);
-    const pinnedSnap = await (await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } })).json();
+    const pinnedSnap = await (await authGet(`${base}/api/studio`)).json();
     const seededAfter = pinnedSnap.sessions.find((s) => s.id === seededSessionId);
     assert.equal(seededAfter?.pinned, true);
     assert.equal(seededAfter?.updated, seededUpdated);
@@ -553,15 +603,15 @@ test('Orkestra Studio API, WS, security, CRUD and persistence', async () => {
     const resumeRes = await post(base, { action: 'queuePause', paused: false });
     assert.equal(resumeRes.status, 200);
     assert.equal((await resumeRes.json()).paused, false);
-    const resumedSnap = await (await fetch(`${base}/api/studio`, { headers: { 'x-orkestra': '1' } })).json();
+    const resumedSnap = await (await authGet(`${base}/api/studio`)).json();
     assert.equal(resumedSnap.config.paused, false);
 
     // Confirm pinned session persists across restart
     await srv.stop();
     port = await getFreePort();
     base = `http://127.0.0.1:${port}`;
-    srv = startServer(port, dataDir);
-    const repersisted = await waitForReady(base);
+    srv = startServer(port, dataDir, token);
+    const repersisted = await waitForReady(base, token);
     const seededReloaded = repersisted.sessions.find((s) => s.id === seededSessionId);
     assert.equal(seededReloaded?.pinned, true);
     assert.equal(seededReloaded?.updated, seededUpdated);
@@ -578,10 +628,12 @@ test('Project settings, team validation, instructions isolation, and team propos
   const dataDir = resolve(baseTmp, 'data');
   let port = await getFreePort();
   let base = `http://127.0.0.1:${port}`;
-  let srv = startServer(port, dataDir);
+  const token = makeToken();
+  const { authGet, post } = makeClient(token);
+  let srv = startServer(port, dataDir, token);
 
   try {
-    await waitForReady(base);
+    await waitForReady(base, token);
 
     // Create managed project with optional instructions, defaultAccess, defaultCeo
     const alphaRes = await post(base, {
@@ -813,8 +865,8 @@ test('Project settings, team validation, instructions isolation, and team propos
     // Restart and verify persistence, startup phase recovery, preview isolation, and proposal gate
     port = await getFreePort();
     base = `http://127.0.0.1:${port}`;
-    srv = startServer(port, dataDir);
-    const snap = await waitForReady(base);
+    srv = startServer(port, dataDir, token);
+    const snap = await waitForReady(base, token);
 
     const alphaAfter = snap.projects.find((p) => p.id === alpha.id);
     assert.equal(alphaAfter?.name, 'alphateam');
@@ -834,10 +886,10 @@ test('Project settings, team validation, instructions isolation, and team propos
     const staleInfo = snap.sessions.find((s) => s.id === stalePhaseId);
     assert.equal(staleInfo?.status, 'idle');
     assert.equal(staleInfo?.phase, undefined);
-    const staleDetail = await (await fetch(`${base}/api/studio?session=${stalePhaseId}`, { headers: { 'x-orkestra': '1' } })).json();
+    const staleDetail = await (await authGet(`${base}/api/studio?session=${stalePhaseId}`)).json();
     assert.equal(staleDetail.messages.length, 1);
 
-    const runDetail = await (await fetch(`${base}/api/studio?session=${runningTeamId}`, { headers: { 'x-orkestra': '1' } })).json();
+    const runDetail = await (await authGet(`${base}/api/studio?session=${runningTeamId}`)).json();
     assert.equal('instructions' in runDetail, false);
     assert.match(runDetail.messages.at(-1)?.text || '', /Studio restarted/i);
 
@@ -869,7 +921,7 @@ test('Project settings, team validation, instructions isolation, and team propos
     assert.equal(legacyUpd.instructions, 'New instructions for future chats only');
 
     // Existing legacy session is untouched by projectUpdate instructions
-    const legacyDetail = await (await fetch(`${base}/api/studio?session=${legacySessId}`, { headers: { 'x-orkestra': '1' } })).json();
+    const legacyDetail = await (await authGet(`${base}/api/studio?session=${legacySessId}`)).json();
     assert.equal('instructions' in legacyDetail, false);
     assert.equal('team' in legacyDetail, false);
 
@@ -881,12 +933,12 @@ test('Project settings, team validation, instructions isolation, and team propos
     assertRejected((await post(base, { action: 'sessionUpdate', id: runningTeamId, team: { ceo: 'claude', ceoEffort: 'high' } })).status);
 
     // Team /dispatch proposal gate over HTTP: CEO-only JSON rejected, PM JSON surfaced, invalid approvals rejected
-    const ceoDetail = await (await fetch(`${base}/api/studio?session=${ceoOnlyPropId}`, { headers: { 'x-orkestra': '1' } })).json();
+    const ceoDetail = await (await authGet(`${base}/api/studio?session=${ceoOnlyPropId}`)).json();
     assert.equal(ceoDetail.proposal, undefined);
     assert.equal(ceoDetail.messages[1].agent, 'ceo');
     assertRejected((await post(base, { action: 'dispatchApprove', id: ceoOnlyPropId, messageId: 'c3' })).status);
 
-    const pmDetail = await (await fetch(`${base}/api/studio?session=${pmPropId}`, { headers: { 'x-orkestra': '1' } })).json();
+    const pmDetail = await (await authGet(`${base}/api/studio?session=${pmPropId}`)).json();
     assert.deepEqual(pmDetail.proposal, {
       name: 'Offline check',
       brief: 'Add offline check.',

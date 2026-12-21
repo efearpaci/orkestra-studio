@@ -23,11 +23,14 @@ import {readLessons,readAstra,parseGoogle} from './lib/telemetry'
 import {createFolderPicker,pickerCommand} from './lib/folder-picker'
 import {listDeviceFolders,validateProjectDirectory} from './lib/DeviceFolders'
 import {createEngineStudio} from './lib/engineStudio'
+import {AUTH_MESSAGE,authRequiredHtml,authorize,isApiPath,isPublicAsset,resolveBootToken,serializeAuthCookie,stripTokenParam} from './lib/auth'
 import {isJsonContentType,safeErrorText,shutdownGracefully,startCreatedSession} from './lib/serverLifecycle'
 import {previewGitPush,executeGitPush,executeGitCommit,DEFAULT_PUSH_LOCKS} from './lib/gitPush'
 import {createProjectLocks} from './lib/projectLocks'
 import type {Snapshot,Run,Task,Session,Project,Access,TeamPlan,QueuedMessage} from './lib/types'
 
+const authToken=resolveBootToken(process.env.ORKESTRA_STUDIO_TOKEN)
+delete process.env.ORKESTRA_STUDIO_TOKEN
 const port=Number(process.env.PORT||4317),host='127.0.0.1',base=process.cwd(),home=homedir()
 const realHome=await realpath(home).catch(()=>home)
 const testing=process.env.STUDIO_TEST==='1'
@@ -936,10 +939,45 @@ async function change(b:any):Promise<any>{
 const valid=(s?:string)=>[host+':'+port,'localhost:'+port].includes(s||'')
 let chain=Promise.resolve()
 const server=createServer(async(req,res)=>{
- const url=new URL(req.url||'/','http://'+host)
+ const rawUrl=req.url||'/'
+ let url:URL
+ try{
+  if(!rawUrl.startsWith('/')||rawUrl.startsWith('//')||rawUrl.includes('\\'))throw Error('Invalid URL')
+  url=new URL(rawUrl,'http://'+host)
+  if(url.origin!=='http://'+host)throw Error('Invalid URL')
+ }catch{res.writeHead(400);res.end();return}
  const origin='http://'+req.headers.host
  if(!valid(req.headers.host)||req.headers.origin&&req.headers.origin!==origin||req.headers['sec-fetch-site']==='cross-site'){res.writeHead(403);res.end();return}
  res.setHeader('X-Frame-Options','DENY');res.setHeader('Referrer-Policy','no-referrer')
+ const isApi=isApiPath(url.pathname)
+ const isRead=req.method==='GET'||req.method==='HEAD'
+ if(isApi||!isRead||!isPublicAsset(url.pathname)){
+  const auth=authorize(req,authToken)
+  if(auth==='exchange'){
+   res.writeHead(302,{
+    'Set-Cookie':serializeAuthCookie(authToken),
+    Location:stripTokenParam(rawUrl),
+    'Cache-Control':'no-store',
+   })
+   res.end()
+   return
+  }
+  if(auth!=='ok'){
+   if(isApi){
+    res.writeHead(401,{'Content-Type':'application/json','Cache-Control':'no-store'})
+    res.end(req.method==='HEAD'?'':JSON.stringify({error:AUTH_MESSAGE}))
+   }else{
+    res.writeHead(401,{
+     'Content-Type':'text/html; charset=utf-8',
+     'Cache-Control':'no-store',
+     'X-Content-Type-Options':'nosniff',
+     'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'",
+    })
+    res.end(req.method==='HEAD'?'':authRequiredHtml(url.searchParams.has('token')))
+   }
+   return
+  }
+ }
  if(url.pathname.startsWith('/api/studio/uploads/')){
   const fetchSite=req.headers['sec-fetch-site']
   if(fetchSite!==undefined&&fetchSite!=='same-origin'&&fetchSite!=='none'){res.writeHead(403);res.end();return}
@@ -1066,11 +1104,16 @@ const server=createServer(async(req,res)=>{
 })
 server.on('upgrade',(req,socket,head)=>{
  if(!valid(req.headers.host)||req.headers.origin!=='http://'+req.headers.host||req.url!=='/live')return socket.destroy()
+ if(authorize(req,authToken)!=='ok'){
+  socket.on('error',()=>{})
+  socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+  return
+ }
  ws.handleUpgrade(req,socket,head,c=>{c.on('error',()=>{});c.send(String(revision))})
 })
 await pollEngine()
 await sync()
-server.listen(port,host,()=>console.log('Orkestra Studio • http://'+host+':'+port))
+server.listen(port,host,()=>console.log(`Studio URL: http://${host}:${port}/?token=${authToken}`))
 void quota()
 const syncTimer=setInterval(()=>void sync(),3500)
 const engineTimer=setInterval(()=>{if(engine.hasActive())void pollEngine()},1500)

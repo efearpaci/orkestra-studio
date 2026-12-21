@@ -216,13 +216,19 @@ export function groups(runs:Run[]){
  }
  return groups
 }
+export const AUTH_REQUIRED_MESSAGE='Studio needs to be opened from the launcher. If Studio was restarted, open it again with Start Studio, or use the Studio URL printed in its terminal.'
+async function readJson(res:Response){
+ try{return await res.json()}catch{return null}
+}
 export async function api(data?:object,id?:string){
  const res=await fetch('/api/studio'+(id?'?id='+encodeURIComponent(id):''),{method:data?'POST':'GET',headers:{'X-Orkestra':'1','Content-Type':'application/json'},cache:'no-store',body:JSON.stringify(data)})
- const r=await res.json();if(!res.ok)throw Error(r.error);return r
+ if(res.status===401)throw Error(AUTH_REQUIRED_MESSAGE)
+ const r=await readJson(res);if(!res.ok)throw Error(r?.error||'Request failed.');return r
 }
 export async function session(id:string){
  const res=await fetch('/api/studio?session='+encodeURIComponent(id),{headers:{'X-Orkestra':'1'},cache:'no-store'})
- const r=await res.json();if(!res.ok)throw Error(r.error);return r as import('./types').Session
+ if(res.status===401)throw Error(AUTH_REQUIRED_MESSAGE)
+ const r=await readJson(res);if(!res.ok)throw Error(r?.error||'Request failed.');return r as import('./types').Session
 }
 export async function uploadImage(sessionId:string,file:File){
  const url='/api/studio/upload?session='+encodeURIComponent(sessionId)+'&name='+encodeURIComponent(file.name||'image')
@@ -232,8 +238,8 @@ export async function uploadImage(sessionId:string,file:File){
   cache:'no-store',
   body:file,
  })
- let r:any=null
- try{r=await res.json()}catch{}
+ if(res.status===401)throw Error(AUTH_REQUIRED_MESSAGE)
+ const r=await readJson(res)
  if(!res.ok)throw Error(r?.error||'Image upload failed.')
  return r as import('./types').Attachment
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
@@ -109,13 +110,14 @@ async function loadChromium() {
   return mod.chromium;
 }
 
-function buildIsolatedEnv(port, paths) {
+function buildIsolatedEnv(port, paths, token) {
   const nodeDir = dirname(process.execPath);
   return {
     HOME: paths.fakeHome,
     USERPROFILE: paths.fakeHome,
     ORKESTRA_JOBS: paths.jobsDir,
     STUDIO_DATA: paths.dataDir,
+    ORKESTRA_STUDIO_TOKEN: token,
     PORT: String(port),
     STUDIO_TEST: '1',
     PATH: `${nodeDir}:/usr/bin:/bin:/usr/sbin:/sbin`,
@@ -127,10 +129,10 @@ function buildIsolatedEnv(port, paths) {
   };
 }
 
-function startServer(port, paths) {
+function startServer(port, paths, token) {
   const child = spawn(process.execPath, ['--import', 'tsx', SERVER_FILE], {
     cwd: ROOT,
-    env: buildIsolatedEnv(port, paths),
+    env: buildIsolatedEnv(port, paths, token),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let logs = '';
@@ -167,13 +169,14 @@ function startServer(port, paths) {
   return { child, stop, getLogs: () => logs };
 }
 
-async function getJson(base, path, deadline) {
+async function getJson(base, token, path, deadline) {
   const timeout = Math.min(REQUEST_TIMEOUT_MS, remainingMs(deadline));
   const res = await fetch(`${base}${path}`, {
     method: 'GET',
     headers: {
       'x-orkestra': '1',
       origin: base,
+      cookie: `orkestra_auth=${token}`,
     },
     signal: AbortSignal.timeout(timeout),
   });
@@ -191,7 +194,7 @@ async function getJson(base, path, deadline) {
   return json;
 }
 
-async function waitForServerReady(base, srv, deadline) {
+async function waitForServerReady(base, token, srv, deadline) {
   const localDeadline = Math.min(deadline, Date.now() + READY_TIMEOUT_MS);
   let lastErr;
   while (Date.now() < localDeadline) {
@@ -199,7 +202,7 @@ async function waitForServerReady(base, srv, deadline) {
       throw new Error(`Server exited early (code=${srv.child.exitCode}): ${srv.getLogs().slice(-1500)}`);
     }
     try {
-      return await getJson(base, '/api/studio', localDeadline);
+      return await getJson(base, token, '/api/studio', localDeadline);
     } catch (err) {
       lastErr = err;
     }
@@ -564,7 +567,7 @@ function createSyntheticStudioState({ projects = SIM_PROJECTS, managers = SIM_MA
   return { sessions, sessionCreateCalls, unexpectedActions, handleRequest };
 }
 
-async function runNoManagerUiCheck(browser, base, port, deadline, blockedExternal) {
+async function runNoManagerUiCheck(browser, base, token, port, deadline, blockedExternal) {
   const pageErrors = [];
   const unexpectedActions = [];
   const context = await browser.newContext({
@@ -620,7 +623,7 @@ async function runNoManagerUiCheck(browser, base, port, deadline, blockedExterna
     page.setDefaultTimeout(UI_TIMEOUT_MS);
     page.on('pageerror', (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
 
-    await page.goto(base, { waitUntil: 'domcontentloaded', timeout: Math.min(20_000, remainingMs(deadline)) });
+    await page.goto(`${base}/?token=${token}`, { waitUntil: 'domcontentloaded', timeout: Math.min(20_000, remainingMs(deadline)) });
     await page.getByRole('heading', { name: 'What would you like to work on?' }).waitFor({ state: 'visible' });
     const homeComposer = page.getByRole('textbox', { name: 'Message' });
     await homeComposer.waitFor({ state: 'visible' });
@@ -653,7 +656,7 @@ async function runNoManagerUiCheck(browser, base, port, deadline, blockedExterna
   }
 }
 
-async function runSimulatedUiChecks(browser, base, port, deadline, blockedExternal) {
+async function runSimulatedUiChecks(browser, base, token, port, deadline, blockedExternal) {
   const sim = createSyntheticStudioState();
   const simPageErrors = [];
   const simContext = await browser.newContext({
@@ -683,7 +686,7 @@ async function runSimulatedUiChecks(browser, base, port, deadline, blockedExtern
     simPage.setDefaultTimeout(UI_TIMEOUT_MS);
     simPage.on('pageerror', (err) => simPageErrors.push(err instanceof Error ? err.message : String(err)));
 
-    await simPage.goto(base, { waitUntil: 'domcontentloaded', timeout: Math.min(20_000, remainingMs(deadline)) });
+    await simPage.goto(`${base}/?token=${token}`, { waitUntil: 'domcontentloaded', timeout: Math.min(20_000, remainingMs(deadline)) });
     await simPage.getByRole('heading', { name: 'What would you like to work on?' }).waitFor({ state: 'visible' });
 
     const composer = simPage.getByRole('textbox', { name: 'Message' });
@@ -900,7 +903,7 @@ async function runSimulatedUiChecks(browser, base, port, deadline, blockedExtern
   }
 }
 
-async function runTeamUiChecks(browser, base, port, deadline, blockedExternal) {
+async function runTeamUiChecks(browser, base, token, port, deadline, blockedExternal) {
   const sim = createSyntheticStudioState({ projects: TEAM_SIM_PROJECTS, managers: TEAM_SIM_MANAGERS });
   const teamPageErrors = [];
   const context = await browser.newContext({
@@ -936,7 +939,7 @@ async function runTeamUiChecks(browser, base, port, deadline, blockedExternal) {
     page.setDefaultTimeout(UI_TIMEOUT_MS);
     page.on('pageerror', (err) => teamPageErrors.push(err instanceof Error ? err.message : String(err)));
 
-    await page.goto(base, { waitUntil: 'domcontentloaded', timeout: Math.min(20_000, remainingMs(deadline)) });
+    await page.goto(`${base}/?token=${token}`, { waitUntil: 'domcontentloaded', timeout: Math.min(20_000, remainingMs(deadline)) });
     await page.getByRole('heading', { name: 'What would you like to work on?' }).waitFor({ state: 'visible' });
 
     const sidebar = page.locator('.sidebar');
@@ -1230,8 +1233,9 @@ async function main() {
   try {
     const port = await getFreePort();
     const base = `http://127.0.0.1:${port}`;
-    srv = startServer(port, paths);
-    const init = await waitForServerReady(base, srv, deadline);
+    const token = randomBytes(32).toString('base64url');
+    srv = startServer(port, paths, token);
+    const init = await waitForServerReady(base, token, srv, deadline);
     assert.equal(init.helium, false, 'Expected helium disabled in STUDIO_TEST=1');
     assert.equal(init.claude, false, 'Expected claude disabled in STUDIO_TEST=1');
 
@@ -1278,7 +1282,7 @@ async function main() {
       if (msg.type() === 'error') consoleErrors.push(msg.text());
     });
 
-    await page.goto(base, { waitUntil: 'domcontentloaded', timeout: Math.min(20_000, remainingMs(deadline)) });
+    await page.goto(`${base}/?token=${token}`, { waitUntil: 'domcontentloaded', timeout: Math.min(20_000, remainingMs(deadline)) });
 
     // Start by asserting fresh home, composer focus, and disabled send with missing prerequisites.
     await page.getByRole('heading', { name: 'What would you like to work on?' }).waitFor({ state: 'visible' });
@@ -1372,7 +1376,7 @@ async function main() {
     const chooserTitle = await page.locator('.chooser').getAttribute('title');
     assert.equal(chooserTitle, paths.projectDir, `Expected scope chooser title ${paths.projectDir}, got ${chooserTitle}`);
 
-    const afterSnap = await getJson(base, '/api/studio', deadline);
+    const afterSnap = await getJson(base, token, '/api/studio', deadline);
     const registered = afterSnap.projects.find((p) => p.id === selectedProjectId);
     assert.ok(registered, `Expected project ${selectedProjectId} in Studio snapshot`);
     assert.equal(registered.name, PROJECT_SUBDIR, 'Registered project name mismatch');
@@ -1394,7 +1398,7 @@ async function main() {
     await emptyDialog.getByRole('button', { name: 'Create empty workspace' }).click();
     await emptyDialog.waitFor({ state: 'hidden' });
 
-    const twoProjSnap = await getJson(base, '/api/studio', deadline);
+    const twoProjSnap = await getJson(base, token, '/api/studio', deadline);
     const betaProj = twoProjSnap.projects.find((p) => p.name === EMPTY_PROJECT_NAME);
     assert.ok(betaProj, `Expected ${EMPTY_PROJECT_NAME} in Studio snapshot`);
     assert.equal(betaProj.defaultAccess, 'read', 'Second project defaultAccess mismatch');
@@ -1438,7 +1442,7 @@ async function main() {
       'Renamed project did not persist in sidebar after reload',
     );
 
-    const reloadedSnap = await getJson(base, '/api/studio', deadline);
+    const reloadedSnap = await getJson(base, token, '/api/studio', deadline);
     const updatedProj = reloadedSnap.projects.find((p) => p.id === selectedProjectId);
     assert.ok(updatedProj, 'Updated project missing after reload');
     assert.equal(updatedProj.name, PROJECT_RENAMED, 'Updated project name did not persist');
@@ -1549,13 +1553,13 @@ async function main() {
     context = undefined;
 
     // Always verify unavailable-manager home state deterministically even if host has a system Codex binary.
-    await runNoManagerUiCheck(browser, base, port, deadline, blockedExternal);
+    await runNoManagerUiCheck(browser, base, token, port, deadline, blockedExternal);
 
     // Run isolated UI regression checks with Chromium-intercepted synthetic provider/session responses.
-    await runSimulatedUiChecks(browser, base, port, deadline, blockedExternal);
+    await runSimulatedUiChecks(browser, base, token, port, deadline, blockedExternal);
 
     // Run isolated CEO/PM team mode, project isolation, Search, mobile, and dark-home checks.
-    await runTeamUiChecks(browser, base, port, deadline, blockedExternal);
+    await runTeamUiChecks(browser, base, token, port, deadline, blockedExternal);
 
     assert.equal(blockedExternal.length, 0, `Blocked unexpected external request(s): ${blockedExternal.join(', ')}`);
     assert.equal(pageErrors.length, 0, `Unexpected page error(s): ${pageErrors.join(' | ')}`);

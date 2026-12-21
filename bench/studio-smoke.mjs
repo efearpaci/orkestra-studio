@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -42,13 +43,14 @@ function getFreePort() {
   });
 }
 
-function buildIsolatedEnv(port, paths) {
+function buildIsolatedEnv(port, paths, token) {
   const nodeDir = dirname(process.execPath);
   return {
     HOME: paths.fakeHome,
     USERPROFILE: paths.fakeHome,
     ORKESTRA_JOBS: paths.jobsDir,
     STUDIO_DATA: paths.dataDir,
+    ORKESTRA_STUDIO_TOKEN: token,
     PORT: String(port),
     PATH: `${nodeDir}:/usr/bin:/bin:/usr/sbin:/sbin`,
     TMPDIR: paths.tmpDir,
@@ -59,10 +61,10 @@ function buildIsolatedEnv(port, paths) {
   };
 }
 
-function startServer(port, paths) {
+function startServer(port, paths, token) {
   const child = spawn(process.execPath, ['--import', 'tsx', SERVER_FILE], {
     cwd: ROOT,
-    env: buildIsolatedEnv(port, paths),
+    env: buildIsolatedEnv(port, paths, token),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let logs = '';
@@ -99,13 +101,14 @@ function startServer(port, paths) {
   return { child, stop, getLogs: () => logs };
 }
 
-async function requestJson(base, path, init = {}, deadline) {
+async function requestJson(base, token, path, init = {}, deadline) {
   const timeout = Math.min(REQUEST_TIMEOUT_MS, remainingMs(deadline));
   const res = await fetch(`${base}${path}`, {
     ...init,
     headers: {
       'x-orkestra': '1',
       origin: base,
+      cookie: `orkestra_auth=${token}`,
       ...init.headers,
     },
     signal: AbortSignal.timeout(timeout),
@@ -124,11 +127,12 @@ async function requestJson(base, path, init = {}, deadline) {
   return json;
 }
 
-const getJson = (base, path, deadline) => requestJson(base, path, { method: 'GET' }, deadline);
+const getJson = (base, token, path, deadline) => requestJson(base, token, path, { method: 'GET' }, deadline);
 
-const postJson = (base, body, deadline) =>
+const postJson = (base, token, body, deadline) =>
   requestJson(
     base,
+    token,
     '/api/studio',
     {
       method: 'POST',
@@ -138,7 +142,7 @@ const postJson = (base, body, deadline) =>
     deadline,
   );
 
-async function waitForServerReady(base, srv, deadline, requireHelium = true) {
+async function waitForServerReady(base, token, srv, deadline, requireHelium = true) {
   const localDeadline = Math.min(deadline, Date.now() + READY_TIMEOUT_MS);
   let lastErr;
   while (Date.now() < localDeadline) {
@@ -146,7 +150,7 @@ async function waitForServerReady(base, srv, deadline, requireHelium = true) {
       throw new Error(`Server exited early (code=${srv.child.exitCode}): ${srv.getLogs().slice(-1500)}`);
     }
     try {
-      const snap = await getJson(base, '/api/studio', localDeadline);
+      const snap = await getJson(base, token, '/api/studio', localDeadline);
       if (!requireHelium || snap.helium === true) return snap;
       lastErr = new Error('Stub helium provider not yet detected by quota()');
     } catch (err) {
@@ -329,14 +333,16 @@ async function main() {
   try {
     let port = await getFreePort();
     let base = `http://127.0.0.1:${port}`;
-    srv = startServer(port, paths);
+    let token = randomBytes(32).toString('base64url');
+    srv = startServer(port, paths, token);
 
-    const init = await waitForServerReady(base, srv, deadline, true);
+    const init = await waitForServerReady(base, token, srv, deadline, true);
     assert.equal(init.helium, true, 'Expected stub helium to be available');
     assert.equal(init.claude, false, 'Expected claude to remain disabled offline');
 
     const project = await postJson(
       base,
+      token,
       {
         action: 'project',
         name: 'Smoke Space Project',
@@ -349,6 +355,7 @@ async function main() {
 
     const launched = await postJson(
       base,
+      token,
       {
         action: 'launch',
         project: project.id,
@@ -369,7 +376,7 @@ async function main() {
       if (srv.child.exitCode !== null) {
         throw new Error(`Server #1 exited unexpectedly (code=${srv.child.exitCode})`);
       }
-      const run = await getJson(base, `/api/studio?id=${encodeURIComponent(runId)}`, startDeadline);
+      const run = await getJson(base, token, `/api/studio?id=${encodeURIComponent(runId)}`, startDeadline);
       lastRun = run;
       if (run.status === 'failed' || run.status === 'cancelled' || run.status === 'interrupted') {
         throw new Error(`Run entered ${run.status} before restart: ${run.warn || run.report || 'no details'}`);
@@ -396,8 +403,9 @@ async function main() {
 
     port = await getFreePort();
     base = `http://127.0.0.1:${port}`;
-    srv = startServer(port, paths);
-    await waitForServerReady(base, srv, deadline, false);
+    token = randomBytes(32).toString('base64url');
+    srv = startServer(port, paths, token);
+    await waitForServerReady(base, token, srv, deadline, false);
 
     // Poll reconnected run until terminal state.
     const finishDeadline = Math.min(deadline, Date.now() + JOB_TIMEOUT_MS);
@@ -405,7 +413,7 @@ async function main() {
       if (srv.child.exitCode !== null) {
         throw new Error(`Server #2 exited unexpectedly (code=${srv.child.exitCode})`);
       }
-      const run = await getJson(base, `/api/studio?id=${encodeURIComponent(runId)}`, finishDeadline);
+      const run = await getJson(base, token, `/api/studio?id=${encodeURIComponent(runId)}`, finishDeadline);
       lastRun = run;
       if (run.status === 'running') {
         observedRunningAfterRestart = true;

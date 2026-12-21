@@ -7,9 +7,9 @@ import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,r
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {appendMessage,parseEvent,newSession,info,validChoice,buildPrompt,buildCeoPrompt,buildPmPrompt,contextHashFor,engineCmd,enginePath,heliumCmd,commandForRole,turn,running,injectIntoSession,formatStreamJsonUserMessage,decideResultStdinAction,PreClaimError} from './manager'
+import {appendMessage,parseEvent,newSession,info,validChoice,buildPrompt,buildCeoPrompt,buildPmPrompt,contextHashFor,engineCmd,enginePath,heliumCmd,commandForRole,buildManagerEnv,EDIT_DEV_COMMANDS,turn,running,injectIntoSession,formatStreamJsonUserMessage,decideResultStdinAction,PreClaimError} from './manager'
 import {uploadsDirFor} from './uploads'
-import type {Message,Usage,Provider} from './types'
+import type {Access,Message,Usage,Provider} from './types'
 
 function run(provider:Provider,events:any[]){
  const s=newSession({project:'p',provider,model:'m',effort:'low',access:'read'},'hello there')
@@ -1043,6 +1043,205 @@ test('turn() rejects symlinked, symlink-traversed, missing, and non-directory pr
   }
   assert.equal(spawnCount,0)
   assert.equal(claimCount,0)
+ }finally{
+  rmSync(tmp,{recursive:true,force:true})
+ }
+})
+
+test('buildManagerEnv enforces provider x access credential stripping matrix',()=>{
+ const commonKeys=[
+  'AWS_ACCESS_KEY_ID',
+  'AWS_SECRET_ACCESS_KEY',
+  'AWS_SESSION_TOKEN',
+  'AWS_BEARER_TOKEN_BEDROCK',
+  'GITHUB_TOKEN',
+  'GH_TOKEN',
+  'GITLAB_TOKEN',
+  'NPM_TOKEN',
+  'NODE_AUTH_TOKEN',
+  'HF_TOKEN',
+  'HUGGING_FACE_HUB_TOKEN',
+  'AZURE_CLIENT_SECRET',
+  'AZURE_OPENAI_API_KEY',
+  'SLACK_BOT_TOKEN',
+  'STRIPE_SECRET_KEY',
+  'DATABASE_URL',
+ ]
+ const keptKeys:Record<string,string>={
+  HOME:'/tmp/home',
+  PATH:'/usr/bin:/bin',
+  USER:'tester',
+  SHELL:'/bin/zsh',
+  TMPDIR:'/tmp',
+  LANG:'en_US.UTF-8',
+  LC_ALL:'en_US.UTF-8',
+  TERM:'xterm-256color',
+  CODEX_HOME:'/tmp/codex',
+  CLAUDE_CONFIG_DIR:'/tmp/claude',
+  CLAUDE_CODE_USE_BEDROCK:'1',
+  ANTHROPIC_BASE_URL:'https://anthropic.example',
+  OPENAI_BASE_URL:'https://openai.example',
+  GEMINI_MODEL:'gemini-helium',
+  GOOGLE_CLOUD_PROJECT:'demo-proj',
+ }
+ const baseEnv:Record<string,string>={
+  ...keptKeys,
+  ORKESTRA_STUDIO_TOKEN:'studio-secret',
+  OPENAI_API_KEY:'openai-secret',
+  ANTHROPIC_API_KEY:'anthropic-secret',
+  ANTHROPIC_AUTH_TOKEN:'anthropic-auth-secret',
+  GEMINI_API_KEY:'gemini-secret',
+  GOOGLE_API_KEY:'google-secret',
+ }
+ for(const k of commonKeys)baseEnv[k]=`val-${k}`
+ const snapshot={...baseEnv}
+ const providers:Provider[]=['codex','claude','agy']
+ const accesses:Access[]=['read','edit','auto']
+
+ for(const provider of providers){
+  for(const access of accesses){
+   const out=buildManagerEnv(baseEnv,provider,access)
+   assert.deepEqual(baseEnv,snapshot,`${provider}/${access}: baseEnv must not be mutated`)
+   assert.equal('ORKESTRA_STUDIO_TOKEN' in out,false,`${provider}/${access}: token removed`)
+
+   for(const [k,v] of Object.entries(keptKeys)){
+    assert.equal(out[k],v,`${provider}/${access}: keeps ${k}`)
+   }
+
+   if(access==='auto'){
+    const expected={...snapshot}
+    delete (expected as Record<string,string|undefined>).ORKESTRA_STUDIO_TOKEN
+    assert.deepEqual(out,expected,`${provider}/auto: unchanged except token`)
+   }else{
+    for(const k of commonKeys){
+     assert.equal(k in out,false,`${provider}/${access}: removes ${k}`)
+    }
+    assert.equal(out.OPENAI_API_KEY,provider==='codex'?'openai-secret':undefined,`${provider}/${access}: OPENAI_API_KEY`)
+    assert.equal('OPENAI_API_KEY' in out,provider==='codex',`${provider}/${access}: OPENAI_API_KEY presence`)
+    assert.equal(out.ANTHROPIC_API_KEY,provider==='claude'?'anthropic-secret':undefined,`${provider}/${access}: ANTHROPIC_API_KEY`)
+    assert.equal('ANTHROPIC_API_KEY' in out,provider==='claude',`${provider}/${access}: ANTHROPIC_API_KEY presence`)
+    assert.equal(out.ANTHROPIC_AUTH_TOKEN,provider==='claude'?'anthropic-auth-secret':undefined,`${provider}/${access}: ANTHROPIC_AUTH_TOKEN`)
+    assert.equal('ANTHROPIC_AUTH_TOKEN' in out,provider==='claude',`${provider}/${access}: ANTHROPIC_AUTH_TOKEN presence`)
+    const keepsGemini=provider==='agy'||access==='edit'
+    assert.equal(out.GEMINI_API_KEY,keepsGemini?'gemini-secret':undefined,`${provider}/${access}: GEMINI_API_KEY`)
+    assert.equal('GEMINI_API_KEY' in out,keepsGemini,`${provider}/${access}: GEMINI_API_KEY presence`)
+    assert.equal(out.GOOGLE_API_KEY,keepsGemini?'google-secret':undefined,`${provider}/${access}: GOOGLE_API_KEY`)
+    assert.equal('GOOGLE_API_KEY' in out,keepsGemini,`${provider}/${access}: GOOGLE_API_KEY presence`)
+   }
+  }
+ }
+})
+
+test('buildManagerEnv keeps GEMINI_API_KEY and GOOGLE_API_KEY on claude edit and removes them on claude read',()=>{
+ const baseEnv:Record<string,string>={
+  HOME:'/tmp/home',
+  ANTHROPIC_API_KEY:'anthropic-secret',
+  GEMINI_API_KEY:'gemini-secret',
+  GOOGLE_API_KEY:'google-secret',
+  ORKESTRA_STUDIO_TOKEN:'studio-secret',
+ }
+ const editOut=buildManagerEnv(baseEnv,'claude','edit')
+ assert.equal(editOut.GEMINI_API_KEY,'gemini-secret')
+ assert.equal(editOut.GOOGLE_API_KEY,'google-secret')
+ assert.equal('ORKESTRA_STUDIO_TOKEN' in editOut,false)
+ const readOut=buildManagerEnv(baseEnv,'claude','read')
+ assert.equal('GEMINI_API_KEY' in readOut,false)
+ assert.equal('GOOGLE_API_KEY' in readOut,false)
+ assert.equal('ORKESTRA_STUDIO_TOKEN' in readOut,false)
+})
+
+test('commandForRole enforces disallowedTools on Claude read without changing edit or auto args',()=>{
+ const base={role:'single' as const,provider:'claude' as Provider,model:'claude-opus-5-5',effort:'high',thread:'th-1',dir:'/p',briefs:'/b',prompt:'x',skillDir:'/s',bin:'claude',teamMode:false}
+ const prefix=['-p','--input-format','stream-json','--output-format','stream-json','--verbose','--model','claude-opus-5-5','--effort','high','--resume','th-1','--add-dir','/b','/s']
+ const py=process.platform==='win32'?'python':'python3'
+ const engCmd=`node "${join('/s','engine.mjs')}"`
+ const allow=[engCmd,join('/s','opus-worker'),`${py} ${join('/s','learn.py')}`,...EDIT_DEV_COMMANDS]
+
+ const read=commandForRole({...base,access:'read'})
+ assert.deepEqual(read.args,[...prefix,'--permission-mode','plan','--disallowedTools','Bash,Edit,Write,MultiEdit,NotebookEdit'])
+
+ const edit=commandForRole({...base,access:'edit'})
+ assert.deepEqual(edit.args,[...prefix,'--permission-mode','acceptEdits','--allowedTools',...allow.map(c=>`Bash(${c}:*)`)])
+
+ const auto=commandForRole({...base,access:'auto'})
+ assert.deepEqual(auto.args,[...prefix,'--dangerously-skip-permissions'])
+})
+
+test('turn() applies buildManagerEnv and preserves team-mode Claude credential stripping',async()=>{
+ const tmp=mkdtempSync(join(tmpdir(),'orkestra-env-hardening-'))
+ try{
+  const sourceEnv:Record<string,string>={
+   HOME:'/tmp/home',
+   PATH:'/usr/bin:/bin',
+   ORKESTRA_STUDIO_TOKEN:'studio-secret',
+   GITHUB_TOKEN:'gh-secret',
+   OPENAI_API_KEY:'openai-secret',
+   ANTHROPIC_API_KEY:'anthropic-secret',
+   ANTHROPIC_AUTH_TOKEN:'anthropic-auth-secret',
+   ANTHROPIC_BASE_URL:'https://anthropic.example',
+   CLAUDE_CODE_USE_BEDROCK:'1',
+   GEMINI_API_KEY:'gemini-secret',
+  }
+  const spawnEnvs:(NodeJS.ProcessEnv|undefined)[]=[]
+  const makeSpawn=(respond:(idx:number)=>any[])=>((_cmd:string,_args:readonly string[]=[],opts?:{env?:NodeJS.ProcessEnv})=>{
+   const idx=spawnEnvs.length
+   spawnEnvs.push(opts?.env)
+   const stdin=new PassThrough()
+   const stdout=new PassThrough()
+   const stderr=new PassThrough()
+   const child=new EventEmitter() as EventEmitter&{
+    stdin:PassThrough;stdout:PassThrough;stderr:PassThrough
+    exitCode:number|null;signalCode:NodeJS.Signals|null;pid:number|undefined
+    kill:()=>boolean
+   }
+   child.stdin=stdin;child.stdout=stdout;child.stderr=stderr
+   child.exitCode=null;child.signalCode=null;child.pid=undefined
+   child.kill=()=>true
+   setImmediate(()=>{
+    for(const ev of respond(idx))stdout.write(JSON.stringify(ev)+'\n')
+    child.exitCode=0
+    stdout.end();stderr.end()
+    child.emit('close',0)
+   })
+   return child as unknown as ChildProcess
+  }) as unknown as typeof spawn
+
+  let authEnv:NodeJS.ProcessEnv|undefined
+  const team=newSession({
+   project:'p',
+   provider:'claude',
+   model:'claude-opus-5-5',
+   effort:'high',
+   access:'edit',
+   team:{ceo:'codex',ceoEffort:'high'},
+  },'check env')
+  const outcome=await turn(team,tmp,tmp,'check env',()=>{},{
+   spawn:makeSpawn(idx=>idx===0
+    ?[{type:'thread.started',thread_id:'ceo-env'},{type:'item.completed',item:{type:'agent_message',text:'decision'}},{type:'turn.completed',usage:{}}]
+    :[{type:'system',subtype:'init',session_id:team.thread},{type:'assistant',message:{content:[{type:'text',text:'pm ok'}]}},{type:'result',is_error:false,usage:{}}]
+   ),
+   verifyClaudeAuth:async(_bin,env)=>{authEnv=env;return {ok:true as const}},
+   available:{codex:true,claude:true},
+   binaries:{codex:'/fake/codex',claude:'/fake/claude'},
+   env:sourceEnv,
+   skillDir:'/fake/skill',
+  })
+  assert.equal(outcome,'completed')
+  assert.ok(authEnv)
+  assert.equal(spawnEnvs.length,2)
+  for(const k of ['ORKESTRA_STUDIO_TOKEN','GITHUB_TOKEN','OPENAI_API_KEY','ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','ANTHROPIC_BASE_URL','CLAUDE_CODE_USE_BEDROCK']){
+   assert.equal(k in authEnv!,false,`authEnv strips ${k}`)
+   assert.equal(k in spawnEnvs[1]!,false,`pm env strips ${k}`)
+  }
+  assert.equal('GEMINI_API_KEY' in authEnv!,false,'authEnv strips GEMINI_API_KEY')
+  assert.equal(spawnEnvs[1]!.GEMINI_API_KEY,'gemini-secret','pm edit env keeps GEMINI_API_KEY')
+  assert.equal(spawnEnvs[0]!.OPENAI_API_KEY,'openai-secret')
+  for(const k of ['ORKESTRA_STUDIO_TOKEN','GITHUB_TOKEN','ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','GEMINI_API_KEY','ORKESTRA_SESSION']){
+   assert.equal(k in spawnEnvs[0]!,false,`ceo env strips ${k}`)
+  }
+  assert.equal(spawnEnvs[1]!.ORKESTRA_SESSION,team.id)
+  assert.equal(spawnEnvs[0]!.PATH,'/usr/bin:/bin')
+  assert.equal(spawnEnvs[1]!.HOME,'/tmp/home')
  }finally{
   rmSync(tmp,{recursive:true,force:true})
  }

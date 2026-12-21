@@ -32,7 +32,7 @@ import {
  X,
 } from 'lucide-react'
 import type {Manager,Project,SessionInfo,Snapshot} from '../lib/types'
-import {active,api,cap,label,model} from '../lib/view'
+import {AUTH_REQUIRED_MESSAGE,active,api,cap,label,model} from '../lib/view'
 import {createRefreshThrottle} from '../lib/refreshThrottle'
 import Timeline,{Provider} from '../lib/Timeline'
 import {Dialog,Inspector,Launch,ProjectForm,ProjectSettingsDialog,type Draft} from '../lib/Dialogs'
@@ -234,8 +234,8 @@ export default function Studio(){
     setLastSync(Date.now())
     fail('')
    }
-  }catch{
-   if(id===seq.current)fail('Studio lost connection. Retrying…')
+  }catch(e){
+   if(id===seq.current)fail(e instanceof Error&&e.message===AUTH_REQUIRED_MESSAGE?e.message:'Studio lost connection. Retrying…')
   }
  },[])
 
@@ -731,7 +731,7 @@ export default function Studio(){
    <button type="button" className="icon" aria-label="New chat" onClick={()=>startNewChat()}><SquarePen size={17}/></button>
   </div>
 
-  {isChatView?<Chat
+  {isChatView?<>{error===AUTH_REQUIRED_MESSAGE&&<p className="warn" role="alert" style={{margin:'8px 16px 0'}}>{error}</p>}<Chat
    s={s}
    project={target}
    send={send}
@@ -746,7 +746,7 @@ export default function Studio(){
    onOpenActivity={()=>go(0)}
    onOpenSettings={()=>go(8)}
    onOpenBoard={projectId=>{if(projectId)changeScope(projectId);go(5)}}
-  />:<>
+  /></>:<>
    <header className="page-bar">
     <div className="page-bar-left">
      <button type="button" className="back-chat-btn" onClick={returnToChat} title={`Return to ${backLabel}`}>
@@ -778,7 +778,7 @@ export default function Studio(){
    </header>
 
    <div className="content">
-    {error&&page!==0&&<p className="warn" role="alert">{error}</p>}
+    {error&&(page!==0||error===AUTH_REQUIRED_MESSAGE)&&<p className="warn" role="alert">{error}</p>}
     <div className="spread headline">
      <div>
       <h1>{titles[page]}</h1>

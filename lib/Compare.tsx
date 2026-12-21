@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ArrowLeftRight, FileText, RefreshCw } from 'lucide-react';
 import type { Run } from './types';
-import { api, cap, clock, duration, fmt, label, model, time } from './view';
+import { AUTH_REQUIRED_MESSAGE, api, cap, clock, duration, fmt, label, model, time } from './view';
 
 type Pane = 'report' | 'brief' | 'diff';
 type FetchState = { run?: Run; loading: boolean; error?: string };
@@ -69,8 +69,8 @@ export default function Compare({ runs, initial }: { runs: Run[]; initial?: stri
     try {
       const data = await api(undefined, id);
       if (ref.current === seq) set({ run: data, loading: false });
-    } catch {
-      if (ref.current === seq) set((prev) => ({ ...prev, loading: false, error: 'Failed to load run details.' }));
+    } catch (e) {
+      if (ref.current === seq) set((prev) => ({ ...prev, loading: false, error: e instanceof Error && e.message === AUTH_REQUIRED_MESSAGE ? e.message : 'Failed to load run details.' }));
     }
   }, []);
 

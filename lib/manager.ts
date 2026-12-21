@@ -323,7 +323,11 @@ export function commandForRole(spec:RoleCommandSpec):{cmd:string;args:string[];s
   const py=windows?'python':'python3'
   const engCmd=`node "${join(spec.skillDir,'engine.mjs')}"`
   const allow=[engCmd,join(spec.skillDir,'opus-worker'),`${py} ${join(spec.skillDir,'learn.py')}`,...EDIT_DEV_COMMANDS]
-  const perm=access==='read'?['--permission-mode','plan']:access==='edit'?['--permission-mode','acceptEdits','--allowedTools',...allow.map(c=>`Bash(${c}:*)`)]:['--dangerously-skip-permissions']
+  const perm=access==='read'
+   ?['--permission-mode','plan','--disallowedTools','Bash,Edit,Write,MultiEdit,NotebookEdit']
+   :access==='edit'
+    ?['--permission-mode','acceptEdits','--allowedTools',...allow.map(c=>`Bash(${c}:*)`)]
+    :['--dangerously-skip-permissions']
   const teamFlags=spec.teamMode?['--safe-mode','--setting-sources','']:[]
   const streamInput=spec.role==='single'&&!spec.teamMode
   return {
@@ -410,12 +414,54 @@ export function parseEvent(s:Session,ev:any,add:(role:Message['role'],text:strin
  parseProviderEvent(s.provider,ev,id=>{s.thread=id},add,usage)
 }
 
-function buildSpawnEnv(provider:Provider,teamMode:boolean,role:'single'|'ceo'|'pm',sourceEnv:EnvMap,extraEnv:Record<string,string>|undefined,sessionId:string):NodeJS.ProcessEnv{
- let base:EnvMap
- if(provider==='claude'&&teamMode){
-  base=stripClaudeCredentialEnv(sourceEnv)
- }else{
-  base={...sourceEnv}
+const MANAGER_STRIP_COMMON_ENV_KEYS=[
+ 'AWS_ACCESS_KEY_ID',
+ 'AWS_SECRET_ACCESS_KEY',
+ 'AWS_SESSION_TOKEN',
+ 'AWS_BEARER_TOKEN_BEDROCK',
+ 'GITHUB_TOKEN',
+ 'GH_TOKEN',
+ 'GITLAB_TOKEN',
+ 'NPM_TOKEN',
+ 'NODE_AUTH_TOKEN',
+ 'HF_TOKEN',
+ 'HUGGING_FACE_HUB_TOKEN',
+ 'AZURE_CLIENT_SECRET',
+ 'AZURE_OPENAI_API_KEY',
+ 'SLACK_BOT_TOKEN',
+ 'STRIPE_SECRET_KEY',
+ 'DATABASE_URL',
+] as const
+
+export function buildManagerEnv(baseEnv:EnvMap,provider:Provider,access:Access):NodeJS.ProcessEnv{
+ const blocked=new Set<string>(['ORKESTRA_STUDIO_TOKEN'])
+ if(access==='read'||access==='edit'){
+  for(const k of MANAGER_STRIP_COMMON_ENV_KEYS)blocked.add(k)
+  if(provider!=='codex')blocked.add('OPENAI_API_KEY')
+  if(provider!=='claude'){
+   blocked.add('ANTHROPIC_API_KEY')
+   blocked.add('ANTHROPIC_AUTH_TOKEN')
+  }
+  if(provider!=='agy'&&access==='read'){
+   blocked.add('GEMINI_API_KEY')
+   blocked.add('GOOGLE_API_KEY')
+  }
+ }
+ const out:EnvMap={}
+ for(const [k,v] of Object.entries(baseEnv)){
+  if(blocked.has(k.toUpperCase()))continue
+  out[k]=v
+ }
+ return out as NodeJS.ProcessEnv
+}
+
+function buildSpawnEnv(provider:Provider,teamMode:boolean,role:'single'|'ceo'|'pm',access:Access,sourceEnv:EnvMap,extraEnv:Record<string,string>|undefined,sessionId:string):NodeJS.ProcessEnv{
+ const effectiveAccess:Access=role==='ceo'?'read':access
+ const filtered=provider==='claude'&&teamMode
+  ?stripClaudeCredentialEnv(sourceEnv)
+  :sourceEnv
+ const base=buildManagerEnv(filtered,provider,effectiveAccess)
+ if(!(provider==='claude'&&teamMode)){
   for(const k of ['CLAUDECODE','CLAUDE_CODE_ENTRYPOINT','CLAUDE_CODE_SSE_PORT'])delete base[k]
  }
  const out:EnvMap={...base,...extraEnv,NO_COLOR:'1'}
@@ -495,7 +541,7 @@ async function runRoleProcess(opts:{
  const first=!spec.thread
  const cmdSpec=commandForRole(spec)
  if(cmdSpec.newThread)setThread(cmdSpec.newThread)
- const env=buildSpawnEnv(spec.provider,spec.teamMode,spec.role,sourceEnv,cmdSpec.env,s.id)
+ const env=buildSpawnEnv(spec.provider,spec.teamMode,spec.role,spec.access,sourceEnv,cmdSpec.env,s.id)
  const child:ChildProcess=spawnImpl(cmdSpec.cmd,cmdSpec.args,{
   cwd:spec.dir,
   detached:!windows,
@@ -890,7 +936,7 @@ export async function turn(
   if(!claudeBin){pushErr('Claude Code is unavailable. Team mode does not substitute or downgrade roles.',claudeAgent);return outcome}
 
   const verifyAuth=deps?.verifyClaudeAuth??((path:string,env:NodeJS.ProcessEnv,signal:AbortSignal)=>verifyClaudeSubscription({claudePath:path,env,signal}))
-  const authRes=await verifyAuth(claudeBin,stripClaudeCredentialEnv(sourceEnv),abort.signal)
+  const authRes=await verifyAuth(claudeBin,buildManagerEnv(stripClaudeCredentialEnv(sourceEnv),'claude','read'),abort.signal)
   if(cancelled){pushStop('ceo');return outcome}
   if(!authRes.ok){pushErr(authRes.error,claudeAgent);return outcome}
   if(cancelled){pushStop('ceo');return outcome}

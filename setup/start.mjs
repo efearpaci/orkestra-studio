@@ -1,6 +1,6 @@
 import {spawn,spawnSync} from 'node:child_process'
 import {existsSync,readFileSync,writeFileSync,readdirSync} from 'node:fs'
-import {createHash} from 'node:crypto'
+import {createHash,randomBytes} from 'node:crypto'
 import {connect} from 'node:net'
 import {setTimeout as delay} from 'node:timers/promises'
 import {fileURLToPath} from 'node:url'
@@ -34,16 +34,21 @@ if(!matches('.next/studio-build',build)||!existsSync('.next/BUILD_ID')){
  writeFileSync('.next/studio-build',build)
 }
 if(process.argv.includes('--prepare'))process.exit(0)
+const token=randomBytes(32).toString('base64url')
+const launchUrl=url+'/?token='+token
 console.log('Starting Studio at '+url)
-const child=spawn(process.execPath,['--import','tsx','server.ts'],{stdio:'inherit'})
+const child=spawn(process.execPath,['--import','tsx','server.ts'],{
+ stdio:'inherit',
+ env:{...process.env,ORKESTRA_STUDIO_TOKEN:token},
+})
 child.on('exit',code=>process.exit(code??1))
 for(let i=0;i<90;i++){
  await delay(500)
  try{
-  const res=await fetch(url+'/api/studio',{headers:{'x-orkestra':'1'},signal:AbortSignal.timeout(2000)})
+  const res=await fetch(url+'/api/studio',{headers:{'x-orkestra':'1','cookie':'orkestra_auth='+token},signal:AbortSignal.timeout(2000)})
   if(!res.ok)continue
-  if(win)spawnSync('rundll32.exe',['url.dll,FileProtocolHandler',url])
-  else spawnSync('open',[url])
+  if(win)spawnSync('rundll32.exe',['url.dll,FileProtocolHandler',launchUrl])
+  else spawnSync('open',[launchUrl])
   break
  }catch{}
 }
