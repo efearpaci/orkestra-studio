@@ -4,11 +4,13 @@
 import {spawn,type ChildProcess} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {homedir} from 'node:os'
-import {join} from 'node:path'
-import {mkdir} from 'node:fs/promises'
+import {join,resolve} from 'node:path'
+import {lstat,mkdir} from 'node:fs/promises'
 import {windows,agy,claude,codex} from './platform'
 import {empty,clean} from './runner'
 import {DISPATCH_PREFIX,isDispatch,dispatchPrompt} from './handoff'
+import {appendImagePrompt,formatAttachmentFallbackTitle,type PromptImage} from './attachments'
+import {uploadsDirFor,verifiedUploadsDir} from './uploads'
 import {
  MAX_CEO_DECISION,
  MAX_PM_ANSWER,
@@ -22,7 +24,9 @@ import {
  verifyClaudeSubscription,
  type EnvMap,
 } from './team'
-import type {Session,SessionInfo,Manager,Message,MessageAgent,Access,Provider,Usage,TeamPlan} from './types'
+import type {Session,SessionInfo,Manager,Message,MessageAgent,Access,Attachment,Provider,Usage,TeamPlan} from './types'
+
+export type TurnAttachments={items:Attachment[];paths:PromptImage[];uploadDir?:string}
 
 const home=homedir()
 const skill=join(home,'.agents','skills','orkestra')
@@ -81,16 +85,18 @@ Use submit PLAN.json then wait JOBID (or status/cancel JOBID) only when detached
 `}Keep replies concise and direct; summarize what each worker did and what you verified.${withUserHeader?'\n\nUser message:\n':''}`
 }
 
-export function buildPrompt(s:Session,dir:string,briefs:string,text:string,first:boolean){
+export function buildPrompt(s:Session,dir:string,briefs:string,text:string,first:boolean,images?:readonly PromptImage[]){
  const instBlock=formatProjectInstructions(s.instructions)
+ let prompt:string
  if(s.access!=='read'&&isDispatch(text)){
-  return injectBeforeMarker(dispatchPrompt(text,first,dir),'\n\nUser request:\n',instBlock)
- }
- if(!first){
+  prompt=injectBeforeMarker(dispatchPrompt(text,first,dir),'\n\nUser request:\n',instBlock)
+ }else if(!first){
   const reminder=s.access==='read'?'Reminder: READ ONLY — no edits or workers. Keep replies direct and concise.':followupPolicy
-  return instBlock?`${reminder}\n\n${instBlock}\n\nUser message:\n${text}`:`${reminder}\n\nUser message:\n${text}`
+  prompt=instBlock?`${reminder}\n\n${instBlock}\n\nUser message:\n${text}`:`${reminder}\n\nUser message:\n${text}`
+ }else{
+  prompt=instBlock?`${preamble(s,dir,briefs,false)}\n\n${instBlock}\n\nUser message:\n${text}`:preamble(s,dir,briefs,true)+text
  }
- return instBlock?`${preamble(s,dir,briefs,false)}\n\n${instBlock}\n\nUser message:\n${text}`:preamble(s,dir,briefs,true)+text
+ return appendImagePrompt(prompt,images,s.provider)
 }
 
 function getLastPmAnswer(messages:readonly Message[],beforeIndex:number):string|undefined{
@@ -111,7 +117,7 @@ function getLastPmAnswer(messages:readonly Message[],beforeIndex:number):string|
  return undefined
 }
 
-export function buildCeoPrompt(s:Session,dir:string,text:string,first:boolean,lastPmAnswer?:string){
+export function buildCeoPrompt(s:Session,dir:string,text:string,first:boolean,lastPmAnswer?:string,images?:readonly PromptImage[]){
  if(!s.team)throw Error('Team configuration required for CEO prompt.')
  const ceoProvider=s.team.ceo
  const pmProvider=oppositeProvider(ceoProvider)
@@ -127,7 +133,7 @@ export function buildCeoPrompt(s:Session,dir:string,text:string,first:boolean,la
  const hardRules='HARD RULES: READ ONLY — use only built-in read-only tools (Read, Glob, Grep on Claude) to issue a concise, authoritative project decision (scope, constraints, risks, priorities, acceptance criteria). Do NOT edit files, run shell commands, write plan files, spawn subagents, launch workers or jobs, invoke engine.mjs or opus-worker, or output a /dispatch JSON proposal. A Team plan does NOT authorize Opus workers; Opus workers require explicit user permission in this chat and must never go through the engine.'
  if(s.access!=='read'&&isDispatch(text)){
   const request=text.slice(DISPATCH_PREFIX.length).trim()
-  return [
+  return appendImagePrompt([
    roleNote,
    ...(first?[`Project folder: ${dir}`]:[]),
    'Proposal framing mode for this turn only: DO NOT execute tools, run commands, edit files, spawn subagents, launch workers, or output a standalone JSON proposal.',
@@ -136,7 +142,7 @@ export function buildCeoPrompt(s:Session,dir:string,text:string,first:boolean,la
    instBlock,
    lastPmBlock,
    `User request:\n${request}`,
-  ].filter(Boolean).join('\n\n')
+  ].filter(Boolean).join('\n\n'),images,ceoProvider)
  }
  const sessionAccessNote=s.access==='read'
   ?'Session access: READ ONLY for both CEO and Project Manager — no edits, no workers, no proposals.'
@@ -144,12 +150,13 @@ export function buildCeoPrompt(s:Session,dir:string,text:string,first:boolean,la
  const header=first
   ?`${roleNote} Project folder: ${dir}\n${sessionAccessNote}\n${hardRules}`
   :`Reminder: ${roleNote} ${sessionAccessNote} ${hardRules}`
- return [header,instBlock,lastPmBlock,'Keep your decision concise and directive for the Project Manager.',`User message:\n${text}`].filter(Boolean).join('\n\n')
+ return appendImagePrompt([header,instBlock,lastPmBlock,'Keep your decision concise and directive for the Project Manager.',`User message:\n${text}`].filter(Boolean).join('\n\n'),images,ceoProvider)
 }
 
-export function buildPmPrompt(s:Session,dir:string,briefs:string,text:string,first:boolean,ceoDecision:string,skillDir=skill){
+export function buildPmPrompt(s:Session,dir:string,briefs:string,text:string,first:boolean,ceoDecision:string,skillDir=skill,images?:readonly PromptImage[]){
  if(!s.team)throw Error('Team configuration required for PM prompt.')
  const ceoProvider=s.team.ceo
+ const pmProvider=oppositeProvider(ceoProvider)
  const boundedCeo=boundCeoDecision(ceoDecision,MAX_CEO_DECISION)
  const instBlock=formatProjectInstructions(s.instructions)
  const teamNote='Team mode note: A Team plan does NOT imply extra authorization for Opus workers. Opus workers require explicit user permission in this chat and must never be routed through the engine.'
@@ -161,16 +168,63 @@ export function buildPmPrompt(s:Session,dir:string,briefs:string,text:string,fir
  ].join('\n')
  if(s.access!=='read'&&isDispatch(text)){
   const block=[teamNote,'Follow the CEO decision below unless blocked or constrained by user instructions, access limits, Opus worker permissions, or approval gates. When unblocked, reply with ONLY the standalone raw JSON object (no prose before or after, no markdown code fences). If blocked or in conflict with those constraints, reply plainly reporting the issue instead of outputting a JSON proposal.',instBlock,ceoBlock].filter(Boolean).join('\n\n')
-  return injectBeforeMarker(dispatchPrompt(text,first,dir),'\n\nUser request:\n',block)
+  return appendImagePrompt(injectBeforeMarker(dispatchPrompt(text,first,dir),'\n\nUser request:\n',block),images,pmProvider)
  }
  const header=first
   ?preamble(s,dir,briefs,false,skillDir)
   :(s.access==='read'?'Reminder: READ ONLY — no edits or workers. Keep replies direct and concise.':followupPolicy)
- return [header,teamNote,instBlock,ceoBlock,`User message:\n${text}`].filter(Boolean).join('\n\n')
+ return appendImagePrompt([header,teamNote,instBlock,ceoBlock,`User message:\n${text}`].filter(Boolean).join('\n\n'),images,pmProvider)
 }
 
-type Live={child?:ChildProcess;cancel:()=>void}
+export class PreClaimError extends Error{
+ readonly preClaim=true as const
+ constructor(message:string){
+  super(message)
+  this.name='PreClaimError'
+ }
+}
+
+export type TurnOutcome='completed'|'cancelled'|'failed'
+export type InjectInput={text:string;images?:readonly PromptImage[];items?:readonly Attachment[]}
+export type Live={child?:ChildProcess;cancel:()=>void;inject?:(input:InjectInput)=>Promise<boolean>;closeStdin?:()=>void;canReadUploads?:boolean;changed?:()=>void}
 export const running=new Map<string,Live>()
+
+export function supportsLiveInput(provider:Provider,teamMode:boolean):boolean{
+ return provider==='claude'&&!teamMode
+}
+
+export function formatStreamJsonUserMessage(text:string):string{
+ return JSON.stringify({
+  type:'user',
+  message:{
+   role:'user',
+   content:text,
+  },
+ })+'\n'
+}
+
+export async function injectIntoSession(s:Session,input:InjectInput):Promise<Message|null>{
+ const live=running.get(s.id)
+ if(!live?.inject)return null
+ const hasImages=Boolean(input.images?.length||input.items?.length)
+ if(hasImages&&!live.canReadUploads)return null
+ const ok=await live.inject(input)
+ if(!ok)return null
+ const now=Date.now()
+ const msg:Message={
+  id:randomUUID(),
+  role:'user',
+  text:input.text,
+  at:now,
+  ...(input.items?.length?{images:[...input.items]}:{}),
+  delivery:'delivered',
+ }
+ s.messages.push(msg)
+ if(s.messages.length>600)s.messages.splice(0,s.messages.length-600)
+ s.updated=now
+ live.changed?.()
+ return msg
+}
 
 export type TurnDeps={
  spawn?:typeof spawn
@@ -179,6 +233,9 @@ export type TurnDeps={
  binaries?:Partial<Record<Provider,string>>
  env?:EnvMap
  skillDir?:string
+ onClaim?:(live:Live)=>void
+ onBeforeRelease?:(outcome:TurnOutcome)=>void
+ claudeResultGraceMs?:number
 }
 
 function killTree(child:ChildProcess,directKill=false){
@@ -209,8 +266,9 @@ type RoleCommandSpec={
  skillDir:string
  bin:string
  teamMode:boolean
+ uploadDir?:string
 }
-export function commandForRole(spec:RoleCommandSpec):{cmd:string;args:string[];stdin?:string;env?:Record<string,string>;newThread?:string}{
+export function commandForRole(spec:RoleCommandSpec):{cmd:string;args:string[];stdin?:string;streamInput?:boolean;env?:Record<string,string>;newThread?:string}{
  const access:Access=spec.role==='ceo'?'read':spec.access
  if(spec.provider==='claude'){
   const assignedThread=spec.thread||randomUUID()
@@ -231,6 +289,7 @@ export function commandForRole(spec:RoleCommandSpec):{cmd:string;args:string[];s
      '--disable-slash-commands',
      '--strict-mcp-config',
      '--permission-mode','plan',
+     ...(spec.uploadDir?['--add-dir',spec.uploadDir]:[]),
      '--tools','Read,Glob,Grep',
      '--allowedTools','Read,Glob,Grep',
     ],
@@ -243,10 +302,12 @@ export function commandForRole(spec:RoleCommandSpec):{cmd:string;args:string[];s
   const allow=[engCmd,join(spec.skillDir,'opus-worker'),`${py} ${join(spec.skillDir,'learn.py')}`,...EDIT_DEV_COMMANDS]
   const perm=access==='read'?['--permission-mode','plan']:access==='edit'?['--permission-mode','acceptEdits','--allowedTools',...allow.map(c=>`Bash(${c}:*)`)]:['--dangerously-skip-permissions']
   const teamFlags=spec.teamMode?['--safe-mode','--setting-sources','']:[]
+  const streamInput=spec.role==='single'&&!spec.teamMode
   return {
    cmd:spec.bin,
-   stdin:spec.prompt,
-   args:[...teamFlags,'-p','--output-format','stream-json','--verbose','--model',spec.model,'--effort',spec.effort,...threadArgs,'--add-dir',spec.briefs,spec.skillDir,...perm],
+   stdin:streamInput?formatStreamJsonUserMessage(spec.prompt):spec.prompt,
+   ...(streamInput?{streamInput:true}:{}),
+   args:[...teamFlags,'-p',...(streamInput?['--input-format','stream-json']:[]),'--output-format','stream-json','--verbose','--model',spec.model,'--effort',spec.effort,...threadArgs,'--add-dir',spec.briefs,spec.skillDir,...(spec.uploadDir?['--add-dir',spec.uploadDir]:[]),...perm],
    env:{BASH_DEFAULT_TIMEOUT_MS:'1800000',BASH_MAX_TIMEOUT_MS:'3600000'},
    ...(spec.thread?{}:{newThread:assignedThread}),
   }
@@ -285,7 +346,7 @@ function parseProviderEvent(
    if(c.type==='text'&&c.text?.trim())add('assistant',c.text)
    else if(c.type==='tool_use')add('tool',toolLine(c.name,c.input))
   }
-  else if(ev.type==='user')for(const c of ev.message?.content||[]){if(c.type==='tool_result'&&c.is_error)add('tool','↳ '+short(typeof c.content==='string'?c.content:JSON.stringify(c.content),200))}
+  else if(ev.type==='user'&&Array.isArray(ev.message?.content))for(const c of ev.message.content){if(c.type==='tool_result'&&c.is_error)add('tool','↳ '+short(typeof c.content==='string'?c.content:JSON.stringify(c.content),200))}
   else if(ev.type==='result'){
    const u=ev.usage||{}
    usage({input:(u.input_tokens||0)+(u.cache_creation_input_tokens||0),output:u.output_tokens||0,cached:u.cache_read_input_tokens||0,thinking:u.output_tokens_details?.thinking_tokens||0})
@@ -376,6 +437,8 @@ type RoleOutcome={
  lastError:string
 }
 
+const DEFAULT_CLAUDE_RESULT_GRACE_MS=2500
+
 async function runRoleProcess(opts:{
  s:Session
  spec:RoleCommandSpec
@@ -386,9 +449,11 @@ async function runRoleProcess(opts:{
  sourceEnv:EnvMap
  isCancelled:()=>boolean
  setLiveChild:(child:ChildProcess|undefined)=>void
+ setLiveInject:(inject:((input:InjectInput)=>Promise<boolean>)|undefined,closeStdin?:()=>void,canReadUploads?:boolean)=>void
+ claudeResultGraceMs:number
  changed:(final?:boolean)=>void
 }):Promise<RoleOutcome>{
- const {s,spec,agent,setThread,spawnImpl,directKill,sourceEnv,isCancelled,setLiveChild,changed}=opts
+ const {s,spec,agent,setThread,spawnImpl,directKill,sourceEnv,isCancelled,setLiveChild,setLiveInject,claudeResultGraceMs,changed}=opts
  const now=()=>Date.now()
  const first=!spec.thread
  const cmdSpec=commandForRole(spec)
@@ -402,10 +467,99 @@ async function runRoleProcess(opts:{
   stdio:[cmdSpec.stdin===undefined?'ignore':'pipe','pipe','pipe'],
  })
  setLiveChild(child)
- if(isCancelled())killTree(child,directKill)
+ let stdinClosed=false
+ let stdinErrored=false
+ let injectedCount=0
+ let resultsSeen=0
+ let graceTimer:ReturnType<typeof setTimeout>|undefined
+ const pendingWrites=new Set<(ok:boolean)=>void>()
+ const failPendingWrites=()=>{
+  for(const settle of pendingWrites)settle(false)
+  pendingWrites.clear()
+ }
+ const clearGrace=()=>{
+  if(graceTimer){clearTimeout(graceTimer);graceTimer=undefined}
+ }
+ const closeStdin=()=>{
+  clearGrace()
+  failPendingWrites()
+  if(stdinClosed)return
+  stdinClosed=true
+  setLiveInject(undefined,undefined)
+  try{if(child.stdin&&!child.stdin.destroyed)child.stdin.end()}catch{}
+ }
+ const markClosed=()=>{
+  stdinClosed=true
+  clearGrace()
+  failPendingWrites()
+  setLiveInject(undefined,undefined)
+ }
+ child.once('exit',markClosed)
+ child.once('close',markClosed)
+ child.once('error',markClosed)
  if(cmdSpec.stdin!==undefined){
-  child.stdin?.on('error',()=>{})
-  child.stdin?.end(cmdSpec.stdin)
+  child.stdin?.on('error',()=>{
+   stdinErrored=true
+   failPendingWrites()
+   if(cmdSpec.streamInput)closeStdin()
+  })
+  if(cmdSpec.streamInput){
+   try{child.stdin?.write(cmdSpec.stdin)}catch{closeStdin()}
+   if(!stdinClosed&&!stdinErrored&&child.stdin){
+    setLiveInject((input:InjectInput):Promise<boolean>=>{
+     const stdin=child.stdin
+     if(isCancelled()||stdinClosed||stdinErrored||child.exitCode!==null||child.signalCode!==null||!stdin||stdin.destroyed||stdin.writableEnded||!stdin.writable)return Promise.resolve(false)
+     const hasImages=Boolean(input.images?.length||input.items?.length)
+     if(hasImages&&!spec.uploadDir)return Promise.resolve(false)
+     const baseText=s.access!=='read'&&isDispatch(input.text)
+      ?dispatchPrompt(input.text,false,spec.dir)
+      :input.text
+     const payload=appendImagePrompt(baseText,input.images,'claude')
+     if(!payload.trim())return Promise.resolve(false)
+     return new Promise<boolean>(resolveWrite=>{
+      let settled=false
+      const finish=(ok:boolean)=>{
+       if(settled)return
+       settled=true
+       pendingWrites.delete(finish)
+       if(ok&&!stdinClosed&&!stdinErrored){
+        injectedCount++
+        resolveWrite(true)
+        return
+       }
+       resolveWrite(false)
+      }
+      pendingWrites.add(finish)
+      try{
+       clearGrace()
+       stdin.write(formatStreamJsonUserMessage(payload),err=>{
+        if(err||stdinErrored){
+         stdinErrored=true
+         closeStdin()
+         finish(false)
+         return
+        }
+        if(stdinClosed||isCancelled()||child.exitCode!==null||child.signalCode!==null){
+         finish(false)
+         return
+        }
+        finish(true)
+       })
+      }catch{
+       stdinErrored=true
+       closeStdin()
+       finish(false)
+      }
+     })
+    },closeStdin,Boolean(spec.uploadDir))
+   }
+  }else{
+   child.stdin?.end(cmdSpec.stdin)
+  }
+ }
+ if(isCancelled()){
+  if(cmdSpec.streamInput)closeStdin()
+  killTree(child,directKill)
  }
  let streaming=false,buf='',err='',tick=0,sawAssistant=false,sawError=false,lastError=''
  const assistantChunks:string[]=[]
@@ -426,7 +580,23 @@ async function runRoleProcess(opts:{
  const line=(l:string)=>{
   const trimmed=l.trim()
   if(!trimmed.startsWith('{'))return
-  try{parseProviderEvent(spec.provider,JSON.parse(trimmed),id=>setThread(id),add,usage)}catch{}
+  let ev:any
+  try{ev=JSON.parse(trimmed)}catch{return}
+  if(cmdSpec.streamInput&&ev&&typeof ev==='object'){
+   if(ev.type==='result'){
+    resultsSeen++
+    const isErr=Boolean(ev.is_error||(typeof ev.subtype==='string'&&ev.subtype.startsWith('error')))
+    if(isErr||resultsSeen>injectedCount){
+     closeStdin()
+    }else{
+     clearGrace()
+     graceTimer=setTimeout(()=>closeStdin(),claudeResultGraceMs)
+    }
+   }else if(ev.type==='assistant'||ev.type==='user'||ev.type==='system'){
+    clearGrace()
+   }
+  }
+  try{parseProviderEvent(spec.provider,ev,id=>setThread(id),add,usage)}catch{}
  }
  child.stdout?.setEncoding?.('utf8')
  child.stdout?.on('data',(d:string|Buffer)=>{
@@ -445,6 +615,9 @@ async function runRoleProcess(opts:{
   child.on('error',e=>{err+=String(e);finish(-1)})
   child.on('close',c=>finish(c))
  })
+ clearGrace()
+ stdinClosed=true
+ setLiveInject(undefined,undefined)
  setLiveChild(undefined)
  if(buf)line(buf)
  const assistantText=clean(assistantChunks.join('\n\n')).trim()
@@ -466,7 +639,7 @@ function formatExitError(err:string,fallback:string):string{
  return short(tail||fallback,900)
 }
 
-// Runs one user turn. Resolves when the turn finishes (or is cancelled).
+// Runs one user turn. Resolves with the turn outcome when it finishes (or is cancelled).
 export async function turn(
  s:Session,
  dir:string,
@@ -474,38 +647,60 @@ export async function turn(
  text:string,
  changed:(final?:boolean)=>void,
  deps?:TurnDeps,
-){
+ attachments?:TurnAttachments,
+):Promise<TurnOutcome>{
  if(running.has(s.id)||s.status==='running'){
-  throw Error('The manager is still working. Wait or stop it first.')
+  throw new PreClaimError('The manager is still working. Wait or stop it first.')
  }
  const avail=deps?.available??providerAvailability()
  let teamCheck:Extract<ReturnType<typeof validateTeamChoice>,{ok:true}>|undefined
  if(s.team!==undefined){
   const checkRes=validateTeamChoice(s.team,s.provider,s.model,s.effort,s.access,avail)
-  if(!checkRes.ok)throw Error(checkRes.error)
+  if(!checkRes.ok)throw new PreClaimError(checkRes.error)
   teamCheck=checkRes
  }
  const spawnImpl=deps?.spawn??spawn
  const directKill=Boolean(deps?.spawn)
  const sourceEnv=deps?.env??process.env
  const skillDir=deps?.skillDir??skill
+ const claudeResultGraceMs=deps?.claudeResultGraceMs??DEFAULT_CLAUDE_RESULT_GRACE_MS
  const briefs=join(dataDir,'sessions',s.id)
+ const imgItems=attachments?.items||[]
+ const imgPaths=attachments?.paths||[]
+ const imgUploadDir=imgPaths.length>0?attachments?.uploadDir:undefined
+ const needsClaudeUploadDir=!teamCheck
+  ?s.provider==='claude'
+  :(teamCheck.team.ceo==='claude'||teamCheck.pmProvider==='claude')
+ let sessionUploadDir:string|undefined
+ if(needsClaudeUploadDir){
+  try{sessionUploadDir=uploadsDirFor(dataDir,s.id)}catch(e){throw new PreClaimError(e instanceof Error?e.message:String(e))}
+ }
  const now=()=>Date.now()
  let cancelled=false
+ let outcome:TurnOutcome='failed'
  const abort=new AbortController()
  const live:Live={
   cancel:()=>{
    cancelled=true
    abort.abort()
+   live.closeStdin?.()
    if(live.child)killTree(live.child,directKill)
   },
+  changed:()=>changed(),
+ }
+ const setLiveInject=(inject:((input:InjectInput)=>Promise<boolean>)|undefined,closeStdin?:()=>void,canReadUploads?:boolean)=>{
+  live.inject=inject
+  live.closeStdin=closeStdin
+  live.canReadUploads=Boolean(inject&&canReadUploads)
  }
  const pushStop=(agent?:MessageAgent)=>{
+  outcome='cancelled'
   appendMessage(s,'error','Stopped by you.',agent,false,false,now)
   s.status='idle'
   s.phase=undefined
  }
  const pushErr=(msg:string,agent?:MessageAgent)=>{
+  outcome='failed'
   appendMessage(s,'error',msg,agent,false,false,now)
   s.error=msg
   s.status='failed'
@@ -516,7 +711,8 @@ export async function turn(
  const currentUserIdx=s.messages.length
  const lastPmAnswer=teamCheck?getLastPmAnswer(s.messages,currentUserIdx):undefined
  running.set(s.id,live)
- s.messages.push({id:randomUUID(),role:'user',text,at:now()})
+ deps?.onClaim?.(live)
+ s.messages.push({id:randomUUID(),role:'user',text,at:now(),...(imgItems.length>0?{images:imgItems}:{})})
  s.status='running'
  s.phase=teamCheck?'ceo':undefined
  s.error=undefined
@@ -525,13 +721,29 @@ export async function turn(
 
  try{
   await mkdir(briefs,{recursive:true,mode:0o700})
-  if(cancelled){pushStop(teamCheck?'ceo':undefined);return}
+  let verifiedDir:string|undefined
+  if(sessionUploadDir){
+   const sessionsSt=await lstat(join(resolve(dataDir),'sessions')).catch(()=>null)
+   const sessionSt=await lstat(briefs).catch(()=>null)
+   const uploadSt=await lstat(sessionUploadDir).catch(()=>null)
+   if(
+    (!sessionsSt||(sessionsSt.isDirectory()&&!sessionsSt.isSymbolicLink()))
+    &&(!sessionSt||(sessionSt.isDirectory()&&!sessionSt.isSymbolicLink()))
+    &&(!uploadSt||(uploadSt.isDirectory()&&!uploadSt.isSymbolicLink()))
+   ){
+    await mkdir(sessionUploadDir,{recursive:true,mode:0o700}).catch(()=>{})
+    verifiedDir=(await verifiedUploadsDir(dataDir,s.id))??undefined
+   }
+  }
+  const verifiedImgUploadDir=imgUploadDir?(await verifiedUploadsDir(dataDir,s.id))??undefined:undefined
+  const roleUploadDir=verifiedImgUploadDir??verifiedDir
+  if(cancelled){pushStop(teamCheck?'ceo':undefined);return outcome}
 
   if(!teamCheck){
    const bin=resolveBinary(s.provider,deps)
-   if(!bin){pushErr(`Provider (${s.provider}) is unavailable.`);return}
+   if(!bin){pushErr(`Provider (${s.provider}) is unavailable.`);return outcome}
    const first=!s.thread
-   const outcome=await runRoleProcess({
+   const proc=await runRoleProcess({
     s,
     spec:{
      role:'single',
@@ -542,10 +754,11 @@ export async function turn(
      thread:s.thread,
      dir,
      briefs,
-     prompt:buildPrompt(s,dir,briefs,text,first),
+     prompt:buildPrompt(s,dir,briefs,text,first,imgPaths),
      skillDir,
      bin,
      teamMode:false,
+     ...(roleUploadDir?{uploadDir:roleUploadDir}:{}),
     },
     setThread:id=>{s.thread=id},
     spawnImpl,
@@ -553,23 +766,28 @@ export async function turn(
     sourceEnv,
     isCancelled:()=>cancelled,
     setLiveChild:c=>{live.child=c},
+    setLiveInject,
+    claudeResultGraceMs,
     changed,
    })
-   if(cancelled){pushStop();return}
-   if(outcome.code!==0){
-    const msg=formatExitError(outcome.err,`The manager exited with code ${outcome.code}.`)
-    if(!outcome.sawError)appendMessage(s,'error',msg,undefined,false,false,now)
+   if(cancelled){pushStop();return outcome}
+   if(proc.code!==0){
+    const msg=formatExitError(proc.err,`The manager exited with code ${proc.code}.`)
+    if(!proc.sawError)appendMessage(s,'error',msg,undefined,false,false,now)
     s.error=msg
     s.status='failed'
-   }else if(outcome.sawError){
-    s.error=outcome.lastError||'The manager reported an error.'
+    outcome='failed'
+   }else if(proc.sawError){
+    s.error=proc.lastError||'The manager reported an error.'
     s.status='failed'
-   }else if(!outcome.assistantText){
+    outcome='failed'
+   }else if(!proc.assistantText){
     pushErr('The manager returned no usable output.')
    }else{
     s.status='idle'
+    outcome='completed'
    }
-   return
+   return outcome
   }
 
   // Team mode: verify Claude subscription-only auth before launching either role.
@@ -579,21 +797,22 @@ export async function turn(
   const claudeBin=resolveBinary('claude',deps)
   const ceoBin=resolveBinary(ceoProvider,deps)
   const pmBin=resolveBinary(pmProvider,deps)
-  if(!ceoBin){pushErr(`CEO provider (${ceoProvider}) is unavailable.`,'ceo');return}
-  if(!pmBin){pushErr(`Project Manager provider (${pmProvider}) is unavailable.`,'pm');return}
-  if(!claudeBin){pushErr('Claude Code is unavailable. Team mode does not substitute or downgrade roles.',claudeAgent);return}
+  if(!ceoBin){pushErr(`CEO provider (${ceoProvider}) is unavailable.`,'ceo');return outcome}
+  if(!pmBin){pushErr(`Project Manager provider (${pmProvider}) is unavailable.`,'pm');return outcome}
+  if(!claudeBin){pushErr('Claude Code is unavailable. Team mode does not substitute or downgrade roles.',claudeAgent);return outcome}
 
   const verifyAuth=deps?.verifyClaudeAuth??((path:string,env:NodeJS.ProcessEnv,signal:AbortSignal)=>verifyClaudeSubscription({claudePath:path,env,signal}))
   const authRes=await verifyAuth(claudeBin,stripClaudeCredentialEnv(sourceEnv),abort.signal)
-  if(cancelled){pushStop('ceo');return}
-  if(!authRes.ok){pushErr(authRes.error,claudeAgent);return}
-  if(cancelled){pushStop('ceo');return}
+  if(cancelled){pushStop('ceo');return outcome}
+  if(!authRes.ok){pushErr(authRes.error,claudeAgent);return outcome}
+  if(cancelled){pushStop('ceo');return outcome}
 
   // Phase 1: CEO (always read-only).
   s.phase='ceo'
   s.updated=now()
   changed()
   const ceoFirst=!s.ceoThread
+  const ceoUploadDir=ceoProvider==='claude'?roleUploadDir:verifiedImgUploadDir
   const ceoOutcome=await runRoleProcess({
    s,
    spec:{
@@ -605,10 +824,11 @@ export async function turn(
     thread:s.ceoThread,
     dir,
     briefs,
-    prompt:buildCeoPrompt(s,dir,text,ceoFirst,lastPmAnswer),
+    prompt:buildCeoPrompt(s,dir,text,ceoFirst,lastPmAnswer,imgPaths),
     skillDir,
     bin:ceoBin,
     teamMode:true,
+    ...(ceoUploadDir?{uploadDir:ceoUploadDir}:{}),
    },
    agent:'ceo',
    setThread:id=>{s.ceoThread=id},
@@ -617,34 +837,39 @@ export async function turn(
    sourceEnv,
    isCancelled:()=>cancelled,
    setLiveChild:c=>{live.child=c},
+   setLiveInject,
+   claudeResultGraceMs,
    changed,
   })
-  if(cancelled){pushStop('ceo');return}
+  if(cancelled){pushStop('ceo');return outcome}
   if(ceoOutcome.code!==0){
    const msg=formatExitError(ceoOutcome.err,`The CEO exited with code ${ceoOutcome.code}.`)
    if(!ceoOutcome.sawError)appendMessage(s,'error',msg,'ceo',false,false,now)
    s.error=msg
    s.status='failed'
    s.phase=undefined
-   return
+   outcome='failed'
+   return outcome
   }
   if(ceoOutcome.sawError){
    s.error=ceoOutcome.lastError||'The CEO reported an error. Project Manager was not started.'
    s.status='failed'
    s.phase=undefined
-   return
+   outcome='failed'
+   return outcome
   }
   if(!ceoOutcome.assistantText){
    pushErr('The CEO returned an empty decision. Project Manager was not started.','ceo')
-   return
+   return outcome
   }
-  if(cancelled){pushStop('ceo');return}
+  if(cancelled){pushStop('ceo');return outcome}
 
   // Phase 2: Project Manager (only after successful non-empty CEO decision).
   s.phase='pm'
   s.updated=now()
   changed()
   const pmFirst=!s.thread
+  const pmUploadDir=pmProvider==='claude'?roleUploadDir:verifiedImgUploadDir
   const pmOutcome=await runRoleProcess({
    s,
    spec:{
@@ -656,10 +881,11 @@ export async function turn(
     thread:s.thread,
     dir,
     briefs,
-    prompt:buildPmPrompt(s,dir,briefs,text,pmFirst,ceoOutcome.assistantText,skillDir),
+    prompt:buildPmPrompt(s,dir,briefs,text,pmFirst,ceoOutcome.assistantText,skillDir,imgPaths),
     skillDir,
     bin:pmBin,
     teamMode:true,
+    ...(pmUploadDir?{uploadDir:pmUploadDir}:{}),
    },
    agent:'pm',
    setThread:id=>{s.thread=id},
@@ -668,27 +894,38 @@ export async function turn(
    sourceEnv,
    isCancelled:()=>cancelled,
    setLiveChild:c=>{live.child=c},
+   setLiveInject,
+   claudeResultGraceMs,
    changed,
   })
-  if(cancelled){pushStop('pm');return}
+  if(cancelled){pushStop('pm');return outcome}
   if(pmOutcome.code!==0){
    const msg=formatExitError(pmOutcome.err,`The Project Manager exited with code ${pmOutcome.code}.`)
    if(!pmOutcome.sawError)appendMessage(s,'error',msg,'pm',false,false,now)
    s.error=msg
    s.status='failed'
    s.phase=undefined
+   outcome='failed'
   }else if(pmOutcome.sawError){
    s.error=pmOutcome.lastError||'The Project Manager reported an error.'
    s.status='failed'
    s.phase=undefined
+   outcome='failed'
   }else if(!pmOutcome.assistantText){
    pushErr('The Project Manager returned no usable output.','pm')
   }else{
    s.status='idle'
+   outcome='completed'
   }
+  return outcome
  }finally{
   live.child=undefined
+  live.inject=undefined
+  live.closeStdin=undefined
+  live.canReadUploads=false
+  live.changed=undefined
   s.phase=undefined
+  deps?.onBeforeRelease?.(outcome)
   running.delete(s.id)
   s.updated=now()
   changed(true)
@@ -718,7 +955,11 @@ export function newSession(
  }
 }
 export function info(s:Session):SessionInfo{
- const {messages,instructions:_instructions,...rest}=s
+ const {messages,instructions:_instructions,queue,...rest}=s
  const last=[...messages].reverse().find(m=>m.role==='assistant'||m.role==='user')
- return {...rest,preview:(last?.text||'').replace(/\s+/g,' ').slice(0,140),count:messages.length}
+ const textPreview=(last?.text||'').replace(/\s+/g,' ').trim()
+ const preview=textPreview
+  ?textPreview.slice(0,140)
+  :(last?.images?.length?formatAttachmentFallbackTitle(last.images.length,last.images[0]?.name):'')
+ return {...rest,preview,count:messages.length,...(queue?.length?{queuedCount:queue.length}:{})}
 }

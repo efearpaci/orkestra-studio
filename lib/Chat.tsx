@@ -8,7 +8,9 @@ import {
  useRef,
  useState,
  type CSSProperties,
+ type ClipboardEvent as ReactClipboardEvent,
  type Dispatch,
+ type DragEvent as ReactDragEvent,
  type KeyboardEvent as ReactKeyboardEvent,
  type SetStateAction,
 } from 'react'
@@ -26,6 +28,7 @@ import {
  Loader2,
  MoreHorizontal,
  Network,
+ Paperclip,
  Pause,
  Pencil,
  Pin,
@@ -41,10 +44,13 @@ import {
 } from 'lucide-react'
 import type {
  Access,
+ Attachment,
  Manager,
  Message,
+ MessageDelivery,
  Project,
  Provider as ProviderId,
+ QueuedMessage,
  Session,
  SessionInfo,
  Snapshot,
@@ -56,7 +62,19 @@ import {
  clock,
  fmt,
  session as loadSession,
+ uploadImage,
 } from './view'
+import {
+ IMAGE_ACCEPT,
+ formatAttachmentFallbackTitle,
+ mimeFromFilename,
+ validateClientImageFile,
+} from './attachments'
+import {
+ DELIVERED_BADGE,
+ QUEUED_BADGE,
+ QUEUED_PAUSED_BADGE,
+} from './messageQueue'
 import {DeviceFolderDialog} from './DeviceFolderPicker'
 import {isPausedConfig} from './LiveRoster'
 import {
@@ -88,6 +106,7 @@ const MAX_DRAFT_LEN=12000
 type DispatchProposal={name:string;brief:string;mode:'plan'|'edit';effort:'medium'|'high'|'xhigh'}
 type SessionWithProposal=Session&{proposal?:DispatchProposal;proposalMessageId?:string}
 type PopoverKind=''|'plus'|'project'|'model'|'access'
+type PendingImage={key:string;file:File;name:string;mime:string;size:number;previewUrl:string}
 
 export type SessionGroup={project:string;label:string;sessions:SessionInfo[];latest:number}
 
@@ -544,6 +563,212 @@ export function reconcileDraftAfterSend(currentDraft:string,sentRaw:string):stri
  return currentDraft===sentRaw?'':currentDraft
 }
 
+export type PendingImageLike={key:string;previewUrl:string}
+
+export type DeliveryBadgeInfo={
+ kind:'delivered'|'queued'|'queued-paused'
+ label:string
+}
+
+export function chatDraftKey(sessionId:string):string{
+ return sessionId||'home'
+}
+
+export function homePendingImageKey(projectId:string):string{
+ return projectId?`home:${projectId}`:'home'
+}
+
+export function pendingImageKey(sessionId:string,homeProjectId:string):string{
+ return sessionId||homePendingImageKey(homeProjectId)
+}
+
+export function supportsLiveInput(provider:ProviderId|undefined,isTeam:boolean):boolean{
+ return provider==='claude'&&!isTeam
+}
+
+export function getSendButtonLabel(opts:{
+ isHome:boolean
+ status?:SessionInfo['status']
+ provider?:ProviderId
+ isTeam:boolean
+ queueLength:number
+}):string{
+ if(!opts.isHome&&opts.status==='running'){
+  return supportsLiveInput(opts.provider,opts.isTeam)&&opts.queueLength===0
+   ?'Send to running agent'
+   :'Queue message'
+ }
+ return 'Send message'
+}
+
+export function formatQueuedRemoveLabel(index:number,text:string,imageCount=0):string{
+ const pos=index+1
+ const clean=text.replace(/\s+/g,' ').trim()
+ if(clean){
+  const maxLen=36
+  const snippet=clean.length>maxLen?`${clean.slice(0,maxLen-3).trimEnd()}...`:clean
+  return `Remove queued message ${pos}: ${snippet}`
+ }
+ if(imageCount>0){
+  return `Remove queued message ${pos}: ${imageCount===1?'1 image':`${imageCount} images`}`
+ }
+ return `Remove queued message ${pos}`
+}
+
+export function resolveSessionSendModel(
+ models:readonly {id:string;efforts:readonly string[]}[],
+ candidateModel:string,
+ candidateEffort:string,
+ fallbackModel:string,
+ fallbackEffort:string,
+):{model:string;effort:string}{
+ const matchedCandidate=candidateModel?models.find(m=>m.id===candidateModel):undefined
+ const matchedFallback=fallbackModel?models.find(m=>m.id===fallbackModel):undefined
+ const chosen=matchedCandidate||matchedFallback
+ const model=chosen?chosen.id:(fallbackModel||'')
+ const efforts=chosen?.efforts||[]
+ const allowCandidateEffort=Boolean(candidateEffort)&&(!candidateModel||Boolean(matchedCandidate))
+ const effort=(allowCandidateEffort&&efforts.includes(candidateEffort))
+  ?candidateEffort
+  :(fallbackEffort&&(efforts.length===0||efforts.includes(fallbackEffort)))
+   ?fallbackEffort
+   :pickEffort([...efforts],fallbackEffort)
+ return {model,effort}
+}
+
+export function appendPendingImages<T extends PendingImageLike>(
+ store:Record<string,T[]>,
+ key:string,
+ added:readonly T[],
+):Record<string,T[]>{
+ if(!added.length)return store
+ return {...store,[key]:[...(store[key]||[]),...added]}
+}
+
+export function removePendingImageByKey<T extends PendingImageLike>(
+ store:Record<string,T[]>,
+ key:string,
+ imageKey:string,
+):{next:Record<string,T[]>;revoked:string[]}{
+ const list=store[key]
+ if(!list)return {next:store,revoked:[]}
+ const revoked:string[]=[]
+ const nextList:T[]=[]
+ for(const item of list){
+  if(item.key===imageKey)revoked.push(item.previewUrl)
+  else nextList.push(item)
+ }
+ if(!revoked.length)return {next:store,revoked:[]}
+ const next={...store}
+ if(nextList.length>0)next[key]=nextList
+ else delete next[key]
+ return {next,revoked}
+}
+
+export function reconcilePendingImagesAfterSend<T extends PendingImageLike>(
+ store:Record<string,T[]>,
+ key:string,
+ sentKeys:ReadonlySet<string>,
+):{next:Record<string,T[]>;revoked:string[]}{
+ const list=store[key]
+ if(!list||!sentKeys.size)return {next:store,revoked:[]}
+ const revoked:string[]=[]
+ const nextList:T[]=[]
+ for(const item of list){
+  if(sentKeys.has(item.key))revoked.push(item.previewUrl)
+  else nextList.push(item)
+ }
+ if(!revoked.length)return {next:store,revoked:[]}
+ const next={...store}
+ if(nextList.length>0)next[key]=nextList
+ else delete next[key]
+ return {next,revoked}
+}
+
+export function pruneStalePendingImages<T extends PendingImageLike>(
+ store:Record<string,T[]>,
+ aliveSessionIds:ReadonlySet<string>,
+ activeKey:string,
+ aliveProjectIds?:ReadonlySet<string>,
+):{next:Record<string,T[]>;revoked:string[]}{
+ const revoked:string[]=[]
+ let changed=false
+ const next={...store}
+ for(const [k,list] of Object.entries(store)){
+  if(k==='home'||k===activeKey||aliveSessionIds.has(k))continue
+  if(k.startsWith('home:')){
+   if(!aliveProjectIds||aliveProjectIds.has(k.slice(5)))continue
+  }
+  changed=true
+  for(const item of list)revoked.push(item.previewUrl)
+  delete next[k]
+ }
+ return {next:changed?next:store,revoked}
+}
+
+export function setSessionDraftValue(
+ drafts:Record<string,string>,
+ sessionId:string,
+ text:string,
+):Record<string,string>{
+ if(!sessionId)return drafts
+ if(text===''){
+  if(!(sessionId in drafts))return drafts
+  const next={...drafts}
+  delete next[sessionId]
+  return next
+ }
+ if(drafts[sessionId]===text)return drafts
+ return {...drafts,[sessionId]:text}
+}
+
+export function reconcileSessionDraftsAfterSend(
+ drafts:Record<string,string>,
+ targetSessionId:string,
+ sentRaw:string,
+):Record<string,string>{
+ if(!targetSessionId||!(targetSessionId in drafts))return drafts
+ const remaining=reconcileDraftAfterSend(drafts[targetSessionId],sentRaw)
+ if(remaining===drafts[targetSessionId])return drafts
+ const next={...drafts}
+ if(!remaining)delete next[targetSessionId]
+ else next[targetSessionId]=remaining
+ return next
+}
+
+export function reconcilePerChatErrors(
+ errors:Record<string,string>,
+ key:string,
+ message:string,
+):Record<string,string>{
+ const cur=errors[key]||''
+ if(cur===message)return errors
+ if(!message){
+  if(!(key in errors))return errors
+  const next={...errors}
+  delete next[key]
+  return next
+ }
+ return {...errors,[key]:message}
+}
+
+export function deliveryBadge(
+ delivery:MessageDelivery|'started'|undefined,
+ isRunning=true,
+):DeliveryBadgeInfo|null{
+ if(delivery==='delivered')return {kind:'delivered',label:DELIVERED_BADGE}
+ if(delivery==='queued'){
+  return isRunning
+   ?{kind:'queued',label:QUEUED_BADGE}
+   :{kind:'queued-paused',label:QUEUED_PAUSED_BADGE}
+ }
+ return null
+}
+
+export function orderQueuedMessages(queue:readonly QueuedMessage[]|undefined):QueuedMessage[]{
+ return queue&&queue.length>0?[...queue]:[]
+}
+
 export function validateTitle(raw:string):{value:string;error:string}{
  const value=raw.trim()
  if(!value)return {value,error:'Title cannot be empty.'}
@@ -667,7 +892,10 @@ export function ChatRailHistory({
  const renameCancelledRef=useRef(false)
  const renameInFlightRef=useRef(false)
  const mountedRef=useRef(true)
- useEffect(()=>{mountedRef.current=true;return()=>{mountedRef.current=false}},[])
+ useEffect(()=>{
+  mountedRef.current=true
+  return()=>{mountedRef.current=false}
+ },[])
 
  const selectedGroup=useMemo(()=>{
   if(!selected)return undefined
@@ -975,7 +1203,7 @@ export default function Chat({
  const [selected,setSelected]=useState(()=>initialSession||'')
  const [full,setFull]=useState<SessionWithProposal|null>(null)
  const [loadError,setLoadError]=useState('')
- const [actionError,setActionError]=useState('')
+ const [actionErrorsByKey,setActionErrorsByKey]=useState<Record<string,string>>({})
  const [handoffNotice,setHandoffNotice]=useState('')
  const [homeHandoffNotice,setHomeHandoffNotice]=useState('')
 
@@ -991,18 +1219,30 @@ export default function Chat({
  const [popStyle,setPopStyle]=useState<CSSProperties|undefined>(undefined)
  const [choosingFolder,setChoosingFolder]=useState(false)
 
- const [sending,setSending]=useState(false)
- const [stopping,setStopping]=useState(false)
+ const [sendingByKey,setSendingByKey]=useState<Record<string,boolean>>({})
+ const [stoppingByKey,setStoppingByKey]=useState<Record<string,boolean>>({})
+ const [removingQueueByKey,setRemovingQueueByKey]=useState<Record<string,string>>({})
+ const [flushingByKey,setFlushingByKey]=useState<Record<string,boolean>>({})
  const [insertingHandoff,setInsertingHandoff]=useState(false)
  const [verifyEdit,setVerifyEdit]=useState(false)
  const [approving,setApproving]=useState(false)
  const [dispatchError,setDispatchError]=useState('')
  const [dispatchNotice,setDispatchNotice]=useState('')
- const [nextModel,setNextModel]=useState('')
- const [nextEffort,setNextEffort]=useState('')
+ const [deliveryAnnouncement,setDeliveryAnnouncement]=useState('')
+ const [modelOverrideByKey,setModelOverrideByKey]=useState<Record<string,{model?:string;effort?:string}>>({})
+ const [pendingByKey,setPendingByKey]=useState<Record<string,PendingImage[]>>({})
+ const [attachErrorsByKey,setAttachErrorsByKey]=useState<Record<string,string>>({})
+ const [dragOver,setDragOver]=useState(false)
 
  const transcriptRef=useRef<HTMLDivElement>(null)
  const composerRef=useRef<HTMLTextAreaElement>(null)
+ const fileInputRef=useRef<HTMLInputElement>(null)
+ const pendingRemoveRefs=useRef<Map<string,HTMLButtonElement>>(new Map())
+ const queuedRemoveRefs=useRef<Map<string,HTMLButtonElement>>(new Map())
+ const deliveryAnnounceSeqRef=useRef(0)
+ const dragDepthRef=useRef(0)
+ const pendingByKeyRef=useRef(pendingByKey)
+ pendingByKeyRef.current=pendingByKey
  const controlsRef=useRef<HTMLDivElement>(null)
  const popRef=useRef<HTMLDivElement>(null)
  const plusBtnRef=useRef<HTMLButtonElement>(null)
@@ -1012,8 +1252,9 @@ export default function Chat({
  const headMenuWrapRef=useRef<HTMLDivElement>(null)
  const headMenuBtnRef=useRef<HTMLButtonElement>(null)
  const composingRef=useRef(false)
- const sendingRef=useRef(false)
+ const sendingKeysRef=useRef<Set<string>>(new Set())
  const approvingRef=useRef(false)
+ const loadSeqRef=useRef(0)
  const nearBottomRef=useRef(true)
  const prevInitialRef=useRef(initialSession)
  const prevSessionRef=useRef('')
@@ -1021,7 +1262,70 @@ export default function Chat({
  const selectedRef=useRef(selected)
  selectedRef.current=selected
  const mountedRef=useRef(true)
- useEffect(()=>{mountedRef.current=true;return()=>{mountedRef.current=false}},[])
+ useEffect(()=>{
+  mountedRef.current=true
+  return()=>{
+   mountedRef.current=false
+   for(const list of Object.values(pendingByKeyRef.current)){
+    for(const img of list)URL.revokeObjectURL(img.previewUrl)
+   }
+  }
+ },[])
+
+ const draftKey=chatDraftKey(selected)
+ const actionError=selected?(actionErrorsByKey[draftKey]||''):''
+ const isSending=Boolean(sendingByKey[draftKey])
+ const isStopping=Boolean(selected&&stoppingByKey[selected])
+ const removingQueueId=selected?(removingQueueByKey[selected]||''):''
+ const isFlushingQueue=Boolean(selected&&flushingByKey[selected])
+
+ function announceDelivery(delivery:MessageDelivery|'started'|undefined){
+  const text=delivery==='delivered'
+   ?'Delivered to running agent'
+   :delivery==='queued'
+    ?'Queued'
+    :''
+  if(!text)return
+  const seq=++deliveryAnnounceSeqRef.current
+  setDeliveryAnnouncement('')
+  requestAnimationFrame(()=>{
+   if(mountedRef.current&&deliveryAnnounceSeqRef.current===seq){
+    setDeliveryAnnouncement(text)
+   }
+  })
+ }
+
+ async function reloadSession(targetSession:string):Promise<boolean>{
+  if(!mountedRef.current||selectedRef.current!==targetSession)return false
+  const seq=++loadSeqRef.current
+  const data=await loadSession(targetSession)
+  if(!mountedRef.current||selectedRef.current!==targetSession||seq!==loadSeqRef.current)return false
+  setFull(data)
+  setLoadError('')
+  return true
+ }
+
+ function setChatSending(key:string,active:boolean){
+  if(active)sendingKeysRef.current.add(key)
+  else sendingKeysRef.current.delete(key)
+  if(!mountedRef.current)return
+  setSendingByKey(prev=>{
+   const cur=Boolean(prev[key])
+   if(cur===active)return prev
+   if(active)return {...prev,[key]:true}
+   const next={...prev}
+   delete next[key]
+   return next
+  })
+ }
+
+ function setChatError(key:string,message:string){
+  setActionErrorsByKey(prev=>reconcilePerChatErrors(prev,key,message))
+ }
+
+ function setChatAttachError(key:string,message:string){
+  setAttachErrorsByKey(prev=>reconcilePerChatErrors(prev,key,message))
+ }
 
  const providerSelectId=useId()
  const modelSelectId=useId()
@@ -1046,7 +1350,6 @@ export default function Chat({
   setHeadMenuOpen(false)
   setConfirmHeadDelete(false)
   setOpenPop('')
-  setActionError('')
   setLoadError('')
   setHandoffNotice('')
   nearBottomRef.current=true
@@ -1130,6 +1433,25 @@ export default function Chat({
   ||(home.extraProject&&home.extraProject.id===effectiveHomeProject?home.extraProject:undefined)
  const homeProjectRef=useRef(effectiveHomeProject)
  homeProjectRef.current=effectiveHomeProject
+
+ const imageKey=pendingImageKey(selected,effectiveHomeProject)
+ const pendingImages=pendingByKey[imageKey]||[]
+ const attachError=attachErrorsByKey[imageKey]||''
+
+ useEffect(()=>{
+  const aliveIds=new Set(s.sessions.map(x=>x.id))
+  const activeKey=pendingImageKey(selectedRef.current,homeProjectRef.current)
+  const {next,revoked}=pruneStalePendingImages(pendingByKeyRef.current,aliveIds,activeKey)
+  if(!revoked.length&&next===pendingByKeyRef.current)return
+  pendingByKeyRef.current=next
+  setPendingByKey(next)
+  for(const url of revoked)URL.revokeObjectURL(url)
+ },[s.sessions])
+
+ useEffect(()=>{
+  setDragOver(false)
+  dragDepthRef.current=0
+ },[imageKey])
 
  const resolvedHome=useMemo(
   ()=>resolveEffectiveHomeDraft(home,effectiveHomeProject,selectedHomeProject,s.managers),
@@ -1225,14 +1547,15 @@ export default function Chat({
 
  // Load active session transcript and poll while running.
  useEffect(()=>{
-  if(!selected){setFull(null);setLoadError('');return}
+  if(!selected){loadSeqRef.current++;setFull(null);setLoadError('');return}
   let alive=true
   async function refresh(){
+   const seq=++loadSeqRef.current
    try{
     const data=await loadSession(selected)
-    if(alive){setFull(data);setLoadError('')}
+    if(alive&&seq===loadSeqRef.current){setFull(data);setLoadError('')}
    }catch(err){
-    if(alive)setLoadError(errMsg(err))
+    if(alive&&seq===loadSeqRef.current)setLoadError(errMsg(err))
    }
   }
   void refresh()
@@ -1245,9 +1568,9 @@ export default function Chat({
   setHeadMenuOpen(false)
   setConfirmHeadDelete(false)
   setOpenPop('')
-  setActionError('')
   setDispatchError('')
   setDispatchNotice('')
+  setDeliveryAnnouncement('')
   setHandoffNotice('')
   setVerifyEdit(false)
   if(selected&&prevSessionRef.current!==selected){
@@ -1263,21 +1586,27 @@ export default function Chat({
 
  const sessionManager=headerData?s.managers.find(m=>m.provider===headerData.provider):undefined
  const composerModels=sessionManager?.models||[]
- const headerProvider=headerData?.provider
  const headerModel=headerData?.model
  const headerEffort=headerData?.effort
- useEffect(()=>{
-  if(!headerProvider||!headerModel)return
-  const mgr=managersRef.current.find(m=>m.provider===headerProvider)
-  const mdl=mgr?.models.find(x=>x.id===headerModel)||mgr?.models[0]
-  setNextModel(mdl?.id||headerModel)
-  setNextEffort(pickEffort(mdl?.efforts||[],headerEffort))
- },[selected,headerProvider,headerModel,headerEffort])
+ const sessionModelOverride=selected?modelOverrideByKey[selected]:undefined
+ const resolvedSessionModel=useMemo(
+  ()=>resolveSessionSendModel(
+   composerModels,
+   sessionModelOverride?.model||'',
+   sessionModelOverride?.effort||'',
+   headerModel||'',
+   headerEffort||'medium',
+  ),
+  [composerModels,sessionModelOverride?.model,sessionModelOverride?.effort,headerModel,headerEffort],
+ )
+ const effectiveSessionModel=resolvedSessionModel.model
+ const effectiveSessionEffort=resolvedSessionModel.effort
 
- const activeComposerModel=composerModels.find(m=>m.id===nextModel)||composerModels[0]
+ const activeComposerModel=composerModels.find(m=>m.id===effectiveSessionModel)||composerModels[0]
  const composerEfforts=activeComposerModel?.efforts||[]
 
  const messages=activeSession?.messages||[]
+ const queuedMessages=useMemo(()=>orderQueuedMessages(activeSession?.queue),[activeSession?.queue])
  const blocks=useMemo(()=>groupMessages(messages),[messages])
  const lastMsgLen=messages.at(-1)?.text.length||0
 
@@ -1285,7 +1614,7 @@ export default function Chat({
   const el=transcriptRef.current
   if(!el||!nearBottomRef.current)return
   el.scrollTop=el.scrollHeight
- },[selected,messages.length,lastMsgLen,status,activeProposalId])
+ },[selected,messages.length,lastMsgLen,queuedMessages.length,status,activeProposalId])
 
  // Auto-grow multiline composer textarea.
  useEffect(()=>{
@@ -1306,7 +1635,7 @@ export default function Chat({
 
  function updateDraft(next:string){
   if(selected){
-   setSessionDrafts(prev=>prev[selected]===next?prev:{...prev,[selected]:next})
+   setSessionDrafts(prev=>setSessionDraftValue(prev,selected,next))
    if(handoffNotice)setHandoffNotice('')
   }else{
    setHome(prev=>{
@@ -1395,9 +1724,9 @@ export default function Chat({
   }
  },[openPop,selected,homeMode,effectiveHomeProject,s.projects.length,home.extraProject?.id,home.error,actionError,teamAvailability.ready,composerValue.length])
 
- const canSendHome=!sending
+ const canSendHome=!sendingByKey['home']
   &&Boolean(effectiveHomeProject)
-  &&Boolean(displayedHomeText.trim())
+  &&(Boolean(displayedHomeText.trim())||pendingImages.length>0)
   &&!emptyDispatch
   &&(homeMode==='team'
    ?teamAvailability.ready
@@ -1406,11 +1735,121 @@ export default function Chat({
     &&Boolean(homeManager?.available)
     &&Boolean(homeModel)))
 
- const canSendSession=!sending
+ const canSendSession=!isSending
   &&Boolean(selected)
-  &&status!=='running'
-  &&Boolean(sessionDraft.trim())
+  &&(Boolean(sessionDraft.trim())||pendingImages.length>0)
   &&!emptyDispatch
+
+ function addPendingImages(files:File[],targetKey=imageKey){
+  if(!files.length)return
+  const accepted:PendingImage[]=[]
+  const errors:string[]=[]
+  for(const file of files){
+   const check=validateClientImageFile(file)
+   if(!check.ok){
+    errors.push(check.error)
+    continue
+   }
+   accepted.push({
+    key:crypto.randomUUID(),
+    file,
+    name:check.name,
+    mime:check.mime,
+    size:file.size,
+    previewUrl:URL.createObjectURL(file),
+   })
+  }
+  if(accepted.length>0){
+   setPendingByKey(prev=>{
+    const next=appendPendingImages(prev,targetKey,accepted)
+    pendingByKeyRef.current=next
+    return next
+   })
+  }
+  setChatAttachError(targetKey,errors.join(' '))
+ }
+
+ function removePendingImage(key:string,targetKey=imageKey,restoreFocus=false){
+  const list=pendingByKeyRef.current[targetKey]||[]
+  const idx=list.findIndex(item=>item.key===key)
+  const nextFocusKey=idx>=0?(list[idx+1]?.key??list[idx-1]?.key):undefined
+  const {next,revoked}=removePendingImageByKey(pendingByKeyRef.current,targetKey,key)
+  if(!revoked.length&&next===pendingByKeyRef.current)return
+  pendingByKeyRef.current=next
+  setPendingByKey(next)
+  for(const url of revoked)URL.revokeObjectURL(url)
+  if(restoreFocus&&idx>=0){
+   requestAnimationFrame(()=>{
+    if(!mountedRef.current)return
+    const btn=nextFocusKey?pendingRemoveRefs.current.get(nextFocusKey):undefined
+    if(btn&&!btn.disabled)btn.focus()
+    else composerRef.current?.focus()
+   })
+  }
+ }
+
+ function clearSentImages(targetKey:string,sentKeys:Set<string>){
+  const {next,revoked}=reconcilePendingImagesAfterSend(pendingByKeyRef.current,targetKey,sentKeys)
+  if(!revoked.length&&next===pendingByKeyRef.current)return
+  pendingByKeyRef.current=next
+  setPendingByKey(next)
+  for(const url of revoked)URL.revokeObjectURL(url)
+ }
+
+ function hasDraggedFiles(dt:DataTransfer|null):boolean{
+  return Boolean(dt&&Array.from(dt.types).includes('Files'))
+ }
+
+ function handleComposerPaste(e:ReactClipboardEvent<HTMLDivElement>){
+  const cd=e.clipboardData
+  if(!cd)return
+  const files:File[]=[]
+  if(cd.items){
+   for(const item of Array.from(cd.items)){
+    if(item.kind!=='file')continue
+    const f=item.getAsFile()
+    if(!f)continue
+    if(item.type.startsWith('image/')||(!item.type&&mimeFromFilename(f.name)))files.push(f)
+   }
+  }
+  if(files.length===0&&cd.files){
+   for(const f of Array.from(cd.files)){
+    if(f.type.startsWith('image/')||(!f.type&&mimeFromFilename(f.name)))files.push(f)
+   }
+  }
+  if(files.length===0)return
+  const hasText=Boolean(cd.getData('text/plain'))
+  if(!hasText)e.preventDefault()
+  addPendingImages(files)
+ }
+
+ function handleComposerDragEnter(e:ReactDragEvent<HTMLDivElement>){
+  if(!hasDraggedFiles(e.dataTransfer))return
+  e.preventDefault()
+  dragDepthRef.current++
+  setDragOver(true)
+ }
+
+ function handleComposerDragOver(e:ReactDragEvent<HTMLDivElement>){
+  if(!hasDraggedFiles(e.dataTransfer))return
+  e.preventDefault()
+  e.dataTransfer.dropEffect='copy'
+ }
+
+ function handleComposerDragLeave(e:ReactDragEvent<HTMLDivElement>){
+  if(!hasDraggedFiles(e.dataTransfer))return
+  dragDepthRef.current=Math.max(0,dragDepthRef.current-1)
+  if(dragDepthRef.current===0)setDragOver(false)
+ }
+
+ function handleComposerDrop(e:ReactDragEvent<HTMLDivElement>){
+  if(!hasDraggedFiles(e.dataTransfer))return
+  e.preventDefault()
+  dragDepthRef.current=0
+  setDragOver(false)
+  const files=Array.from(e.dataTransfer.files||[])
+  if(files.length>0)addPendingImages(files)
+ }
 
  function handleHomeModeChange(nextMode:'single'|'team',pickAvailable=false){
   setHome(prev=>{
@@ -1564,7 +2003,7 @@ export default function Chat({
  }
 
  function insertDispatchShortcut(){
-  if(readOnlyDispatch||status==='running')return
+  if(readOnlyDispatch)return
   setOpenPop('')
   if(selected){
    setHandoffNotice('')
@@ -1593,13 +2032,13 @@ export default function Chat({
  }
 
  async function insertHandoff(){
-  if(insertingHandoff||sending)return
+  if(insertingHandoff||sendingKeysRef.current.has(draftKey))return
   const targetProj=selected?headerData?.project:effectiveHomeProject
   const targetSession=selected
   if(!targetProj)return
   setOpenPop('')
   setInsertingHandoff(true)
-  if(targetSession){setActionError('');setHandoffNotice('')}
+  if(targetSession){setChatError(targetSession,'');setHandoffNotice('')}
   else{setHome(prev=>({...prev,error:''}));setHomeHandoffNotice('')}
   try{
    const res=await send({action:'handoff',project:targetProj})
@@ -1627,27 +2066,31 @@ export default function Chat({
    composerRef.current?.focus()
   }catch(err){
    if(!mountedRef.current)return
-   if(targetSession&&selectedRef.current===targetSession)setActionError(errMsg(err))
-   else if(!targetSession&&homeProjectRef.current===targetProj)setHome(prev=>({...prev,error:errMsg(err)}))
+   if(targetSession)setChatError(targetSession,errMsg(err))
+   else if(homeProjectRef.current===targetProj)setHome(prev=>({...prev,error:errMsg(err)}))
   }finally{
    if(mountedRef.current)setInsertingHandoff(false)
   }
  }
 
  async function handleHomeSend(){
-  if(sendingRef.current||!canSendHome)return
+  const sentKey='home'
+  if(sendingKeysRef.current.has(sentKey)||!canSendHome)return
   if(homeMode==='team'&&!teamAvailability.ready)return
   if(homeMode==='single'&&(!homeManager||!homeManager.available||explicitProviderUnavailable||!homeModel))return
   const sentRaw=displayedHomeText
   const text=sentRaw.trim()
-  if(!text)return
   const targetProj=effectiveHomeProject
-  sendingRef.current=true
-  setSending(true)
+  const sentImageKey=homePendingImageKey(targetProj)
+  const sentImages=[...(pendingByKeyRef.current[sentImageKey]||[])]
+  if(!text&&sentImages.length===0)return
+  setChatSending(sentKey,true)
   setOpenPop('')
+  setChatAttachError(sentImageKey,'')
   setHome(prev=>({...prev,error:''}))
+  let createdSessionId=''
   try{
-   const payload=homeMode==='team'
+   const basePayload=homeMode==='team'
     ?{
      action:'sessionCreate',
      project:targetProj,
@@ -1670,8 +2113,34 @@ export default function Chat({
      access:effectiveHomeAccess,
      text,
     }
-   const res=await send(payload)
+   let res:any
+   if(sentImages.length>0){
+    const created=await send({
+     ...basePayload,
+     title:text?undefined:formatAttachmentFallbackTitle(sentImages.length,sentImages[0]?.name),
+     deferTurn:true,
+    })
+    createdSessionId=String(created?.id||'')
+    if(!createdSessionId)throw Error('Could not create session.')
+    const uploaded:Attachment[]=[]
+    for(const img of sentImages){
+     uploaded.push(await uploadImage(createdSessionId,img.file))
+    }
+    await send({
+     action:'sessionSend',
+     id:createdSessionId,
+     text,
+     attachments:uploaded,
+     model:basePayload.model,
+     effort:basePayload.effort,
+    })
+    res={id:createdSessionId}
+    createdSessionId=''
+   }else{
+    res=await send(basePayload)
+   }
    if(!mountedRef.current)return
+   if(sentImages.length>0)clearSentImages(sentImageKey,new Set(sentImages.map(x=>x.key)))
    if(homeTextRef.current===sentRaw)setHomeHandoffNotice('')
    setHome(prev=>{
     const drafts=prev.draftsByProject?{...prev.draftsByProject}:undefined
@@ -1695,69 +2164,162 @@ export default function Chat({
      ...(drafts?{draftsByProject:drafts}:{}),
     }
    })
-   if(res?.id){
+   if(res?.id&&selectedRef.current===''){
     pickSession(String(res.id))
     nearBottomRef.current=true
    }
   }catch(err){
-   if(mountedRef.current)setHome(prev=>({...prev,error:errMsg(err)}))
+   let cleanupFailed=false
+   if(createdSessionId){
+    try{await send({action:'sessionDelete',id:createdSessionId})}catch{cleanupFailed=true}
+   }
+   if(mountedRef.current){
+    const msg=cleanupFailed?`${errMsg(err)} (An empty draft chat could not be removed automatically.)`:errMsg(err)
+    setHome(prev=>({...prev,error:msg}))
+   }
   }finally{
-   sendingRef.current=false
-   if(mountedRef.current)setSending(false)
+   setChatSending(sentKey,false)
   }
  }
 
  async function handleSessionSend(){
+  const targetSession=selected
+  const sentKey=chatDraftKey(targetSession)
   const sentRaw=sessionDraft
   const text=sentRaw.trim()
-  if(sendingRef.current||!selected||!text||emptyDispatch||sending||status==='running')return
-  const targetSession=selected
-  sendingRef.current=true
-  setSending(true)
+  const sentImages=[...(pendingByKeyRef.current[sentKey]||[])]
+  if(sendingKeysRef.current.has(sentKey)||!targetSession||(!text&&sentImages.length===0)||emptyDispatch||sendingByKey[sentKey])return
+  const validatedChoice=sessionTeam
+   ?{model:headerData!.model,effort:headerData!.effort}
+   :resolveSessionSendModel(
+    composerModels,
+    modelOverrideByKey[targetSession]?.model||'',
+    modelOverrideByKey[targetSession]?.effort||'',
+    headerData?.model||'',
+    headerData?.effort||'medium',
+   )
+  setChatSending(sentKey,true)
   setOpenPop('')
-  setActionError('')
+  setChatAttachError(sentKey,'')
+  setChatError(sentKey,'')
   nearBottomRef.current=true
   try{
-   await send({
+   const uploaded:Attachment[]=[]
+   for(const img of sentImages){
+    uploaded.push(await uploadImage(targetSession,img.file))
+   }
+   const res=await send({
     action:'sessionSend',
     id:targetSession,
     text,
-    model:sessionTeam?headerData!.model:(nextModel||headerData?.model||''),
-    effort:sessionTeam?headerData!.effort:(nextEffort||headerData?.effort||'medium'),
+    ...(uploaded.length>0?{attachments:uploaded}:{}),
+    model:validatedChoice.model,
+    effort:validatedChoice.effort,
    })
    if(!mountedRef.current)return
-   setSessionDrafts(prev=>{
-    if(!(targetSession in prev))return prev
-    const remaining=reconcileDraftAfterSend(prev[targetSession],sentRaw)
-    if(remaining===prev[targetSession])return prev
+   if(sentImages.length>0)clearSentImages(sentKey,new Set(sentImages.map(x=>x.key)))
+   setSessionDrafts(prev=>reconcileSessionDraftsAfterSend(prev,targetSession,sentRaw))
+   if(selectedRef.current===targetSession&&sessionDraftRef.current===sentRaw)setHandoffNotice('')
+   if(mountedRef.current&&selectedRef.current===targetSession){
+    announceDelivery(res?.delivery)
+    if(res?.session&&res.session.id===targetSession){
+     loadSeqRef.current++
+     setFull(res.session as SessionWithProposal)
+     setLoadError('')
+    }else{
+     await reloadSession(targetSession)
+    }
+   }
+  }catch(err){
+   if(mountedRef.current)setChatError(sentKey,errMsg(err))
+  }finally{
+   setChatSending(sentKey,false)
+  }
+ }
+
+ async function handleRemoveQueued(messageId:string){
+  const targetSession=selected
+  if(!targetSession||removingQueueByKey[targetSession])return
+  const prevQueue=orderQueuedMessages(activeSession?.queue)
+  const idx=prevQueue.findIndex(item=>item.id===messageId)
+  const nextFocusId=idx>=0?(prevQueue[idx+1]?.id??prevQueue[idx-1]?.id):undefined
+  setRemovingQueueByKey(prev=>({...prev,[targetSession]:messageId}))
+  setChatError(targetSession,'')
+  try{
+   const res=await send({action:'sessionQueueRemove',id:targetSession,messageId})
+   if(!mountedRef.current||selectedRef.current!==targetSession)return
+   if(res?.session&&res.session.id===targetSession){
+    loadSeqRef.current++
+    setFull(res.session as SessionWithProposal)
+    setLoadError('')
+   }else{
+    await reloadSession(targetSession)
+   }
+   if(mountedRef.current&&selectedRef.current===targetSession){
+    requestAnimationFrame(()=>{
+     if(!mountedRef.current||selectedRef.current!==targetSession)return
+     const btn=nextFocusId?queuedRemoveRefs.current.get(nextFocusId):undefined
+     if(btn&&!btn.disabled)btn.focus()
+     else composerRef.current?.focus()
+    })
+   }
+  }catch(err){
+   if(mountedRef.current)setChatError(targetSession,errMsg(err))
+  }finally{
+   if(mountedRef.current)setRemovingQueueByKey(prev=>{
+    if(prev[targetSession]!==messageId)return prev
     const next={...prev}
-    if(!remaining)delete next[targetSession]
-    else next[targetSession]=remaining
+    delete next[targetSession]
     return next
    })
-   if(selectedRef.current===targetSession&&sessionDraftRef.current===sentRaw)setHandoffNotice('')
-   const data=await loadSession(targetSession)
-   if(mountedRef.current&&selectedRef.current===targetSession)setFull(data)
+  }
+ }
+
+ async function handleFlushQueued(){
+  const targetSession=selected
+  if(!targetSession||flushingByKey[targetSession]||status==='running')return
+  setFlushingByKey(prev=>({...prev,[targetSession]:true}))
+  setChatError(targetSession,'')
+  nearBottomRef.current=true
+  try{
+   const res=await send({action:'sessionQueueFlush',id:targetSession})
+   if(!mountedRef.current||selectedRef.current!==targetSession)return
+   if(res?.session&&res.session.id===targetSession){
+    loadSeqRef.current++
+    setFull(res.session as SessionWithProposal)
+    setLoadError('')
+   }else{
+    await reloadSession(targetSession)
+   }
   }catch(err){
-   if(mountedRef.current&&selectedRef.current===targetSession)setActionError(errMsg(err))
+   if(mountedRef.current)setChatError(targetSession,errMsg(err))
   }finally{
-   sendingRef.current=false
-   if(mountedRef.current)setSending(false)
+   if(mountedRef.current)setFlushingByKey(prev=>{
+    if(!prev[targetSession])return prev
+    const next={...prev}
+    delete next[targetSession]
+    return next
+   })
   }
  }
 
  async function handleStop(){
-  if(!selected||stopping)return
   const targetSession=selected
-  setStopping(true);setActionError('')
+  if(!targetSession||stoppingByKey[targetSession])return
+  setStoppingByKey(prev=>({...prev,[targetSession]:true}))
+  setChatError(targetSession,'')
   try{
    await send({action:'sessionStop',id:targetSession})
-   const data=await loadSession(targetSession)
-   if(mountedRef.current&&selectedRef.current===targetSession)setFull(data)
+   await reloadSession(targetSession)
   }catch(err){
-   if(mountedRef.current&&selectedRef.current===targetSession)setActionError(errMsg(err))
+   if(mountedRef.current)setChatError(targetSession,errMsg(err))
   }finally{
-   if(mountedRef.current)setStopping(false)
+   if(mountedRef.current)setStoppingByKey(prev=>{
+    if(!prev[targetSession])return prev
+    const next={...prev}
+    delete next[targetSession]
+    return next
+   })
   }
  }
 
@@ -1777,9 +2339,8 @@ export default function Chat({
     verify:wantVerify,
    })
    if(!mountedRef.current||selectedRef.current!==targetSession)return
-   const data=await loadSession(targetSession)
+   await reloadSession(targetSession)
    if(!mountedRef.current||selectedRef.current!==targetSession)return
-   setFull(data)
    setVerifyEdit(false)
    nearBottomRef.current=true
    setDispatchNotice(res?.id?`Queued Helium run "${prop.name}" (ID: ${String(res.id)}).`:`Queued Helium run "${prop.name}".`)
@@ -1787,8 +2348,7 @@ export default function Chat({
    if(!mountedRef.current||selectedRef.current!==targetSession)return
    setDispatchError(errMsg(err))
    try{
-    const data=await loadSession(targetSession)
-    if(mountedRef.current&&selectedRef.current===targetSession)setFull(data)
+    await reloadSession(targetSession)
    }catch{}
   }finally{
    approvingRef.current=false
@@ -1798,17 +2358,18 @@ export default function Chat({
 
  async function saveTitle(){
   if(!selected||savingTitle)return
+  const targetSession=selected
   const raw=titleDraft.trim()
   if(!raw||raw===headerData?.title){setEditingTitle(false);return}
   const {value,error}=validateTitle(titleDraft)
-  if(error){setActionError(error);return}
-  setSavingTitle(true);setActionError('')
+  if(error){setChatError(targetSession,error);return}
+  setSavingTitle(true);setChatError(targetSession,'')
   try{
-   await send({action:'sessionUpdate',id:selected,title:value})
-   setFull(prev=>prev&&prev.id===selected?{...prev,title:value}:prev)
+   await send({action:'sessionUpdate',id:targetSession,title:value})
+   setFull(prev=>prev&&prev.id===targetSession?{...prev,title:value}:prev)
    setEditingTitle(false)
   }catch(err){
-   setActionError(errMsg(err))
+   setChatError(targetSession,errMsg(err))
   }finally{
    setSavingTitle(false)
   }
@@ -1816,14 +2377,15 @@ export default function Chat({
 
  async function handleHeadPin(){
   if(!selected||!headerData||pinningHead)return
+  const targetSession=selected
   setHeadMenuOpen(false)
   setPinningHead(true)
-  setActionError('')
+  setChatError(targetSession,'')
   const pinned=Boolean(info?.pinned)
   try{
-   await send({action:'sessionUpdate',id:selected,pinned:!pinned})
+   await send({action:'sessionUpdate',id:targetSession,pinned:!pinned})
   }catch(err){
-   setActionError(errMsg(err))
+   setChatError(targetSession,errMsg(err))
   }finally{
    setPinningHead(false)
   }
@@ -1833,10 +2395,22 @@ export default function Chat({
   if(!selected||!headerData||status==='running'||deletingHead)return
   const targetSession=selected
   setDeletingHead(true)
-  setActionError('')
+  setChatError(targetSession,'')
   try{
    await send({action:'sessionDelete',id:targetSession})
    setConfirmHeadDelete(false)
+   const {next,revoked}=pruneStalePendingImages(
+    pendingByKeyRef.current,
+    new Set(s.sessions.map(x=>x.id).filter(id=>id!==targetSession)),
+    targetSession===selectedRef.current?homePendingImageKey(homeProjectRef.current):pendingImageKey(selectedRef.current,homeProjectRef.current),
+   )
+   if(revoked.length||next!==pendingByKeyRef.current){
+    pendingByKeyRef.current=next
+    setPendingByKey(next)
+    for(const url of revoked)URL.revokeObjectURL(url)
+   }
+   setChatError(targetSession,'')
+   setChatAttachError(targetSession,'')
    setSessionDrafts(prev=>{
     if(!(targetSession in prev))return prev
     const next={...prev}
@@ -1848,7 +2422,7 @@ export default function Chat({
     setFull(null)
    }
   }catch(err){
-   setActionError(errMsg(err))
+   setChatError(targetSession,errMsg(err))
   }finally{
    setDeletingHead(false)
   }
@@ -1868,7 +2442,7 @@ export default function Chat({
   const isTeamSession=!isHome&&Boolean(sessionTeam)
   const isTeamActive=isTeamHome||isTeamSession
   const currentModelObj=isHome?homeModel:activeComposerModel
-  const currentEffort=isHome?effectiveHomeEffort:nextEffort
+  const currentEffort=isHome?effectiveHomeEffort:effectiveSessionEffort
   const modelButtonText=isTeamHome
    ?teamButtonSummary(effectiveTeam)
    :isTeamSession
@@ -1883,7 +2457,7 @@ export default function Chat({
   const accessOptions:Access[]=isTeamHome
    ?(teamAvailability.pmManager?.access||['read'])
    :(homeManager?.access||['read'])
-  const canInsertHandoff=Boolean(isHome?effectiveHomeProject:headerData?.project)&&!insertingHandoff&&!sending
+  const canInsertHandoff=Boolean(isHome?effectiveHomeProject:headerData?.project)&&!insertingHandoff&&!isSending
   const canSubmit=isHome?canSendHome:canSendSession
   const contextNote=isDispatchDraft
    ?(readOnlyDispatch
@@ -1895,9 +2469,29 @@ export default function Chat({
   const isContextWarn=isDispatchDraft&&(readOnlyDispatch||emptyDispatch)
   const isContextOk=!isDispatchDraft&&Boolean(contextNote)
   const activeError=isHome?home.error:actionError
+  const sendActionLabel=getSendButtonLabel({
+   isHome,
+   status,
+   provider:headerData?.provider,
+   isTeam:Boolean(sessionTeam),
+   queueLength:queuedMessages.length,
+  })
+  const sendButtonTitle=isTeamHome&&!teamAvailability.ready
+   ?'Both required team providers and models must be available'
+   :isHome&&!isTeamHome&&explicitProviderUnavailable
+    ?'Selected manager is unavailable'
+    :isHome&&!isTeamHome&&!hasAvailableManager
+     ?'No manager available'
+     :isHome&&!effectiveHomeProject
+      ?'Choose a project folder first'
+      :isSending
+       ?'Sending…'
+       :sendActionLabel
   const placeholder=isHome
    ?'Ask anything, or describe a task…'
-   :'Message…'
+   :status==='running'
+    ?'Add a message…'
+    :'Message…'
 
   return <>
    {activeError&&<div className="composer-guidance composer-guidance-err" role="alert">
@@ -1906,7 +2500,19 @@ export default function Chat({
      type="button"
      className="composer-guidance-dismiss"
      aria-label="Dismiss error"
-     onClick={()=>isHome?setHome(prev=>({...prev,error:''})):setActionError('')}
+     onClick={()=>isHome?setHome(prev=>({...prev,error:''})):setChatError(draftKey,'')}
+    >
+     <X size={13}/>
+    </button>
+   </div>}
+
+   {attachError&&<div className="composer-guidance composer-guidance-err" role="alert" aria-live="assertive">
+    <span>{attachError}</span>
+    <button
+     type="button"
+     className="composer-guidance-dismiss"
+     aria-label="Dismiss attachment error"
+     onClick={()=>setChatAttachError(imageKey,'')}
     >
      <X size={13}/>
     </button>
@@ -1984,7 +2590,57 @@ export default function Chat({
     </>}
    </div>}
 
-   <div className={'composer'+(isHome?' composer-home':'')}>
+   <div
+    className={'composer'+(isHome?' composer-home':'')+(dragOver?' is-drag-over':'')}
+    onPaste={handleComposerPaste}
+    onDragEnter={handleComposerDragEnter}
+    onDragOver={handleComposerDragOver}
+    onDragLeave={handleComposerDragLeave}
+    onDrop={handleComposerDrop}
+   >
+    <div
+     className={'composer-drop-hint'+(dragOver?' is-active':'')}
+     role="status"
+     aria-live="polite"
+    >
+     {dragOver?'Drop images to attach (PNG, JPEG, GIF, WebP)':''}
+    </div>
+
+    <input
+     ref={fileInputRef}
+     type="file"
+     multiple
+     accept={IMAGE_ACCEPT}
+     className="composer-file-input"
+     aria-hidden="true"
+     tabIndex={-1}
+     onChange={e=>{
+      const files=Array.from(e.currentTarget.files||[])
+      e.currentTarget.value=''
+      if(files.length>0)addPendingImages(files)
+     }}
+    />
+
+    {pendingImages.length>0&&<div className="composer-attachments" role="list" aria-label="Attached images">
+     {pendingImages.map(img=><div className="composer-thumb" role="listitem" key={img.key}>
+      <img src={img.previewUrl} alt={img.name}/>
+      <button
+       type="button"
+       ref={el=>{
+        if(el)pendingRemoveRefs.current.set(img.key,el)
+        else pendingRemoveRefs.current.delete(img.key)
+       }}
+       className="composer-thumb-remove"
+       aria-label={`Remove ${img.name}`}
+       title={`Remove ${img.name}`}
+       disabled={isSending}
+       onClick={()=>removePendingImage(img.key,imageKey,true)}
+      >
+       <X size={12}/>
+      </button>
+     </div>)}
+    </div>}
+
     <textarea
      ref={composerRef}
      className="composer-input"
@@ -2053,7 +2709,7 @@ export default function Chat({
          type="button"
          role="menuitem"
          className="composer-pop-item"
-         disabled={readOnlyDispatch||status==='running'}
+         disabled={readOnlyDispatch}
          onClick={insertDispatchShortcut}
         >
          <Terminal size={15}/>
@@ -2064,6 +2720,18 @@ export default function Chat({
         </button>
        </div>}
       </div>
+
+      {/* Attach images button */}
+      <button
+       type="button"
+       className="composer-attach-btn"
+       aria-label="Attach images"
+       title="Attach images (PNG, JPEG, GIF, WebP · max 20 MB each)"
+       disabled={isSending}
+       onClick={()=>fileInputRef.current?.click()}
+      >
+       <Paperclip size={15}/>
+      </button>
 
       {/* Home-only single project selector incl. Browse folder */}
       {isHome&&<div className="composer-ctrl-wrap">
@@ -2195,13 +2863,13 @@ export default function Chat({
             {homeModels.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}
            </select>:<select
             id={modelSelectId}
-            value={activeComposerModel?.id||nextModel}
+            value={activeComposerModel?.id||effectiveSessionModel}
             disabled={!composerModels.length}
             onChange={e=>{
              const next=e.target.value
-             setNextModel(next)
              const mdl=composerModels.find(x=>x.id===next)
-             setNextEffort(pickEffort(mdl?.efforts||[],nextEffort))
+             const nextEf=pickEffort(mdl?.efforts||[],effectiveSessionEffort)
+             setModelOverrideByKey(prev=>({...prev,[selected]:{model:next,effort:nextEf}}))
             }}
            >
             {composerModels.length
@@ -2219,9 +2887,12 @@ export default function Chat({
             {homeEfforts.map(ef=><option key={ef} value={ef}>{cap(ef)}</option>)}
            </select>:<select
             id={effortSelectId}
-            value={nextEffort}
+            value={effectiveSessionEffort}
             disabled={!composerEfforts.length}
-            onChange={e=>setNextEffort(e.target.value)}
+            onChange={e=>{
+             const nextEf=e.target.value
+             setModelOverrideByKey(prev=>({...prev,[selected]:{model:effectiveSessionModel,effort:nextEf}}))
+            }}
            >
             {composerEfforts.length
              ?composerEfforts.map(ef=><option key={ef} value={ef}>{cap(ef)}</option>)
@@ -2296,35 +2967,28 @@ export default function Chat({
       </div>}
      </div>
 
-     {!isHome&&status==='running'?<button
-      type="button"
-      className="composer-stop"
-      disabled={stopping}
-      onClick={()=>void handleStop()}
-      aria-label="Stop manager"
-     >
-      <Square size={12}/>
-      <span>{stopping?'Stopping…':'Stop'}</span>
-     </button>:<button
-      type="button"
-      className="composer-send"
-      disabled={!canSubmit}
-      aria-label="Send message"
-      title={isTeamHome&&!teamAvailability.ready
-       ?'Both required team providers and models must be available'
-       :isHome&&!isTeamHome&&explicitProviderUnavailable
-        ?'Selected manager is unavailable'
-        :isHome&&!isTeamHome&&!hasAvailableManager
-         ?'No manager available'
-         :isHome&&!effectiveHomeProject
-          ?'Choose a project folder first'
-          :sending
-           ?'Sending…'
-           :'Send message'}
-      onClick={()=>isHome?void handleHomeSend():void handleSessionSend()}
-     >
-      {sending?<Loader2 size={16} className="spin"/>:<ArrowUp size={17}/>}
-     </button>}
+     <div className="composer-actions">
+      {!isHome&&status==='running'&&<button
+       type="button"
+       className="composer-stop"
+       disabled={isStopping}
+       onClick={()=>void handleStop()}
+       aria-label="Stop manager"
+      >
+       <Square size={12}/>
+       <span>{isStopping?'Stopping…':'Stop'}</span>
+      </button>}
+      <button
+       type="button"
+       className="composer-send"
+       disabled={!canSubmit}
+       aria-label={sendActionLabel}
+       title={sendButtonTitle}
+       onClick={()=>isHome?void handleHomeSend():void handleSessionSend()}
+      >
+       {isSending?<Loader2 size={16} className="spin"/>:<ArrowUp size={17}/>}
+      </button>
+     </div>
     </div>
    </div>
   </>
@@ -2484,10 +3148,33 @@ export default function Chat({
      {blocks.map(b=>{
       if(b.kind==='tools')return <ToolGroup key={b.id} items={b.items}/>
       const m=b.msg
-      if(m.role==='user')return <div className="chat-msg-user-wrap" key={m.id}>
-       <div className="chat-msg-user">{m.text}</div>
-       <span className="chat-msg-time">{clock(m.at)}</span>
-      </div>
+      if(m.role==='user'){
+       const badge=deliveryBadge(m.delivery,status==='running')
+       return <div className="chat-msg-user-wrap" key={m.id}>
+        {m.images&&m.images.length>0&&<div className="chat-msg-images" role="list" aria-label="Attached images">
+         {m.images.map(img=><div className="chat-msg-thumb-item" role="listitem" key={img.id}>
+          <a
+           className="chat-msg-thumb"
+           href={img.url}
+           target="_blank"
+           rel="noopener noreferrer"
+           aria-label={`Open ${img.name} in new tab`}
+           title={img.name}
+          >
+           <img src={img.url} alt={img.name} loading="lazy"/>
+          </a>
+         </div>)}
+        </div>}
+        {m.text&&<div className="chat-msg-user">{m.text}</div>}
+        <div className={'chat-msg-meta'+(badge?' chat-msg-meta-always':'')}>
+         {badge&&<span
+          className={'chat-msg-badge '+(badge.kind==='delivered'?'chat-msg-badge-delivered':badge.kind==='queued-paused'?'chat-msg-badge-queued chat-msg-badge-paused':'chat-msg-badge-queued')}
+          data-delivery={badge.kind==='delivered'?'delivered':'queued'}
+         >{badge.label}</span>}
+         <span className="chat-msg-time">{clock(m.at)}</span>
+        </div>
+       </div>
+      }
       if(m.role==='error')return <p className="chat-msg-error" key={m.id}>{m.text}</p>
       const msgAgent:TeamAgent|undefined=m.agent
       if(sessionTeam&&msgAgent){
@@ -2504,6 +3191,61 @@ export default function Chat({
       <Loader2 size={14} className="spin"/>
       <span>Working…</span>
      </div>)}
+
+     {queuedMessages.map((qm,idx)=>{
+      const qBadge=deliveryBadge('queued',status==='running')
+      return <div className="chat-msg-user-wrap chat-msg-queued-wrap" key={qm.id} data-queued-id={qm.id}>
+       {qm.images&&qm.images.length>0&&<div className="chat-msg-images" role="list" aria-label="Attached images">
+        {qm.images.map(img=><div className="chat-msg-thumb-item" role="listitem" key={img.id}>
+         <a
+          className="chat-msg-thumb"
+          href={img.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={`Open ${img.name} in new tab`}
+          title={img.name}
+         >
+          <img src={img.url} alt={img.name} loading="lazy"/>
+         </a>
+        </div>)}
+       </div>}
+       {qm.text&&<div className="chat-msg-user chat-msg-user-queued">{qm.text}</div>}
+       <div className="chat-msg-meta chat-msg-meta-always">
+        {qBadge&&<span
+         className={'chat-msg-badge '+(qBadge.kind==='queued-paused'?'chat-msg-badge-queued chat-msg-badge-paused':'chat-msg-badge-queued')}
+         data-delivery="queued"
+        >
+         {qBadge.label}
+        </span>}
+        <button
+         type="button"
+         ref={el=>{
+          if(el)queuedRemoveRefs.current.set(qm.id,el)
+          else queuedRemoveRefs.current.delete(qm.id)
+         }}
+         className="chat-queued-remove"
+         disabled={removingQueueId===qm.id||isFlushingQueue}
+         aria-label={formatQueuedRemoveLabel(idx,qm.text,qm.images?.length||0)}
+         onClick={()=>void handleRemoveQueued(qm.id)}
+        >
+         <X size={11}/>
+         <span>{removingQueueId===qm.id?'Removing…':'Remove'}</span>
+        </button>
+        <span className="chat-msg-time">{clock(qm.at)}</span>
+       </div>
+      </div>
+     })}
+
+     {status!=='running'&&queuedMessages.length>0&&<div className="chat-queued-flush-row">
+      <button
+       type="button"
+       className="composer-guidance-action"
+       disabled={isFlushingQueue||Boolean(removingQueueId)}
+       onClick={()=>void handleFlushQueued()}
+      >
+       {isFlushingQueue?'Sending…':`Send queued (${queuedMessages.length})`}
+      </button>
+     </div>}
 
      {activeProposal&&<section className="chat-proposal" aria-label="Proposed Helium assignment">
       <div className="chat-proposal-head">
@@ -2556,6 +3298,9 @@ export default function Chat({
 
    <div className="chat-dock">
     <div className="chat-dock-inner">
+     <div className="chat-sr-only" role="status" aria-live="polite" aria-atomic="true">
+      {deliveryAnnouncement}
+     </div>
      {renderComposer('session')}
     </div>
    </div>

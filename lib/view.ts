@@ -224,5 +224,18 @@ export async function session(id:string){
  const res=await fetch('/api/studio?session='+encodeURIComponent(id),{headers:{'X-Orkestra':'1'},cache:'no-store'})
  const r=await res.json();if(!res.ok)throw Error(r.error);return r as import('./types').Session
 }
+export async function uploadImage(sessionId:string,file:File){
+ const url='/api/studio/upload?session='+encodeURIComponent(sessionId)+'&name='+encodeURIComponent(file.name||'image')
+ const res=await fetch(url,{
+  method:'POST',
+  headers:{'X-Orkestra':'1','Content-Type':file.type||'application/octet-stream'},
+  cache:'no-store',
+  body:file,
+ })
+ let r:any=null
+ try{r=await res.json()}catch{}
+ if(!res.ok)throw Error(r?.error||'Image upload failed.')
+ return r as import('./types').Attachment
+}
 export const managerKind=(p:string)=>p==='codex'?'astra':p==='claude'?'opus':'helium'
 export const accessLabel={read:'Read only',edit:'Edit + workers',auto:'Full auto'} as const

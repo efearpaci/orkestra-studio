@@ -5,13 +5,18 @@ import {WebSocketServer} from 'ws'
 import {join,resolve,basename,dirname,sep,isAbsolute} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {homedir} from 'node:os'
-import {access,realpath,mkdir,stat} from 'node:fs/promises'
+import {constants as fsConstants} from 'node:fs'
+import {access,realpath,mkdir,open,rm} from 'node:fs/promises'
 import {execFile} from 'node:child_process'
 import {promisify} from 'node:util'
 import {connect} from './lib/database'
 import {active,execute,empty,clean,helium,opus,logDir} from './lib/runner'
 import {scanHelium,externalDirectory} from './lib/history'
-import {managers,providerAvailability,validChoice,newSession,turn,info,running} from './lib/manager'
+import {managers,providerAvailability,validChoice,newSession,turn,info,running,injectIntoSession,PreClaimError,type Live,type TurnAttachments,type TurnOutcome} from './lib/manager'
+import {enqueueMessage,removeQueuedMessage,restoreQueuedMessages,shiftQueuedMessage} from './lib/messageQueue'
+import {decideDelivery,restoreAfterPreClaimFailure,shouldFlushAfterEnqueue} from './lib/sessionSend'
+import {EXT_TO_MIME,MAX_IMAGE_BYTES,formatAttachmentFallbackTitle,isSafeUploadFilename,isSafeUuid} from './lib/attachments'
+import {persistImageUpload,resolveMessageAttachments,resolveUploadPath,verifiedUploadsDir} from './lib/uploads'
 import {parseClaudeAuthStatus,parseProjectOptions,stripClaudeCredentialEnv,validateProjectName,validateTeamChoice} from './lib/team'
 import {proposal,handoff} from './lib/handoff'
 import {readLessons,readAstra,parseGoogle} from './lib/telemetry'
@@ -19,7 +24,7 @@ import {createFolderPicker,pickerCommand} from './lib/folder-picker'
 import {listDeviceFolders,validateProjectDirectory} from './lib/DeviceFolders'
 import {createEngineStudio} from './lib/engineStudio'
 import {previewGitPush,executeGitPush,executeGitCommit,DEFAULT_PUSH_LOCKS} from './lib/gitPush'
-import type {Snapshot,Run,Task,Session,Project,Access,TeamPlan} from './lib/types'
+import type {Snapshot,Run,Task,Session,Project,Access,TeamPlan,QueuedMessage} from './lib/types'
 
 const port=Number(process.env.PORT||4317),host='127.0.0.1',base=process.cwd(),home=homedir()
 const realHome=await realpath(home).catch(()=>home)
@@ -73,6 +78,8 @@ function notify(){
 }
 const approvedProposals=new Set<string>()
 const approvingSessions=new Set<string>()
+const flushingSessions=new Set<string>()
+const lastTurnOutcome=new Map<string,TurnOutcome>()
 const SECRET_ACTIVITY_RE=/(?:sk-|gh[pousr]_|github_pat_|glpat-|aiza|xox[baprs]-|akia|asia|hf_|npm_|eyj|\bbearer\b|\bbasic\b|\.env\b|\.\.|[0-9a-f]{16,})/i
 const SAFE_ACTIVITY_PATTERNS:readonly RegExp[]=[
  /^Worker starting$/,
@@ -279,12 +286,160 @@ function pump(){
  }
  notify()
 }
-function startTurn(s:Session,dir:string,text:string){
+function publicSession(s:Session){
+ const prop=running.has(s.id)||flushingSessions.has(s.id)||s.phase!==undefined||!state.projects.some(p=>p.id===s.project)?undefined:proposal(s)
+ const last=s.messages.at(-1)
+ const {instructions:_instructions,...rest}=s
+ return prop&&last&&!approvedProposals.has(`${s.id}:${last.id}`)&&!approvingSessions.has(s.id)
+  ?{...rest,proposal:prop,proposalMessageId:last.id}
+  :rest
+}
+async function flushQueuedTurn(s:Session):Promise<boolean>{
+ if(closing||running.has(s.id)||(s.status!=='idle'&&s.status!=='failed'))return false
+ if(!s.queue?.length)return false
+ const p=state.projects.find(x=>x.id===s.project)
+ if(!p){
+  s.error='This session\'s project was removed.'
+  await save('sessions',s);notify()
+  return false
+ }
+ if(running.size>=4)return false
+ const next=shiftQueuedMessage(s)
+ if(!next){
+  await save('sessions',s);notify()
+  return false
+ }
+ const text=next.text.trim()
+ const imgList=next.images??[]
+ if(!text&&imgList.length===0){
+  await save('sessions',s);notify()
+  return false
+ }
+ let nextModel=next.model??s.model
+ let nextEffort=next.effort??s.effort
+ try{
+  if(s.team)validateTeamInput(s.team,s.provider,nextModel,nextEffort,s.access)
+  else if(next.model!==undefined||next.effort!==undefined){
+   check(validChoice(s.provider,nextModel,nextEffort,s.access),'Invalid model or effort.')
+  }
+ }catch{
+  nextModel=s.model;nextEffort=s.effort
+ }
+ let resolved:TurnAttachments|undefined
+ if(imgList.length>0){
+  try{
+   resolved=await resolveMessageAttachments(root,s.id,imgList)
+  }catch(e){
+   restoreQueuedMessages(s,[next])
+   s.error=e instanceof Error?e.message:'Could not load queued image attachment.'
+   await save('sessions',s);notify()
+   return false
+  }
+ }
+ if(closing||running.has(s.id)||(s.status!=='idle'&&s.status!=='failed')||running.size>=4){
+  restoreQueuedMessages(s,[next])
+  await save('sessions',s).catch(()=>{});notify()
+  return false
+ }
+ const prevModel=s.model,prevEffort=s.effort,prevTitle=s.title
+ if(s.messages.length===0&&!text&&resolved?.items.length&&(s.title==='New chat'||s.title==='New session')){
+  s.title=formatAttachmentFallbackTitle(resolved.items.length,resolved.items[0]?.name)
+ }
+ s.model=nextModel;s.effort=nextEffort
+ try{
+  await save('sessions',s)
+ }catch(e){
+  s.model=prevModel;s.effort=prevEffort;s.title=prevTitle
+  restoreQueuedMessages(s,[next])
+  s.error=e instanceof Error?e.message:'Could not send queued message.'
+  notify()
+  return false
+ }
+ try{
+  const started=await startTurn(s,p.path,text,resolved&&resolved.items.length>0?resolved:undefined,{
+   onPreClaimError:async e=>{
+    restoreAfterPreClaimFailure(s,next,{model:prevModel,effort:prevEffort,title:prevTitle},e)
+    await save('sessions',s).catch(()=>{});notify()
+   },
+  })
+  return started
+ }catch(e){
+  restoreAfterPreClaimFailure(s,next,{model:prevModel,effort:prevEffort,title:prevTitle},e)
+  await save('sessions',s).catch(()=>{});notify()
+  return false
+ }
+}
+function startTurn(
+ s:Session,
+ dir:string,
+ text:string,
+ attachments?:TurnAttachments,
+ opts?:{onPreClaimError?:(err:unknown)=>Promise<void>|void},
+):Promise<boolean>{
  let saving=0
+ let claimed=false
+ let claimedLive:Live|undefined
+ let scheduledFlush=false
+ let settleStarted:((started:boolean)=>void)|undefined
+ const started=new Promise<boolean>(r=>{settleStarted=r})
+ const finishStarted=(ok:boolean)=>{
+  const fn=settleStarted
+  if(fn){settleStarted=undefined;fn(ok)}
+ }
  void turn(s,dir,root,text,final=>{
   notify()
   if(final||Date.now()-saving>2000){saving=Date.now();void save('sessions',s).catch(e=>console.error('Session save failed',String(e)))}
- }).catch(async e=>{running.delete(s.id);s.status='failed';s.phase=undefined;s.error=String(e);s.messages.push({id:uid(),role:'error',text:'Could not start the manager: '+String(e),at:Date.now()});await save('sessions',s);notify()})
+ },{
+  onClaim:live=>{
+   claimed=true
+   claimedLive=live
+   lastTurnOutcome.delete(s.id)
+   finishStarted(true)
+  },
+  onBeforeRelease:outcome=>{
+   lastTurnOutcome.set(s.id,outcome)
+   if(outcome==='completed'&&!closing&&s.status==='idle'&&s.queue?.length&&!flushingSessions.has(s.id)){
+    scheduledFlush=true
+    flushingSessions.add(s.id)
+   }
+  },
+ },attachments).then(outcome=>{
+  lastTurnOutcome.set(s.id,outcome)
+  finishStarted(true)
+  const shouldFlush=scheduledFlush||(outcome==='completed'&&!closing&&!running.has(s.id)&&!flushingSessions.has(s.id)&&s.status==='idle'&&Boolean(s.queue?.length))
+  if(shouldFlush){
+   flushingSessions.add(s.id)
+   const task=chain.then(async()=>{
+    try{
+     await flushQueuedTurn(s)
+    }finally{
+     flushingSessions.delete(s.id)
+     notify()
+    }
+   })
+   chain=task.then(()=>{},()=>{})
+  }
+ }).catch(async e=>{
+  if(!claimed||e instanceof PreClaimError){
+   try{
+    await opts?.onPreClaimError?.(e)
+   }catch(hookErr){
+    console.error('Pre-claim rollback failed',String(hookErr))
+   }finally{
+    finishStarted(false)
+   }
+   return
+  }
+  const currentLive=running.get(s.id)
+  if(currentLive&&currentLive!==claimedLive)return
+  if(currentLive===claimedLive)running.delete(s.id)
+  lastTurnOutcome.set(s.id,'failed')
+  flushingSessions.delete(s.id)
+  s.status='failed';s.phase=undefined;s.error=String(e)
+  s.messages.push({id:uid(),role:'error',text:'Could not start the manager: '+String(e),at:Date.now()})
+  await save('sessions',s).catch(()=>{});notify()
+ })
+ return started
 }
 function validateTeamInput(teamRaw:unknown,provider:unknown,model:unknown,effort:unknown,access:unknown):TeamPlan{
  const res=validateTeamChoice(teamRaw,provider,model,effort,access,providerAvailability())
@@ -331,7 +486,7 @@ async function handlePickFolder(){
 }
 function hasActiveManagedWork(projectId:string){
  return state.runs.some(r=>r.source==='studio'&&r.project===projectId&&wait(r))
-  ||state.sessions.some(s=>s.project===projectId&&(s.status==='running'||running.has(s.id)))
+  ||state.sessions.some(s=>s.project===projectId&&(s.status==='running'||running.has(s.id)||flushingSessions.has(s.id)))
 }
 function resolveManagedProject(b:any){
  check(b&&typeof b==='object','Invalid request')
@@ -493,7 +648,15 @@ async function change(b:any):Promise<any>{
   if(!team)check(typeof b.access==='string'&&validChoice(b.provider,b.model,b.effort,b.access as Access),'That manager, model, effort or access level is unavailable.')
   check(state.sessions.length<200,'Too many sessions. Delete some first.')
   check(running.size<4,'Four managers are already working. Wait for one to finish.')
-  const text=field(b.text,12000)
+  const deferTurn=b.deferTurn===true
+  check(b.deferTurn===undefined||typeof b.deferTurn==='boolean','Invalid deferTurn option.')
+  let text:string
+  if(deferTurn){
+   check(b.text===undefined||(typeof b.text==='string'&&b.text.length<=12000&&!b.text.includes('\0')),'Enter a valid value up to 12000 characters.')
+   text=typeof b.text==='string'?b.text.trim():''
+  }else{
+   text=field(b.text,12000)
+  }
   const title=b.title?field(b.title,60):undefined
   const s=newSession({
    project:project.id,
@@ -501,31 +664,126 @@ async function change(b:any):Promise<any>{
    model:b.model,
    effort:b.effort,
    access:b.access,
-   title,
+   title:title||(deferTurn&&!text?'New chat':undefined),
    ...(team?{team}:{}),
    ...(project.instructions?{instructions:project.instructions}:{}),
   },text)
   await save('sessions',s);state.sessions.push(s)
+  if(deferTurn){notify();return {id:s.id}}
   startTurn(s,project.path,text);return {id:s.id}
  }
  case 'sessionSend':{
   const s=state.sessions.find(x=>x.id===b.id);check(s,'Session not found.')
-  check(!running.has(s.id)&&s.status!=='running','The manager is still working. Wait or stop it first.')
   check(!approvingSessions.has(s.id),'An approval is already in progress for this session.')
   const p=state.projects.find(x=>x.id===s.project);check(p,'This session\'s project was removed.')
   check(b.team===undefined&&b.ceoEffort===undefined,'Team settings cannot be changed on an existing session.')
   check(b.provider===undefined||b.provider===s.provider,'Manager provider cannot be changed on an existing session.')
   const nextModel=b.model===undefined?s.model:b.model
   const nextEffort=b.effort===undefined?s.effort:b.effort
+  const modelOrEffortChanged=(b.model!==undefined&&nextModel!==s.model)||(b.effort!==undefined&&nextEffort!==s.effort)
   if(s.team){
    validateTeamInput(s.team,s.provider,nextModel,nextEffort,s.access)
   }else if(b.model!==undefined||b.effort!==undefined){
    check(typeof nextModel==='string'&&typeof nextEffort==='string'&&validChoice(s.provider,nextModel,nextEffort,s.access),'Invalid model or effort.')
   }
+  const attachments=await resolveMessageAttachments(root,s.id,b.attachments)
+  let text:string
+  if(attachments.items.length>0){
+   check(b.text===undefined||(typeof b.text==='string'&&b.text.length<=12000&&!b.text.includes('\0')),'Enter a valid value up to 12000 characters.')
+   text=typeof b.text==='string'?b.text.trim():''
+  }else{
+   text=field(b.text,12000)
+  }
+  const isBusy=running.has(s.id)||flushingSessions.has(s.id)||s.status==='running'
+  const action=decideDelivery({
+   busy:isBusy,
+   hasQueue:Boolean(s.queue?.length),
+   canInject:running.has(s.id)&&!flushingSessions.has(s.id),
+   modelOrEffortChanged,
+  })
+  if(action==='inject'){
+   const delivered=await injectIntoSession(s,{
+    text,
+    items:attachments.items,
+    images:attachments.paths,
+   })
+   if(delivered){
+    await save('sessions',s)
+    notify()
+    return {ok:true,delivery:'delivered',messageId:delivered.id,session:publicSession(s)}
+   }
+  }
+  if(action==='inject'||action==='queue'||action==='queue-and-flush'){
+   const qItem:QueuedMessage={
+    id:uid(),
+    text,
+    at:Date.now(),
+    ...(attachments.items.length>0?{images:attachments.items}:{}),
+    ...(b.model!==undefined?{model:nextModel as string}:{}),
+    ...(b.effort!==undefined?{effort:nextEffort as string}:{}),
+   }
+   const enq=enqueueMessage(s,qItem)
+   check(enq.ok,enq.ok?'':enq.error)
+   s.updated=Date.now()
+   await save('sessions',s)
+   if(shouldFlushAfterEnqueue({
+    running:running.has(s.id),
+    flushing:flushingSessions.has(s.id),
+    status:s.status,
+    lastOutcome:lastTurnOutcome.get(s.id),
+    closing,
+   })){
+    flushingSessions.add(s.id)
+    try{
+     await flushQueuedTurn(s)
+    }finally{
+     flushingSessions.delete(s.id)
+    }
+   }
+   notify()
+   return {ok:true,delivery:'queued',messageId:qItem.id,session:publicSession(s)}
+  }
   check(running.size<4,'Four managers are already working. Wait for one to finish.')
-  const text=field(b.text,12000)
+  const prevModel=s.model,prevEffort=s.effort,prevTitle=s.title
+  if(s.messages.length===0&&!text&&attachments.items.length>0&&(s.title==='New chat'||s.title==='New session')){
+   s.title=formatAttachmentFallbackTitle(attachments.items.length,attachments.items[0]?.name)
+  }
   s.model=nextModel as string;s.effort=nextEffort as string
-  startTurn(s,p.path,text);break
+  const started=await startTurn(s,p.path,text,attachments.items.length>0?attachments:undefined,{
+   onPreClaimError:async e=>{
+    s.model=prevModel;s.effort=prevEffort;s.title=prevTitle
+    s.error=e instanceof Error?e.message:String(e)
+    await save('sessions',s).catch(()=>{});notify()
+   },
+  })
+  check(started,s.error||'Could not start the manager.')
+  return {ok:true,delivery:'started',session:publicSession(s)}
+ }
+ case 'sessionQueueRemove':{
+  const s=state.sessions.find(x=>x.id===b.id);check(s,'Session not found.')
+  check(typeof b.messageId==='string'&&b.messageId.trim().length>0&&b.messageId.length<=128,'Missing queued message ID.')
+  const removed=removeQueuedMessage(s,b.messageId)
+  check(removed,'That queued message was already sent or removed.')
+  s.updated=Date.now()
+  await save('sessions',s)
+  notify()
+  return {ok:true,session:publicSession(s)}
+ }
+ case 'sessionQueueFlush':{
+  const s=state.sessions.find(x=>x.id===b.id);check(s,'Session not found.')
+  check(!running.has(s.id)&&!flushingSessions.has(s.id)&&s.status!=='running','The manager is still working.')
+  check(!approvingSessions.has(s.id),'An approval is already in progress for this session.')
+  check(Boolean(s.queue?.length),'No queued messages to send.')
+  check(running.size<4,'Four managers are already working. Wait for one to finish.')
+  flushingSessions.add(s.id)
+  let ok=false
+  try{
+   ok=await flushQueuedTurn(s)
+  }finally{
+   flushingSessions.delete(s.id)
+  }
+  check(ok,s.error||'Could not send queued message.')
+  return {ok:true,session:publicSession(s)}
  }
  case 'sessionStop':{const s=state.sessions.find(x=>x.id===b.id);check(s&&running.has(s.id),'This manager is not working.');running.get(s.id)!.cancel();break}
  case 'runPin':{
@@ -558,7 +816,7 @@ async function change(b:any):Promise<any>{
   let nextAccess:Access|undefined
   if(b.title){nextTitle=field(b.title,60)}
   if(b.access){
-   check(!running.has(s.id)&&s.status!=='running','Stop the manager before changing access.')
+   check(!running.has(s.id)&&!flushingSessions.has(s.id)&&s.status!=='running','Stop the manager before changing access.')
    check(!approvingSessions.has(s.id),'An approval is already in progress for this session.')
    if(s.team)validateTeamInput(s.team,s.provider,s.model,s.effort,b.access)
    else check(typeof b.access==='string'&&validChoice(s.provider,s.model,s.effort,b.access as Access),'Invalid access level.')
@@ -581,7 +839,7 @@ async function change(b:any):Promise<any>{
   check(b.verify===undefined||typeof b.verify==='boolean','Invalid validation option.')
   check(b.project===undefined||b.project===s.project,'Proposal does not match this session project.')
   check(!approvingSessions.has(s.id),'An approval is already in progress for this session.')
-  check(!running.has(s.id)&&s.status==='idle'&&s.phase===undefined,'The manager is still working or this session is not idle.')
+  check(!running.has(s.id)&&!flushingSessions.has(s.id)&&s.status==='idle'&&s.phase===undefined&&!s.queue?.length,'The manager is still working or this session is not idle.')
   const p=state.projects.find(x=>x.id===s.project);check(p,'This session\'s project was removed.')
   const latest=s.messages.at(-1)
   check(latest&&latest.id===b.messageId,'This proposal is stale. Refresh the session before approving.')
@@ -623,10 +881,16 @@ async function change(b:any):Promise<any>{
  }
  case 'sessionDelete':{
   const i=state.sessions.findIndex(x=>x.id===b.id);check(i>=0,'Session not found.')
-  check(!running.has(b.id)&&state.sessions[i].status!=='running','Stop the manager before deleting this session.')
+  check(!running.has(b.id)&&!flushingSessions.has(b.id)&&state.sessions[i].status!=='running','Stop the manager before deleting this session.')
   check(!approvingSessions.has(b.id),'An approval is already in progress for this session.')
+  const deletedId=state.sessions[i].id
   await remove('sessions',b.id);state.sessions.splice(i,1)
+  lastTurnOutcome.delete(b.id)
   for(const k of approvedProposals)if(k.startsWith(b.id+':'))approvedProposals.delete(k)
+  const uploadsDir=await verifiedUploadsDir(root,deletedId).catch(()=>null)
+  if(uploadsDir){
+   await rm(uploadsDir,{recursive:true,force:true}).catch(()=>{})
+  }
   notify();break
  }
  case 'refresh':void quota();void sync();break
@@ -641,6 +905,90 @@ const server=createServer(async(req,res)=>{
  const origin='http://'+req.headers.host
  if(!valid(req.headers.host)||req.headers.origin&&req.headers.origin!==origin||req.headers['sec-fetch-site']==='cross-site'){res.writeHead(403);res.end();return}
  res.setHeader('X-Frame-Options','DENY');res.setHeader('Referrer-Policy','no-referrer')
+ if(url.pathname.startsWith('/api/studio/uploads/')){
+  const fetchSite=req.headers['sec-fetch-site']
+  if(fetchSite!==undefined&&fetchSite!=='same-origin'&&fetchSite!=='none'){res.writeHead(403);res.end();return}
+  if(req.method!=='GET'&&req.method!=='HEAD'){res.writeHead(405);res.end();return}
+  const m=url.pathname.match(/^\/api\/studio\/uploads\/([^/]+)\/([^/]+)$/)
+  if(!m){res.writeHead(404);res.end();return}
+  let sid='',filename=''
+  try{sid=decodeURIComponent(m[1]!);filename=decodeURIComponent(m[2]!)}catch{res.writeHead(400);res.end();return}
+  if(!isSafeUuid(sid)||!isSafeUploadFilename(filename)||!state.sessions.some(x=>x.id.toLowerCase()===sid.toLowerCase())){res.writeHead(404);res.end();return}
+  const filePath=await resolveUploadPath(root,sid,filename)
+  if(!filePath){res.writeHead(404);res.end();return}
+  const openFlags=fsConstants.O_RDONLY|(fsConstants.O_NOFOLLOW??0)
+  const handle=await open(filePath,openFlags).catch(()=>null)
+  if(!handle){res.writeHead(404);res.end();return}
+  let handleClosed=false
+  const closeHandle=()=>{if(!handleClosed){handleClosed=true;void handle.close().catch(()=>{})}}
+  try{
+   const st=await handle.stat().catch(()=>null)
+   if(!st||!st.isFile()){closeHandle();res.writeHead(404);res.end();return}
+   const ext=filename.slice(filename.lastIndexOf('.')+1).toLowerCase() as keyof typeof EXT_TO_MIME
+   const mime=EXT_TO_MIME[ext]
+   if(!mime){closeHandle();res.writeHead(404);res.end();return}
+   res.writeHead(200,{
+    'Content-Type':mime,
+    'Content-Length':String(st.size),
+    'X-Content-Type-Options':'nosniff',
+    'Content-Security-Policy':"default-src 'none'; sandbox",
+    'Cross-Origin-Resource-Policy':'same-origin',
+    'Cache-Control':'private, max-age=31536000, immutable',
+   })
+   if(req.method==='HEAD'){closeHandle();res.end();return}
+   const stream=handle.createReadStream({autoClose:true})
+   handleClosed=true
+   stream.on('error',()=>{if(!res.headersSent)res.writeHead(404);res.end()})
+   res.on('close',()=>{if(!stream.destroyed)stream.destroy()})
+   stream.pipe(res)
+  }catch{
+   closeHandle()
+   if(!res.headersSent)res.writeHead(404)
+   res.end()
+  }
+  return
+ }
+ if(url.pathname==='/api/studio/upload'){
+  res.setHeader('Content-Type','application/json');res.setHeader('Cache-Control','no-store')
+  let tooLarge=false
+  let notFound=false
+  try{
+   check(req.headers['x-orkestra']==='1','Invalid client')
+   check(req.method==='POST'&&req.headers.origin===origin,'Invalid origin or method')
+   const sid=url.searchParams.get('session')||''
+   if(closing||!isSafeUuid(sid)||!state.sessions.some(x=>x.id.toLowerCase()===sid.toLowerCase())){
+    notFound=true;throw Error('Session not found.')
+   }
+   const rawName=url.searchParams.get('name')||'image'
+   const contentType=String(req.headers['content-type']||'')
+   const declaredLen=Number(req.headers['content-length']||0)
+   if(declaredLen>MAX_IMAGE_BYTES){tooLarge=true;throw Error('Image exceeds the 20 MB limit.')}
+   const chunks:Buffer[]=[]
+   let total=0
+   for await(const part of req){
+    const buf=Buffer.isBuffer(part)?part:Buffer.from(part)
+    total+=buf.length
+    if(total>MAX_IMAGE_BYTES){tooLarge=true;throw Error('Image exceeds the 20 MB limit.')}
+    chunks.push(buf)
+   }
+   if(closing||!state.sessions.some(x=>x.id.toLowerCase()===sid.toLowerCase())){
+    notFound=true;throw Error('Session not found.')
+   }
+   const saved=await persistImageUpload(root,sid,Buffer.concat(chunks),contentType,rawName)
+   res.end(JSON.stringify(saved))
+  }catch(e){
+   if(tooLarge){
+    res.statusCode=413
+    res.setHeader('Connection','close')
+   }else if(notFound){
+    res.statusCode=404
+   }else{
+    res.statusCode=400
+   }
+   res.end(JSON.stringify({error:e instanceof Error?e.message:'Image upload failed.'}))
+  }
+  return
+ }
  if(url.pathname!=='/api/studio'){
   if(req.method!=='GET'&&req.method!=='HEAD'){res.writeHead(405);res.end();return}
   return handler(req,res)
@@ -653,20 +1001,14 @@ const server=createServer(async(req,res)=>{
    if(sid){
     const s=state.sessions.find(x=>x.id===sid)
     check(s,'Session not found.')
-    const prop=running.has(s.id)||s.phase!==undefined||!state.projects.some(p=>p.id===s.project)?undefined:proposal(s)
-    const last=s.messages.at(-1)
-    const {instructions:_instructions,...publicSession}=s
-    const payload=prop&&last&&!approvedProposals.has(`${s.id}:${last.id}`)&&!approvingSessions.has(s.id)
-     ?{...publicSession,proposal:prop,proposalMessageId:last.id}
-     :publicSession
-    res.end(JSON.stringify(payload));return
+    res.end(JSON.stringify(publicSession(s)));return
    }
    const data=id?state.runs.find(r=>r.id===id):snapshot()
    check(data,'Run not found.');res.end(JSON.stringify(data));return
   }
   check(req.method==='POST'&&req.headers.origin===origin&&req.headers['content-type']==='application/json','Invalid origin or method')
   let raw='';req.setEncoding('utf8')
-  for await(const part of req){raw+=part;check(raw.length<36000,'Request too large')}
+  for await(const part of req){raw+=part;check(raw.length<512000,'Request too large')}
   const b=JSON.parse(raw)
   if(b&&typeof b==='object'&&b.action==='listDirs'){
    res.end(JSON.stringify(await handleListDirs(b)));return

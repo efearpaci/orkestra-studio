@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {EventEmitter} from 'node:events'
 import {PassThrough} from 'node:stream'
 import {spawn,type ChildProcess} from 'node:child_process'
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {
@@ -25,6 +25,7 @@ import {
 } from './team'
 import {buildCeoPrompt,buildPmPrompt,buildPrompt,info,newSession,running,turn,type TurnDeps} from './manager'
 import {proposal} from './handoff'
+import {uploadsDirFor} from './uploads'
 import type {Provider,Session} from './types'
 
 type CallRecord={
@@ -388,7 +389,9 @@ test('team runtime routes both directions with read-only CEO, separate resumable
     const allowedIdx=ceoCall1.args.indexOf('--allowedTools')
     assert.ok(toolsIdx>=0&&ceoCall1.args[toolsIdx+1]==='Read,Glob,Grep')
     assert.ok(allowedIdx>=0&&ceoCall1.args[allowedIdx+1]==='Read,Glob,Grep')
-    assert.equal(ceoCall1.args.includes('--add-dir'),false)
+    const addDirIndexes=ceoCall1.args.reduce<number[]>((acc,a,i)=>a==='--add-dir'?[...acc,i]:acc,[])
+    assert.deepEqual(addDirIndexes.map(i=>ceoCall1.args[i+1]),[realpathSync(uploadsDirFor(tmp,s.id))])
+    assert.equal(ceoCall1.args[addDirIndexes[0]+2],'--tools')
     assert.equal(ceoCall1.args.includes('--dangerously-skip-permissions'),false)
     for(const k of Object.keys(ceoCall1.env)){
      assert.equal(/^(anthropic_|claude_|claudecode)|aws_bearer_token_bedrock/i.test(k),false,`CEO leaked env key ${k}`)
