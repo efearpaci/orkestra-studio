@@ -98,7 +98,7 @@ import {
  QUEUED_PAUSED_BADGE,
 } from './messageQueue'
 import {DeviceFolderDialog} from './DeviceFolderPicker'
-import {ContextUsagePopover,ContextUsageRing,computeContextUsage,type ContextUsageInput} from './ContextUsage'
+import {ContextUsagePopover,ContextUsageRing,computeContextUsage,extractLinkedRunIds,type ContextUsageInput} from './ContextUsage'
 import {isPausedConfig} from './LiveRoster'
 import {createRefreshThrottle,type RefreshThrottle} from './refreshThrottle'
 import {
@@ -3232,6 +3232,10 @@ export default function Chat({
   const contextInput:ContextUsageInput={
    mode:isHome?'home':'session',
    usage:isHome?undefined:(activeSession?.usage||headerData?.usage),
+   usageByModel:isHome?undefined:(activeSession?.usageByModel||headerData?.usageByModel),
+   sessionId:isHome?undefined:headerData?.id,
+   runs:isHome?undefined:s.runs,
+   linkedRunIds:isHome?undefined:extractLinkedRunIds(activeSession?.messages),
    provider:isHome
     ?(isTeamHome?teamAvailability.pmMeta.provider:(resolvedHome.singleProvider||homeManager?.provider))
     :headerData?.provider,

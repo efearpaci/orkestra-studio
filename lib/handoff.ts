@@ -1,6 +1,16 @@
 // Deterministic bridge between manager conversations and the Studio queue.
 import {createHash} from 'node:crypto'
-import type {Project,Run,Session,Task} from './types'
+import {
+ effortLabel,
+ isHeliumEngineRun,
+ offlineManagers,
+ parseWorkerChoice,
+ resolveWorkerModelKind,
+ validateModelEffortSelection,
+ workerRequiresAuthorization,
+ workerRouteKind,
+} from './models'
+import type {Manager,Model,Project,Provider,Run,Session,Task,WorkerChoice} from './types'
 
 export const DISPATCH_PREFIX='/dispatch '
 export const MAX_PROPOSAL_NAME=80
@@ -14,7 +24,11 @@ export type Proposal={
  name:string
  brief:string
  mode:'plan'|'edit'
- effort:'medium'|'high'|'xhigh'
+ effort:string
+ kind?:Model
+ provider?:Provider
+ modelId?:string
+ customModel?:boolean
 }
 
 export type RunValidation={
@@ -89,13 +103,20 @@ export function isDispatch(text:string):boolean{
  return typeof text==='string'&&text.startsWith(DISPATCH_PREFIX)&&text.slice(DISPATCH_PREFIX.length).trim().length>0
 }
 
-export function dispatchPrompt(text:string,first:boolean,dir?:string):string{
+export function dispatchPrompt(text:string,first:boolean,dir?:string,worker?:WorkerChoice):string{
  const request=text.startsWith(DISPATCH_PREFIX)?text.slice(DISPATCH_PREFIX.length).trim():text.trim()
- const schema='{"kind":"helium","name":"<short name, max 80 chars>","brief":"<complete job brief, max 7000 chars>","mode":"plan"|"edit","effort":"medium"|"high"|"xhigh"}'
- const rules='Rules: kind must be "helium"; effort must be "medium", "high", or "xhigh" (minimum medium); mode is "plan" (read-only) or "edit"; no extra fields.'
- if(first){
-  const context=dir?`Project folder: ${dir}\n`:''
-  return `You are the project manager in Orkestra Studio preparing a single explanatory Helium job proposal for user confirmation before launch.
+ const isDefaultHelium=!worker||isHeliumEngineRun({
+  model:resolveWorkerModelKind(worker.provider,worker.model),
+  provider:worker.provider,
+  modelId:worker.model,
+ })
+ if(isDefaultHelium){
+  const schema='{"kind":"helium","name":"<short name, max 80 chars>","brief":"<complete job brief, max 7000 chars>","mode":"plan"|"edit","effort":"medium"|"high"|"xhigh"}'
+  const selectedHint=worker?`\nSelected chat Team worker effort: "${worker.effort}".`:''
+  const rules=`Rules: kind must be "helium"; effort must be "medium", "high", or "xhigh" (minimum medium); mode is "plan" (read-only) or "edit"; no extra fields.${selectedHint}`
+  if(first){
+   const context=dir?`Project folder: ${dir}\n`:''
+   return `You are the project manager in Orkestra Studio preparing a single explanatory Helium job proposal for user confirmation before launch.
 ${context}DO NOT execute tools, run commands, edit files, or launch workers.
 Design exactly one explanatory Helium job with clear scope, constraints, and acceptance tests.
 Reply with ONLY a standalone raw JSON object (no prose before or after, no markdown code fences) using exactly these 5 fields:
@@ -104,9 +125,38 @@ ${rules}
 
 User request:
 ${request}`
+  }
+  return `Proposal mode for this turn only: DO NOT execute tools, run commands, edit files, or launch workers.
+Design exactly one explanatory Helium job for user confirmation before launch, with clear scope, constraints, and acceptance tests.
+Reply with ONLY a standalone raw JSON object (no prose before or after, no markdown code fences) using exactly these 5 fields:
+${schema}
+${rules}
+
+User request:
+${request}`
+ }
+ const kind=resolveWorkerModelKind(worker.provider,worker.model)
+ const route=workerRouteKind(worker)
+ const preferredEffort=worker.effort||'default'
+ const schema=`{"kind":"${kind}","name":"<short name, max 80 chars>","brief":"<complete job brief, max 7000 chars>","mode":"plan"|"edit","effort":"${preferredEffort}"}`
+ const authNote=workerRequiresAuthorization(worker)
+  ?` Never route through the Orkestra engine (${route==='opus-launcher'?'legacy opus-worker subscription helper only':'direct Claude Code CLI with subscription sign-in only'}). Do NOT include any "authorized" field; the user must separately authorize subscription execution on the proposal card.`
+  :' Never route through the Orkestra engine; runs directly via its provider CLI.'
+ const rules=`Rules: kind must be "${kind}"; model is "${worker.model}" on provider "${worker.provider}"; effort should be "${preferredEffort}" (must be supported for "${worker.model}"); mode is "plan" (read-only) or "edit"; no extra fields.${authNote}`
+ if(first){
+  const context=dir?`Project folder: ${dir}\n`:''
+  return `You are the project manager in Orkestra Studio preparing a single explanatory ${kind} worker proposal for user confirmation before launch.
+${context}DO NOT execute tools, run commands, edit files, or launch workers.
+Design exactly one explanatory ${kind} job (${worker.provider}/${worker.model}, ${effortLabel(worker.effort)}) with clear scope, constraints, and acceptance tests.
+Reply with ONLY a standalone raw JSON object (no prose before or after, no markdown code fences) using exactly these 5 fields:
+${schema}
+${rules}
+
+User request:
+${request}`
  }
  return `Proposal mode for this turn only: DO NOT execute tools, run commands, edit files, or launch workers.
-Design exactly one explanatory Helium job for user confirmation before launch, with clear scope, constraints, and acceptance tests.
+Design exactly one explanatory ${kind} job (${worker.provider}/${worker.model}, ${effortLabel(worker.effort)}) for user confirmation before launch, with clear scope, constraints, and acceptance tests.
 Reply with ONLY a standalone raw JSON object (no prose before or after, no markdown code fences) using exactly these 5 fields:
 ${schema}
 ${rules}
@@ -115,7 +165,7 @@ User request:
 ${request}`
 }
 
-export function proposal(s:Session):Proposal|undefined{
+export function proposal(s:Session,managers?:readonly Manager[]):Proposal|undefined{
  if(!s||s.status!=='idle'||s.phase!==undefined||s.error)return undefined
  if(s.access!=='edit'&&s.access!=='auto')return undefined
  if(!Array.isArray(s.messages)||s.messages.length===0)return undefined
@@ -151,7 +201,6 @@ export function proposal(s:Session):Proposal|undefined{
  if(keys.length!==PROPOSAL_KEYS.size||!keys.every(k=>PROPOSAL_KEYS.has(k)))return undefined
 
  const obj=parsed as Record<string,unknown>
- if(obj.kind!=='helium')return undefined
  if(typeof obj.name!=='string'||obj.name.length>MAX_PROPOSAL_NAME||NAME_CTRL_RE.test(obj.name))return undefined
  const name=obj.name.trim()
  if(!name)return undefined
@@ -161,13 +210,50 @@ export function proposal(s:Session):Proposal|undefined{
  if(!brief)return undefined
 
  if(typeof obj.mode!=='string'||!PROPOSAL_MODES.has(obj.mode))return undefined
- if(typeof obj.effort!=='string'||!PROPOSAL_EFFORTS.has(obj.effort))return undefined
+ if(typeof obj.effort!=='string')return undefined
+
+ const worker=s.worker
+ const isNonHeliumWorker=Boolean(worker&&!isHeliumEngineRun({
+  model:resolveWorkerModelKind(worker.provider,worker.model),
+  provider:worker.provider,
+  modelId:worker.model,
+ }))
+ if(isNonHeliumWorker&&worker){
+  const catalog=managers??offlineManagers({})
+  const workerCheck=parseWorkerChoice(worker,{managers:catalog,requireAvailable:false})
+  if(!workerCheck.ok)return undefined
+  const validW=workerCheck.worker
+  const expectedKind=resolveWorkerModelKind(validW.provider,validW.model)
+  if(obj.kind!==expectedKind)return undefined
+  const effortCheck=validateModelEffortSelection({
+   provider:validW.provider,
+   model:validW.model,
+   effort:obj.effort,
+   customModel:Boolean(validW.customModel),
+   managers:catalog,
+   requireAvailable:false,
+  })
+  if(!effortCheck.ok)return undefined
+  return {
+   name,
+   brief,
+   mode:obj.mode as Proposal['mode'],
+   effort:effortCheck.effort,
+   kind:expectedKind,
+   provider:validW.provider,
+   modelId:validW.model,
+   ...(validW.customModel?{customModel:true}:{}),
+  }
+ }
+
+ if(obj.kind!=='helium')return undefined
+ if(!PROPOSAL_EFFORTS.has(obj.effort))return undefined
 
  return {
   name,
   brief,
   mode:obj.mode as Proposal['mode'],
-  effort:obj.effort as Proposal['effort'],
+  effort:obj.effort as 'medium'|'high'|'xhigh',
  }
 }
 

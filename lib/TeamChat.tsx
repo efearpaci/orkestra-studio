@@ -21,14 +21,18 @@ import type {
  SessionPhase,
  TeamPlan,
  TeamRoleDefaults,
+ WorkerChoice,
 } from './types'
 import {accessLabel,cap,clock,managerKind} from './view'
 import {
  PROVIDER_LABELS,
  effortLabel,
  formatModelLabel,
+ formatWorkerSummary,
  isProvider,
  validateModelEffortSelection,
+ workerRequiresAuthorization,
+ workerRouteNote,
 } from './models'
 import {ModelPicker,type ModelPickerValue} from './ModelPicker'
 import {Provider} from './Timeline'
@@ -714,5 +718,102 @@ export function TeamPhaseStatus({
    {phase==='ceo'?'CEO':phase==='pm'?'PM':'Team'}
   </span>
   <span>{label}</span>
+ </div>
+}
+
+export function TeamWorkerPopover({
+ value,
+ effectiveWorker,
+ managers,
+ effortMemory,
+ disabled=false,
+ saving=false,
+ idPrefix,
+ error='',
+ providerAvailable=true,
+ unavailableMessage='',
+ showCeoPmSection=false,
+ isTeamMode=false,
+ onChange,
+ onReset,
+ onToggleTeamMode,
+}:{
+ value:WorkerChoice|null
+ effectiveWorker:WorkerChoice
+ managers:readonly Manager[]
+ effortMemory?:ModelEffortMemory
+ disabled?:boolean
+ saving?:boolean
+ idPrefix:string
+ error?:string
+ providerAvailable?:boolean
+ unavailableMessage?:string
+ showCeoPmSection?:boolean
+ isTeamMode?:boolean
+ onChange:(next:ModelPickerValue,memoryPatch?:ModelEffortMemory)=>void
+ onReset:()=>void
+ onToggleTeamMode?:()=>void
+}){
+ const needsAuth=workerRequiresAuthorization(effectiveWorker)
+ const routeNote=workerRouteNote(effectiveWorker)
+ const summary=formatWorkerSummary(effectiveWorker,managers)
+ return <div className="team-worker-pop" data-testid="team-worker-popover">
+  <div className="team-worker-head">
+   <span className="composer-pop-head" style={{padding:0}}>Team worker</span>
+   {value?<button
+    type="button"
+    data-testid="team-worker-reset"
+    className="team-worker-reset"
+    disabled={disabled||saving}
+    onClick={onReset}
+   >
+    Reset default
+   </button>:<span className="team-worker-default-tag">Default</span>}
+  </div>
+  <ModelPicker
+   managers={managers}
+   value={{
+    provider:effectiveWorker.provider,
+    model:effectiveWorker.model,
+    effort:effectiveWorker.effort,
+    customModel:Boolean(effectiveWorker.customModel),
+   }}
+   effortMemory={effortMemory}
+   disabled={disabled||saving}
+   compact
+   idPrefix={idPrefix}
+   testIdPrefix="team-worker"
+   providerLabel="Worker provider"
+   modelLabel="Worker model"
+   effortLabel="Worker effort"
+   showDiscoveryNote={false}
+   onChange={onChange}
+  />
+  <p className="team-worker-route" data-testid="team-worker-route">
+   <b>{summary}.</b> {routeNote}
+  </p>
+  {needsAuth&&<p className="team-worker-auth-note" data-testid="team-worker-auth-note">
+   Selecting here does not authorize a Claude/Opus run. Each task requires separate explicit authorization.
+  </p>}
+  {!providerAvailable&&<p className="mp-note mp-note-warn" role="alert">
+   {unavailableMessage||`${PROVIDER_LABELS[effectiveWorker.provider]} worker provider is currently unavailable.`}
+  </p>}
+  {error&&<p className="mp-err" role="alert" data-testid="team-worker-error">{error}</p>}
+  {saving&&<p className="team-worker-saving" role="status">Saving…</p>}
+  {showCeoPmSection&&onToggleTeamMode&&<>
+   <div className="composer-pop-sep"/>
+   <button
+    type="button"
+    data-testid="team-ceo-pm-toggle"
+    className="composer-pop-item team-worker-mode-link"
+    onClick={onToggleTeamMode}
+   >
+    <Network size={14} aria-hidden="true"/>
+    <span className="composer-pop-copy">
+     <b>{isTeamMode?'Switch to Single manager':'Two-provider chat (CEO + PM)'}</b>
+     <small>{isTeamMode?'Exit read-only CEO + PM mode for this new chat':'Run a read-only CEO before the Project Manager'}</small>
+    </span>
+   </button>
+  </>}
  </div>
 }

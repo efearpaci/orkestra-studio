@@ -11,6 +11,7 @@ import type {
   RoleDefault,
   Run,
   TeamRoleDefaults,
+  WorkerChoice,
 } from './types'
 
 export const ALL_PROVIDERS: readonly Provider[] = ['codex', 'claude', 'agy']
@@ -1181,4 +1182,168 @@ export function saveSessionModelOverrides(map: Record<string, SessionModelOverri
     if (typeof localStorage === 'undefined') return
     localStorage.setItem(SESSION_OVERRIDES_KEY, JSON.stringify(parseSessionModelOverrides(map)))
   } catch {}
+}
+
+// Per-chat Team worker selection validation, routing, and formatting helpers.
+const WORKER_CHOICE_ALLOWED_KEYS = new Set(['provider', 'model', 'effort', 'customModel'])
+
+export type WorkerRouteKind =
+  | 'helium-engine'
+  | 'opus-launcher'
+  | 'claude-direct'
+  | 'codex-direct'
+  | 'agy-direct'
+
+export function workerRouteKind(
+  worker: Pick<WorkerChoice, 'provider' | 'model' | 'effort'>,
+): WorkerRouteKind {
+  const kind = resolveWorkerModelKind(worker.provider, worker.model)
+  if (isHeliumEngineRun({ model: kind, provider: worker.provider, modelId: worker.model })) {
+    return 'helium-engine'
+  }
+  if (isLegacyOpusLauncher(worker.provider, worker.model, worker.effort)) {
+    return 'opus-launcher'
+  }
+  if (worker.provider === 'claude') return 'claude-direct'
+  if (worker.provider === 'codex') return 'codex-direct'
+  return 'agy-direct'
+}
+
+export function workerRequiresAuthorization(
+  worker: Pick<WorkerChoice, 'provider' | 'model'>,
+): boolean {
+  return worker.provider === 'claude' || isOpusModelId(worker.model)
+}
+
+export function workerRouteNote(
+  worker: Pick<WorkerChoice, 'provider' | 'model' | 'effort'>,
+): string {
+  const route = workerRouteKind(worker)
+  if (route === 'helium-engine') {
+    return 'Runs via the Orkestra engine (minimum effort: Medium).'
+  }
+  if (route === 'opus-launcher') {
+    return 'Uses the legacy opus-worker subscription helper (never engine). Requires separate per-task authorization.'
+  }
+  if (route === 'claude-direct') {
+    return 'Runs directly via Claude Code CLI (never engine). Requires subscription sign-in and separate per-task authorization.'
+  }
+  if (route === 'codex-direct') {
+    return 'Runs directly via Codex CLI with workspace sandbox (never engine).'
+  }
+  return 'Runs directly via Google Antigravity CLI (never engine).'
+}
+
+export function defaultWorkerChoice(
+  config?: { effort?: string; workerDefault?: RoleDefault },
+  _managers?: readonly Manager[],
+): WorkerChoice {
+  const def = config?.workerDefault
+  if (def) {
+    const parsed = safeParseRoleDefault(def)
+    if (parsed) {
+      return {
+        provider: parsed.provider,
+        model: parsed.model,
+        effort: parsed.effort,
+      }
+    }
+  }
+  const rawEf = normalizeEffortToken(config?.effort)
+  const safeEf = rawEf === 'high' || rawEf === 'xhigh' ? rawEf : 'medium'
+  return {
+    provider: 'agy',
+    model: 'gemini-helium',
+    effort: safeEf,
+  }
+}
+
+export function parseWorkerChoice(
+  raw: unknown,
+  options?: {
+    managers?: readonly Manager[]
+    savedCustomModels?: Partial<Record<Provider, string[]>>
+    requireAvailable?: boolean
+  },
+):
+  | { ok: true; worker: WorkerChoice; manager: Manager; modelObj: ManagerModel; isCustom: boolean }
+  | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.getPrototypeOf(raw) !== Object.prototype) {
+    return { ok: false, error: 'Team worker must be an object with provider, model, and effort.' }
+  }
+  const obj = raw as Record<string, unknown>
+  const keys = Object.getOwnPropertyNames(obj)
+  for (const k of keys) {
+    if (!WORKER_CHOICE_ALLOWED_KEYS.has(k)) {
+      return { ok: false, error: `Unexpected Team worker field "${k}".` }
+    }
+  }
+  if (obj.customModel !== undefined && typeof obj.customModel !== 'boolean') {
+    return { ok: false, error: 'Team worker customModel flag must be a boolean.' }
+  }
+  const catalog = options?.managers ?? offlineManagers({}, options?.savedCustomModels)
+  const validation = validateModelEffortSelection({
+    provider: obj.provider,
+    model: obj.model,
+    effort: obj.effort,
+    customModel: obj.customModel === true,
+    managers: catalog,
+    savedCustomModels: options?.savedCustomModels,
+    requireAvailable: options?.requireAvailable ?? false,
+  })
+  if (!validation.ok) return validation
+  const provider = obj.provider as Provider
+  const worker: WorkerChoice = {
+    provider,
+    model: validation.modelObj.id,
+    effort: validation.effort,
+    ...(validation.isCustom ? { customModel: true } : {}),
+  }
+  return {
+    ok: true,
+    worker,
+    manager: validation.manager,
+    modelObj: validation.modelObj,
+    isCustom: validation.isCustom,
+  }
+}
+
+export function workerChoiceEqual(
+  a?: WorkerChoice | null,
+  b?: WorkerChoice | null,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.provider === b.provider &&
+    a.model === b.model &&
+    normalizeEffortToken(a.effort) === normalizeEffortToken(b.effort) &&
+    Boolean(a.customModel) === Boolean(b.customModel)
+  )
+}
+
+export function shortWorkerModelLabel(
+  managers: readonly Manager[] | undefined,
+  worker: Pick<WorkerChoice, 'provider' | 'model'>,
+): string {
+  const lower = worker.model.trim().toLowerCase()
+  if (lower === 'gemini-helium') return 'Helium'
+  if (lower === 'gemini-4-neon') return 'Neon'
+  if (lower === 'gemini-4-carbon') return 'Carbon'
+  return formatModelLabel(managers, worker.provider, worker.model)
+}
+
+export function formatWorkerPillText(
+  worker: WorkerChoice | null | undefined,
+  managers?: readonly Manager[],
+): string {
+  if (!worker) return 'Team'
+  return `Team · ${shortWorkerModelLabel(managers, worker)} · ${effortLabel(worker.effort)}`
+}
+
+export function formatWorkerSummary(
+  worker: Pick<WorkerChoice, 'provider' | 'model' | 'effort'>,
+  managers?: readonly Manager[],
+): string {
+  return `${shortWorkerModelLabel(managers, worker)} · ${effortLabel(worker.effort)}`
 }

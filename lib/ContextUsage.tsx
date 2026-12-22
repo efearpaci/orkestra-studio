@@ -1,12 +1,32 @@
 'use client'
 import {useMemo,useState,type RefObject} from 'react'
 import {ChevronDown,ChevronRight} from 'lucide-react'
-import type {Access,Provider as ProviderId,Usage} from './types'
+import type {Access,Message,ModelUsageMap,Provider as ProviderId,Run,Usage} from './types'
 import {accessLabel,fmt} from './view'
+
+const LINKED_RUN_ID_RE=/\bRun ID:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi
+
+export type ModelUsageRow={
+ key:string
+ label:string
+ total:number
+ input:number
+ output:number
+ cached:number
+ thinking:number
+ unattributed?:boolean
+ hasManager?:boolean
+ hasWorker?:boolean
+ configuredOnly?:boolean
+}
 
 export type ContextUsageInput={
  mode:'home'|'session'
  usage?:Usage
+ usageByModel?:ModelUsageMap
+ sessionId?:string
+ runs?:readonly Run[]
+ linkedRunIds?:readonly string[]
  provider?:ProviderId
  modelLabel?:string
  effort?:string
@@ -30,6 +50,8 @@ export type ContextUsageSummary={
  outputSharePct:number|null
  draftChars:number
  draftEstTokens:number
+ modelRows:ModelUsageRow[]
+ hasWorkerUsage:boolean
  capacityTokens:null
  percentUsed:null
  freeTokens:null
@@ -38,6 +60,169 @@ export type ContextUsageSummary={
 
 function safeCount(v:unknown):number{
  return typeof v==='number'&&Number.isFinite(v)&&v>0?Math.round(v):0
+}
+
+export function extractLinkedRunIds(messages?:readonly Message[]):string[]{
+ if(!messages?.length)return []
+ const seen=new Set<string>()
+ const out:string[]=[]
+ for(const m of messages){
+  if(m.role!=='assistant'||typeof m.text!=='string')continue
+  LINKED_RUN_ID_RE.lastIndex=0
+  let match:RegExpExecArray|null
+  while((match=LINKED_RUN_ID_RE.exec(m.text))!==null){
+   const id=match[1]!.toLowerCase()
+   if(seen.has(id))continue
+   seen.add(id)
+   out.push(id)
+  }
+ }
+ return out
+}
+
+function workerModelName(r:Run):string{
+ if(typeof r.reportedModel==='string'&&r.reportedModel.trim())return r.reportedModel.trim()
+ if(typeof r.modelId==='string'&&r.modelId.trim())return r.modelId.trim()
+ if(r.model==='opus')return 'claude-opus-5-5'
+ if(r.model==='helium')return 'gemini-helium'
+ return typeof r.model==='string'?r.model.trim():''
+}
+
+function mergeBucket(
+ buckets:Map<string,ModelUsageRow>,
+ opts:{
+  rawModel:string
+  input:number
+  output:number
+  cached:number
+  thinking:number
+  total:number
+  role:'manager'|'worker'
+  source?:'reported'|'configured'
+ },
+){
+ const trimmed=opts.rawModel.trim()
+ const isUnattributed=!trimmed
+ const key=isUnattributed?'__unattributed__':trimmed.toLowerCase()
+ const prev=buckets.get(key)
+ if(prev){
+  prev.input+=opts.input
+  prev.output+=opts.output
+  prev.cached+=opts.cached
+  prev.thinking+=opts.thinking
+  prev.total+=opts.total
+  if(opts.role==='manager')prev.hasManager=true
+  if(opts.role==='worker')prev.hasWorker=true
+  if(opts.source==='reported'&&prev.configuredOnly)prev.configuredOnly=false
+  if(!isUnattributed&&opts.source==='reported')prev.label=trimmed
+  return
+ }
+ buckets.set(key,{
+  key,
+  label:isUnattributed?'Unattributed':trimmed,
+  total:opts.total,
+  input:opts.input,
+  output:opts.output,
+  cached:opts.cached,
+  thinking:opts.thinking,
+  ...(isUnattributed?{unattributed:true}:{}),
+  ...(opts.role==='manager'?{hasManager:true}:{}),
+  ...(opts.role==='worker'?{hasWorker:true}:{}),
+  ...(opts.source==='configured'?{configuredOnly:true}:{}),
+ })
+}
+
+export function computeModelUsageRows(input:{
+ managerTotal:number
+ usageByModel?:ModelUsageMap
+ sessionId?:string
+ runs?:readonly Run[]
+ linkedRunIds?:readonly string[]
+}):{modelRows:ModelUsageRow[];hasWorkerUsage:boolean}{
+ const buckets=new Map<string,ModelUsageRow>()
+ let attributedManagerTotal=0
+
+ if(input.usageByModel&&typeof input.usageByModel==='object'){
+  for(const [mapKey,entry] of Object.entries(input.usageByModel)){
+   if(!entry||typeof entry!=='object'||Array.isArray(entry))continue
+   const inTok=safeCount(entry.input)
+   const outTok=safeCount(entry.output)
+   const cachedTok=safeCount(entry.cached)
+   const thinkTok=safeCount(entry.thinking)
+   const rawTot=safeCount(entry.total)
+   // Never add cached or thinking tokens onto total.
+   const total=rawTot>0?rawTot:(inTok+outTok)
+   if(total===0&&cachedTok===0&&thinkTok===0)continue
+   const rawModel=typeof entry.model==='string'&&entry.model.trim()?entry.model.trim():mapKey.trim()
+   mergeBucket(buckets,{
+    rawModel,
+    input:inTok,
+    output:outTok,
+    cached:cachedTok,
+    thinking:thinkTok,
+    total,
+    role:'manager',
+    source:entry.source,
+   })
+   attributedManagerTotal+=total
+  }
+ }
+
+ const unattributedDelta=Math.max(0,safeCount(input.managerTotal)-attributedManagerTotal)
+ if(unattributedDelta>0){
+  mergeBucket(buckets,{
+   rawModel:'',
+   input:0,
+   output:0,
+   cached:0,
+   thinking:0,
+   total:unattributedDelta,
+   role:'manager',
+  })
+ }
+
+ let hasWorkerUsage=false
+ if(input.runs?.length){
+  const linkedSet=new Set((input.linkedRunIds||[]).map(id=>id.toLowerCase()))
+  const seenRunIds=new Set<string>()
+  for(const r of input.runs){
+   if(!r||typeof r.id!=='string')continue
+   const rid=r.id.toLowerCase()
+   if(seenRunIds.has(rid))continue
+   const matchBySession=Boolean(input.sessionId&&r.sessionId===input.sessionId)
+   const matchByMsg=linkedSet.has(rid)
+   if(!matchBySession&&!matchByMsg)continue
+   seenRunIds.add(rid)
+   const inTok=safeCount(r.usage?.input)
+   const outTok=safeCount(r.usage?.output)
+   const cachedTok=safeCount(r.usage?.cached)
+   const thinkTok=safeCount(r.usage?.thinking)
+   const rawTot=safeCount(r.usage?.total)
+   // Never add cached or thinking tokens onto total.
+   const total=rawTot>0?rawTot:(inTok+outTok)
+   if(total===0&&cachedTok===0&&thinkTok===0)continue
+   const isReported=typeof r.reportedModel==='string'&&Boolean(r.reportedModel.trim())
+   mergeBucket(buckets,{
+    rawModel:workerModelName(r),
+    input:inTok,
+    output:outTok,
+    cached:cachedTok,
+    thinking:thinkTok,
+    total,
+    role:'worker',
+    source:isReported?'reported':'configured',
+   })
+   hasWorkerUsage=true
+  }
+ }
+
+ const modelRows=[...buckets.values()].sort((a,b)=>{
+  if(Boolean(a.unattributed)!==Boolean(b.unattributed))return a.unattributed?1:-1
+  if(b.total!==a.total)return b.total-a.total
+  return a.label.localeCompare(b.label)
+ })
+
+ return {modelRows,hasWorkerUsage}
 }
 
 export function computeContextUsage(input:ContextUsageInput):ContextUsageSummary{
@@ -57,6 +242,16 @@ export function computeContextUsage(input:ContextUsageInput):ContextUsageSummary
  const draftChars=input.draftText.length
  const draftEstTokens=draftChars>0?Math.ceil(draftChars/4):0
 
+ const {modelRows,hasWorkerUsage}=input.mode==='session'
+  ?computeModelUsageRows({
+   managerTotal:reportedTotal,
+   usageByModel:input.usageByModel,
+   sessionId:input.sessionId,
+   runs:input.runs,
+   linkedRunIds:input.linkedRunIds,
+  })
+  :{modelRows:[],hasWorkerUsage:false}
+
  return {
   hasRecordedUsage,
   inputTokens,
@@ -68,6 +263,8 @@ export function computeContextUsage(input:ContextUsageInput):ContextUsageSummary
   outputSharePct,
   draftChars,
   draftEstTokens,
+  modelRows,
+  hasWorkerUsage,
   capacityTokens:null,
   percentUsed:null,
   freeTokens:null,
@@ -224,6 +421,34 @@ export function ContextUsagePopover({
    </div>
   </div>
 
+  {!isHome&&summary.modelRows.length>0&&<div className="ctx-models" data-testid="context-models">
+   <div className="ctx-models-head">
+    <span>Tokens by model</span>
+    {summary.hasWorkerUsage&&<span className="ctx-models-sub">incl. workers</span>}
+   </div>
+   <div className="ctx-models-list">
+    {summary.modelRows.map(row=>{
+     const roleTag=row.unattributed
+      ?null
+      :(row.hasManager&&row.hasWorker?'M+W':row.hasWorker?'W':null)
+     const roleNote=row.unattributed
+      ?'Tokens recorded without model attribution'
+      :`${row.label}: ${fmt(row.total)} tokens${row.hasManager&&row.hasWorker?' (manager + workers)':row.hasWorker?' (worker)':' (manager)'}${row.configuredOnly?' · model unverified':''}`
+     return <div
+      className={'ctx-model-row'+(row.unattributed?' is-unattributed':'')}
+      key={row.key}
+      title={roleNote}
+     >
+      <span className="ctx-model-name">
+       <span className="ctx-model-id">{row.label}</span>
+       {roleTag&&<span className="ctx-model-role">{roleTag}</span>}
+      </span>
+      <span className="ctx-model-val">{fmt(row.total)}</span>
+     </div>
+    })}
+   </div>
+  </div>}
+
   <div className="ctx-details-wrap">
    <button
     type="button"
@@ -266,6 +491,7 @@ export function ContextUsagePopover({
     <p className="ctx-detail-note">
      {input.isTeam?'Team sessions combine CEO and PM reported tokens. ':''}
      Session totals sum provider-reported input and output tokens across turns; cached and thinking tokens are shown separately because providers may report them as subsets.
+     Tokens by model groups repeated manager and linked worker calls by actual reported model without adding cached or thinking twice; unattributed tokens appear separately when attribution is missing.
      Window capacity and auto-compact are not exposed by Studio.
     </p>
    </div>}

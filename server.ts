@@ -17,6 +17,8 @@ import {managers,providerAvailability,validChoice,newSession,turn,info,running,i
 import {createModelDiscovery} from './lib/discovery'
 import {
  addCustomModelToMap,
+ effortLabel,
+ formatModelLabel,
  isHeliumEngineRun,
  isLegacyOpusLauncher,
  isOpusModelId,
@@ -25,11 +27,13 @@ import {
  parseModelEffortMemory,
  parseRoleDefault,
  parseTeamRoleDefaults,
+ parseWorkerChoice,
  resolveWorkerModelKind,
  runModelId,
  runProvider,
  toRunEffort,
  validateModelEffortSelection,
+ workerRequiresAuthorization,
 } from './lib/models'
 import {enqueueMessage,removeQueuedMessage,restoreQueuedMessages,shiftQueuedMessage} from './lib/messageQueue'
 import {decideDelivery,restoreAfterPreClaimFailure,shouldFlushAfterEnqueue} from './lib/sessionSend'
@@ -45,7 +49,7 @@ import {AUTH_MESSAGE,authRequiredHtml,authorize,isApiPath,isPublicAsset,resolveB
 import {isJsonContentType,safeErrorText,shutdownGracefully,startCreatedSession} from './lib/serverLifecycle'
 import {previewGitPush,executeGitPush,executeGitCommit,DEFAULT_PUSH_LOCKS} from './lib/gitPush'
 import {createProjectLocks} from './lib/projectLocks'
-import type {Snapshot,Run,Task,Session,Project,Provider,Access,TeamPlan,QueuedMessage} from './lib/types'
+import type {Snapshot,Run,Task,Session,Project,Provider,Access,TeamPlan,QueuedMessage,WorkerChoice} from './lib/types'
 
 const authToken=resolveBootToken(process.env.ORKESTRA_STUDIO_TOKEN)
 delete process.env.ORKESTRA_STUDIO_TOKEN
@@ -356,7 +360,7 @@ function pump(){
  notify()
 }
 function publicSession(s:Session){
- const prop=running.has(s.id)||flushingSessions.has(s.id)||s.phase!==undefined||!state.projects.some(p=>p.id===s.project)?undefined:proposal(s)
+ const prop=running.has(s.id)||flushingSessions.has(s.id)||s.phase!==undefined||!state.projects.some(p=>p.id===s.project)?undefined:proposal(s,currentManagers())
  const last=s.messages.at(-1)
  const {instructions:_instructions,...rest}=s
  return prop&&last&&!approvedProposals.has(`${s.id}:${last.id}`)&&!approvingSessions.has(s.id)
@@ -552,6 +556,15 @@ function validateTeamInput(
  })
  if(!res.ok)throw Error(res.error)
  return res.team
+}
+function validateWorkerInput(raw:unknown):{worker:WorkerChoice;isCustom:boolean}{
+ const res=parseWorkerChoice(raw,{
+  managers:currentManagers(),
+  savedCustomModels:state.config.customModels,
+  requireAvailable:false,
+ })
+ if(!res.ok)throw Error(res.error)
+ return {worker:res.worker,isCustom:res.isCustom}
 }
 function check(v:unknown,msg:string):asserts v{if(!v)throw Error(msg)}
 function field(s:unknown,max=100){check(typeof s==='string'&&s.trim()&&s.trim().length<=max&&!s.includes('\0'),'Enter a valid value up to '+max+' characters.');return s.trim()}
@@ -806,6 +819,9 @@ async function change(b:any):Promise<any>{
   const task=state.tasks.find(t=>t.id===b.taskId)
   if(b.taskId)check(task&&task.project===project.id&&!state.runs.some(r=>r.id===task.runId&&wait(r)),'Task already running or project changed.')
   const parent=state.runs.find(r=>r.id===b.parent&&r.source==='studio'&&!wait(r))
+  const linkedSession=typeof b.sessionId==='string'&&b.sessionId.trim()
+   ?state.sessions.find(x=>x.id===b.sessionId.trim()&&x.project===project.id)
+   :undefined
   const r:Run={
    id:uid(),
    name:field(b.name),
@@ -831,6 +847,7 @@ async function change(b:any):Promise<any>{
    modelSource:selection.isCustom?'custom':(selection.modelObj.source??'fallback'),
    ...(provider==='claude'?{authorized:true}:{}),
    ...(verify?{verify:true}:{}),
+   ...(linkedSession?{sessionId:linkedSession.id}:{}),
   }
   await save('runs',r);activeFullRuns.set(r.id,r);state.runs.push(summarizeRun(r))
   if(task){task.runId=r.id;task.stage='doing';await save('tasks',task)}
@@ -868,6 +885,7 @@ async function change(b:any):Promise<any>{
   check(b.customModel===undefined||typeof b.customModel==='boolean','Invalid custom model option.')
   check(b.ceoCustomModel===undefined||typeof b.ceoCustomModel==='boolean','Invalid custom CEO model option.')
   const team=b.team!==undefined?validateTeamInput(b.team,b.provider,b.model,b.effort,b.access,b.customModel===true,b.ceoCustomModel===true):undefined
+  const parsedWorker=b.worker!==undefined&&b.worker!==null?validateWorkerInput(b.worker):undefined
   let chosenModel=b.model
   let chosenEffort=b.effort
   if(!team){
@@ -890,6 +908,7 @@ async function change(b:any):Promise<any>{
    if(team.ceoModel&&b.ceoCustomModel===true)await persistCustomModel(team.ceo,team.ceoModel)
    if(b.customModel===true&&typeof b.model==='string')await persistCustomModel(b.provider,b.model.trim())
   }
+  if(parsedWorker?.isCustom)await persistCustomModel(parsedWorker.worker.provider,parsedWorker.worker.model)
   check(state.sessions.length<200,'Too many sessions. Delete some first.')
   check(running.size<4,'Four managers are already working. Wait for one to finish.')
   const deferTurn=b.deferTurn===true
@@ -911,6 +930,7 @@ async function change(b:any):Promise<any>{
    access:b.access,
    title:title||(deferTurn&&!text?'New chat':undefined),
    ...(team?{team}:{}),
+   ...(parsedWorker?{worker:parsedWorker.worker}:{}),
    ...(project.instructions?{instructions:project.instructions}:{}),
   },text)
   await save('sessions',s);state.sessions.push(s)
@@ -1085,6 +1105,9 @@ async function change(b:any):Promise<any>{
   let touched=false
   let nextTitle:string|undefined
   let nextAccess:Access|undefined
+  let workerChanged=false
+  let nextWorker:WorkerChoice|undefined
+  let nextWorkerCustom=false
   if(b.title){nextTitle=field(b.title,60)}
   if(b.access){
    check(!running.has(s.id)&&!flushingSessions.has(s.id)&&s.status!=='running','Stop the manager before changing access.')
@@ -1093,12 +1116,34 @@ async function change(b:any):Promise<any>{
    else check(typeof b.access==='string'&&validChoice(s.provider,s.model,s.effort,b.access as Access,{managers:currentManagers(),savedCustomModels:state.config.customModels,customModel:true}),'Invalid access level.')
    nextAccess=b.access as Access
   }
+  if(b.worker!==undefined){
+   check(!approvingSessions.has(s.id),'An approval is already in progress for this session.')
+   if(b.worker===null){
+    workerChanged=true
+    nextWorker=undefined
+   }else{
+    const validated=validateWorkerInput(b.worker)
+    workerChanged=true
+    nextWorker=validated.worker
+    nextWorkerCustom=validated.isCustom
+   }
+  }
   if(b.pinned!==undefined)check(typeof b.pinned==='boolean','Invalid pin state.')
   if(nextTitle!==undefined){s.title=nextTitle;touched=true}
   if(nextAccess!==undefined){s.access=nextAccess;touched=true}
+  if(workerChanged){
+   if(nextWorker){
+    if(nextWorkerCustom)await persistCustomModel(nextWorker.provider,nextWorker.model)
+    s.worker=nextWorker
+   }else{
+    delete s.worker
+   }
+   touched=true
+  }
   if(typeof b.pinned==='boolean')s.pinned=b.pinned
   if(touched)s.updated=Date.now()
-  await save('sessions',s);notify();break
+  await save('sessions',s);notify()
+  return {ok:true,session:publicSession(s)}
  }
  case 'handoff':{
   check(project,'Choose a managed project.')
@@ -1108,6 +1153,7 @@ async function change(b:any):Promise<any>{
   const s=state.sessions.find(x=>x.id===b.id);check(s,'Session not found.')
   check(typeof b.messageId==='string'&&b.messageId.trim().length>0&&b.messageId.length<=128,'Missing proposal message ID.')
   check(b.verify===undefined||typeof b.verify==='boolean','Invalid validation option.')
+  check(b.authorized===undefined||typeof b.authorized==='boolean','Invalid authorization option.')
   check(b.project===undefined||b.project===s.project,'Proposal does not match this session project.')
   check(!approvingSessions.has(s.id),'An approval is already in progress for this session.')
   check(!running.has(s.id)&&!flushingSessions.has(s.id)&&s.status==='idle'&&s.phase===undefined&&!s.queue?.length,'The manager is still working or this session is not idle.')
@@ -1116,10 +1162,20 @@ async function change(b:any):Promise<any>{
   check(latest&&latest.id===b.messageId,'This proposal is stale. Refresh the session before approving.')
   const key=`${s.id}:${latest.id}`
   check(!approvedProposals.has(key),'This proposal was already approved.')
-  const prop=proposal(s)
-  check(prop,'No valid Helium proposal is available for approval.')
+  const mgrs=currentManagers()
+  const prop=proposal(s,mgrs)
+  check(prop,'No valid worker proposal is available for approval.')
+  const targetProvider:Provider=prop.provider??'agy'
+  const targetModel:string=prop.modelId??'gemini-helium'
+  const targetCustom=prop.customModel===true
+  const targetKind=resolveWorkerModelKind(targetProvider,targetModel)
+  const targetEngineEligible=isHeliumEngineRun({model:targetKind,provider:targetProvider,modelId:targetModel})
+  const needsAuth=workerRequiresAuthorization({provider:targetProvider,model:targetModel})
   const verify=b.verify===true
-  check(!verify||prop.mode==='edit','Syntax validation is only available for Helium edit runs.')
+  check(!verify||(targetEngineEligible&&prop.mode==='edit'),'Syntax validation is only available for Helium edit runs.')
+  if(needsAuth){
+   check(b.authorized===true,'Authorize your Claude subscription for this task before launching.')
+  }
   approvingSessions.add(s.id)
   try{
    const launched=await change({
@@ -1127,17 +1183,22 @@ async function change(b:any):Promise<any>{
     project:p.id,
     name:prop.name,
     brief:prop.brief,
-    model:'helium',
+    provider:targetProvider,
+    model:targetModel,
     effort:prop.effort,
+    customModel:targetCustom,
     mode:prop.mode,
     verify,
+    authorized:needsAuth&&b.authorized===true,
+    sessionId:s.id,
    }) as {id:string}
    approvedProposals.add(key)
    const verifyNote=verify?' · syntax validation enabled':''
+   const workerLabel=targetEngineEligible?'Helium':formatModelLabel(mgrs,targetProvider,targetModel)
    s.messages.push({
     id:uid(),
     role:'assistant',
-    text:`Dispatched Helium worker "${prop.name}" (${prop.mode}, ${prop.effort==='xhigh'?'XHigh':prop.effort}${verifyNote}) for this project. Run ID: ${launched.id}`,
+    text:`Dispatched ${workerLabel} worker "${prop.name}" (${prop.mode}, ${effortLabel(prop.effort)}${verifyNote}) for this project. Run ID: ${launched.id}`,
     at:Date.now(),
     ...(s.team?{agent:'pm' as const}:{}),
    })
@@ -1145,7 +1206,7 @@ async function change(b:any):Promise<any>{
    s.updated=Date.now()
    await save('sessions',s)
    notify()
-   return {id:launched.id,project:p.id,name:prop.name,mode:prop.mode,effort:prop.effort,verify}
+   return {id:launched.id,project:p.id,name:prop.name,mode:prop.mode,effort:prop.effort,verify,provider:targetProvider,model:targetModel}
   }finally{
    approvingSessions.delete(s.id)
   }
