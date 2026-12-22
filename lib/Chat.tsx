@@ -52,6 +52,7 @@ import type {
  ManagerModel,
  Message,
  MessageDelivery,
+ Model as WorkerModelKind,
  ModelEffortMemory,
  Project,
  Provider as ProviderId,
@@ -61,6 +62,7 @@ import type {
  SessionInfo,
  Snapshot,
  TeamRoleDefaults,
+ WorkerChoice,
 } from './types'
 import {
  accessLabel,
@@ -74,15 +76,24 @@ import {
 import {
  addCustomModelToMap,
  buildCustomModelOption,
+ defaultWorkerChoice,
  effortLabel,
+ formatWorkerPillText,
+ formatWorkerSummary,
  isEffortSupportedByModel,
+ isHeliumEngineRun,
+ isLegacyOpusLauncher,
  loadClientModelPrefs,
  loadSessionModelOverrides,
+ parseWorkerChoice,
  recallEffortForModel,
+ resolveWorkerModelKind,
  saveClientModelPrefs,
  saveSessionModelOverrides,
+ shortWorkerModelLabel,
  validateCustomModelId,
  withCustomModels,
+ workerRequiresAuthorization,
  type SessionModelOverride,
 } from './models'
 import {ModelPicker,type ModelPickerValue} from './ModelPicker'
@@ -110,6 +121,7 @@ import {
  TeamPopoverForm,
  TeamSetupStrip,
  TeamThreadHeader,
+ TeamWorkerPopover,
  getTeamRoles,
  normalizeTeamEffort,
  normalizeTeamPlan,
@@ -127,9 +139,9 @@ export const DISPATCH_PREFIX='/dispatch '
 const TITLE_MAX=60
 const MAX_DRAFT_LEN=12000
 
-type DispatchProposal={name:string;brief:string;mode:'plan'|'edit';effort:'medium'|'high'|'xhigh'}
+type DispatchProposal={name:string;brief:string;mode:'plan'|'edit';effort:string;kind?:WorkerModelKind;provider?:ProviderId;modelId?:string;customModel?:boolean}
 type SessionWithProposal=Session&{proposal?:DispatchProposal;proposalMessageId?:string}
-type PopoverKind=''|'plus'|'project'|'model'|'access'|'context'
+type PopoverKind=''|'plus'|'project'|'model'|'team'|'access'|'context'
 type PendingImage={key:string;file:File;name:string;mime:string;size:number;previewUrl:string}
 
 export type SessionGroup={project:string;label:string;sessions:SessionInfo[];latest:number}
@@ -142,6 +154,7 @@ export type DraftSnapshot={
  access:Access|''
  mode?:'single'|'team'
  team?:TeamPlan|null
+ worker?:WorkerChoice|null
  customModel?:boolean
  ceoCustomModel?:boolean
  pmCustomModel?:boolean
@@ -161,6 +174,8 @@ export type HomeComposerState={
  error:string
  mode?:'single'|'team'
  team?:TeamPlan|null
+ worker?:WorkerChoice|null
+ workerError?:string
  customModel?:boolean
  ceoCustomModel?:boolean
  pmCustomModel?:boolean
@@ -209,6 +224,7 @@ function snapshotFromHome(home:HomeComposerState):DraftSnapshot{
   access:safeAccess,
   mode:home.mode,
   team:home.team??undefined,
+  ...(home.worker!==undefined?{worker:home.worker}:{}),
   ...(home.customModel?{customModel:true}:{}),
   ...(home.ceoCustomModel?{ceoCustomModel:true}:{}),
   ...(home.pmCustomModel?{pmCustomModel:true}:{}),
@@ -218,7 +234,7 @@ function snapshotFromHome(home:HomeComposerState):DraftSnapshot{
 }
 
 export function hasMeaningfulDraft(home:HomeComposerState):boolean{
- return Boolean(home.text.trim()||home.userTouchedModel||home.userTouchedAccess)
+ return Boolean(home.text.trim()||home.userTouchedModel||home.userTouchedAccess||home.worker)
 }
 
 export function resolveEffectiveHomeProject(hs:HomeComposerState,scopedProject:string,projects:Project[]):string{
@@ -460,6 +476,7 @@ export function switchHomeProjectState(
 
  let nextMode:'single'|'team'='single'
  let nextTeam:TeamPlan|null=null
+ let nextWorker:WorkerChoice|null=null
  let nextProvider:ProviderId|''=''
  let nextModel=''
  let nextEffort=''
@@ -473,6 +490,7 @@ export function switchHomeProjectState(
  if(saved){
   nextMode=saved.mode==='team'||(saved.mode!=='single'&&normalizeTeamPlan(saved.team))?'team':'single'
   nextTeam=nextMode==='team'?(normalizeTeamPlan(saved.team)||DEFAULT_TEAM_PLAN):null
+  nextWorker=saved.worker??null
   nextProvider=saved.provider
   nextModel=saved.model
   nextEffort=saved.effort
@@ -483,7 +501,8 @@ export function switchHomeProjectState(
   nextAccess=saved.access==='auto'?'':saved.access
   nextTouchedModel=Boolean(saved.userTouchedModel)
   nextTouchedAccess=Boolean(saved.userTouchedAccess)
- }else if(fromNoProject&&(prev.userTouchedModel||prev.userTouchedAccess)){
+ }else if(fromNoProject&&(prev.userTouchedModel||prev.userTouchedAccess||prev.worker)){
+  nextWorker=prev.worker??null
   if(prev.userTouchedModel){
    nextMode=prev.mode==='team'?'team':'single'
    nextTeam=nextMode==='team'?(normalizeTeamPlan(prev.team)||DEFAULT_TEAM_PLAN):null
@@ -564,6 +583,8 @@ export function switchHomeProjectState(
   error:'',
   mode:nextMode,
   team:nextTeam,
+  worker:nextWorker,
+  workerError:'',
   defaultsForProject:nextProjectId,
   userTouchedModel:nextTouchedModel,
   userTouchedAccess:nextTouchedAccess,
@@ -631,6 +652,8 @@ export function applyProjectDefaultsToHome(
   ...(prev.extraProject?.id===project.id?{extraProject:stripProjectMeta(project)}:{}),
   mode:nextMode,
   team:nextTeam,
+  worker:null,
+  workerError:'',
   provider:nextProvider,
   model:nextModel,
   effort:nextEffort,
@@ -967,7 +990,7 @@ function pickEffort(efforts:string[],preferred?:string){
 
 const accessHelp:Record<Access,string>={
  read:'Read files and answer; no edits or workers.',
- edit:'Edit project files and propose Helium/Opus workers.',
+ edit:'Edit project files directly, or delegate to a selected Team worker.',
  auto:'Run commands without asking. Use only in trusted folders.',
 }
 
@@ -1643,17 +1666,23 @@ export default function Chat({
  const [flushingByKey,setFlushingByKey]=useState<Record<string,boolean>>({})
  const [insertingHandoff,setInsertingHandoff]=useState(false)
  const [verifyEdit,setVerifyEdit]=useState(false)
+ const [authClaudeProposal,setAuthClaudeProposal]=useState(false)
  const [approving,setApproving]=useState(false)
  const [dispatchError,setDispatchError]=useState('')
  const [dispatchNotice,setDispatchNotice]=useState('')
  const [deliveryAnnouncement,setDeliveryAnnouncement]=useState('')
  const [modelOverrideByKey,setModelOverrideByKey]=useState<Record<string,SessionModelOverride>>({})
+ const [teamWorkerSaving,setTeamWorkerSaving]=useState(false)
+ const [teamWorkerErrorByKey,setTeamWorkerErrorByKey]=useState<Record<string,string>>({})
+ const [sessionWorkerDraftByKey,setSessionWorkerDraftByKey]=useState<Record<string,WorkerChoice>>({})
  const [clientPrefs,setClientPrefs]=useState<{
+  workerEffortByModel:ModelEffortMemory
   managerEffortByModel:ModelEffortMemory
   customModels:Partial<Record<ProviderId,string[]>>
+  workerDefault?:RoleDefault
   managerDefault?:RoleDefault
   teamDefault?:TeamRoleDefaults
- }>({managerEffortByModel:{},customModels:{}})
+ }>({workerEffortByModel:{},managerEffortByModel:{},customModels:{}})
  const [pendingByKey,setPendingByKey]=useState<Record<string,PendingImage[]>>({})
  const [attachErrorsByKey,setAttachErrorsByKey]=useState<Record<string,string>>({})
  const [dragOver,setDragOver]=useState(false)
@@ -1676,6 +1705,7 @@ export default function Chat({
  const plusBtnRef=useRef<HTMLButtonElement>(null)
  const projectBtnRef=useRef<HTMLButtonElement>(null)
  const modelBtnRef=useRef<HTMLButtonElement>(null)
+ const teamBtnRef=useRef<HTMLButtonElement>(null)
  const accessBtnRef=useRef<HTMLButtonElement>(null)
  const contextBtnRef=useRef<HTMLButtonElement>(null)
  const headMenuWrapRef=useRef<HTMLDivElement>(null)
@@ -1764,8 +1794,10 @@ export default function Chat({
  useEffect(()=>{
   const prefs=loadClientModelPrefs()
   setClientPrefs({
+   workerEffortByModel:prefs.workerEffortByModel||{},
    managerEffortByModel:prefs.managerEffortByModel||{},
    customModels:prefs.customModels||{},
+   workerDefault:prefs.workerDefault,
    managerDefault:prefs.managerDefault,
    teamDefault:prefs.teamDefault,
   })
@@ -1819,6 +1851,23 @@ export default function Chat({
   saveClientModelPrefs({managerEffortByModel:patch})
  },[])
 
+ const workerEffortMemory=useMemo<ModelEffortMemory>(
+  ()=>({
+   ...(s.config.workerEffortByModel||{}),
+   ...(clientPrefs.workerEffortByModel||{}),
+  }),
+  [s.config.workerEffortByModel,clientPrefs.workerEffortByModel],
+ )
+
+ const persistWorkerEffortMemory=useCallback((patch?:ModelEffortMemory)=>{
+  if(!patch||!Object.keys(patch).length)return
+  setClientPrefs(prev=>({
+   ...prev,
+   workerEffortByModel:{...prev.workerEffortByModel,...patch},
+  }))
+  saveClientModelPrefs({workerEffortByModel:patch})
+ },[])
+
  const persistCustomModelId=useCallback((provider:ProviderId,rawId:string)=>{
   const check=validateCustomModelId(rawId,provider)
   if(!check.ok)return
@@ -1831,6 +1880,7 @@ export default function Chat({
 
  const teamCeoEffortId=useId()
  const teamPmEffortId=useId()
+ const teamWorkerId=useId()
 
  function pickSession(id:string){
   prevInitialRef.current=id
@@ -1887,9 +1937,11 @@ export default function Chat({
       ?projectBtnRef
       :activeKind==='model'
        ?modelBtnRef
-       :activeKind==='context'
-        ?contextBtnRef
-        :accessBtnRef
+       :activeKind==='team'
+        ?teamBtnRef
+        :activeKind==='context'
+         ?contextBtnRef
+         :accessBtnRef
     ref.current?.focus()
    }
   }
@@ -1961,6 +2013,25 @@ export default function Chat({
   }),
   [s.config.managerDefault,clientPrefs.managerDefault,s.config.teamDefault,clientPrefs.teamDefault],
  )
+
+ const defaultWorker=useMemo(
+  ()=>defaultWorkerChoice({effort:s.config.effort,workerDefault:s.config.workerDefault||clientPrefs.workerDefault},effectiveManagers),
+  [s.config.effort,s.config.workerDefault,clientPrefs.workerDefault,effectiveManagers],
+ )
+
+ const homeWorkerOverride=home.worker??null
+ const effectiveHomeWorker=homeWorkerOverride??defaultWorker
+ const homeWorkerValidation=useMemo(
+  ()=>homeWorkerOverride
+   ?parseWorkerChoice(homeWorkerOverride,{
+    managers:effectiveManagers,
+    savedCustomModels:mergedCustomModels,
+    requireAvailable:false,
+   })
+   :null,
+  [homeWorkerOverride,effectiveManagers,mergedCustomModels],
+ )
+ const homeWorkerError=home.workerError||(homeWorkerValidation&&!homeWorkerValidation.ok?homeWorkerValidation.error:'')
 
  const resolvedHome=useMemo(
   ()=>resolveEffectiveHomeDraft(home,effectiveHomeProject,selectedHomeProject,s.managers,studioDefaults),
@@ -2192,6 +2263,7 @@ export default function Chat({
   setDeliveryAnnouncement('')
   setHandoffNotice('')
   setVerifyEdit(false)
+  setAuthClaudeProposal(false)
   if(selected&&prevSessionRef.current!==selected){
    nearBottomRef.current=true
    prevSessionRef.current=selected
@@ -2200,6 +2272,7 @@ export default function Chat({
 
  useEffect(()=>{
   setVerifyEdit(false)
+  setAuthClaudeProposal(false)
   setDispatchError('')
  },[activeProposalId])
 
@@ -2228,10 +2301,17 @@ export default function Chat({
 
  const activeComposerModel=isSessionCustomModel
   ?(sessionCustomCheck&&sessionCustomCheck.ok&&headerData?buildCustomModelOption(headerData.provider,sessionCustomCheck.id):undefined)
-  :(composerModels.find(m=>m.id===effectiveSessionModel)||composerModels[0])
+  :(effectiveSessionModel?composerModels.find(m=>m.id===effectiveSessionModel):composerModels[0])
  const sessionOverrideError=!sessionTeam&&isSessionCustomModel&&sessionCustomCheck&&!sessionCustomCheck.ok
   ?sessionCustomCheck.error
-  :''
+  :!sessionTeam&&!isSessionCustomModel&&effectiveSessionModel&&composerModels.length>0&&!activeComposerModel
+   ?`Model "${effectiveSessionModel}" is not in the ${sessionManager?.label||headerData?.provider||'provider'} catalog. Pick a listed model or use Custom model ID.`
+   :''
+ const workerSource=activeSession&&(!info||activeSession.updated>=info.updated)?activeSession:headerData
+ const sessionWorkerOverride:WorkerChoice|null=workerSource?.worker??null
+ const sessionWorkerDraft=selected?sessionWorkerDraftByKey[selected]:undefined
+ const effectiveSessionWorker:WorkerChoice=sessionWorkerDraft??sessionWorkerOverride??defaultWorker
+ const sessionWorkerError=selected?(teamWorkerErrorByKey[selected]||''):''
 
  const messages=useMemo(()=>activeSession?.messages||EMPTY_MESSAGES,[activeSession?.messages])
  activeQueueRef.current=activeSession?.queue
@@ -2295,9 +2375,11 @@ export default function Chat({
      ?projectBtnRef.current
      :openPop==='model'
       ?modelBtnRef.current
-      :openPop==='context'
-       ?contextBtnRef.current
-       :accessBtnRef.current
+      :openPop==='team'
+       ?teamBtnRef.current
+       :openPop==='context'
+        ?contextBtnRef.current
+        :accessBtnRef.current
    if(!pop||!trigger||window.innerWidth<=640){
     setPopStyle(undefined)
     return
@@ -2364,6 +2446,7 @@ export default function Chat({
   &&Boolean(effectiveHomeProject)
   &&(Boolean(displayedHomeText.trim())||pendingImages.length>0)
   &&!emptyDispatch
+  &&!homeWorkerError
   &&(homeMode==='team'
    ?teamAvailability.ready
    :(hasAvailableManager
@@ -2668,6 +2751,129 @@ export default function Chat({
   }))
  }
 
+ function handleHomeWorkerChange(next:ModelPickerValue,memoryPatch?:ModelEffortMemory){
+  persistWorkerEffortMemory(memoryPatch)
+  const checked=parseWorkerChoice({
+   provider:next.provider,
+   model:next.model,
+   effort:next.effort,
+   ...(next.customModel?{customModel:true}:{}),
+  },{
+   managers:effectiveManagers,
+   savedCustomModels:mergedCustomModels,
+   requireAvailable:false,
+  })
+  const choice:WorkerChoice=checked.ok
+   ?checked.worker
+   :{
+    provider:next.provider,
+    model:next.model,
+    effort:next.effort,
+    ...(next.customModel?{customModel:true}:{}),
+   }
+  setHome(prev=>({
+   ...prev,
+   worker:choice,
+   workerError:checked.ok?'':checked.error,
+   defaultsForProject:effectiveHomeProject,
+   error:'',
+  }))
+ }
+
+ function handleHomeWorkerReset(){
+  setHome(prev=>({
+   ...prev,
+   worker:null,
+   workerError:'',
+   defaultsForProject:effectiveHomeProject,
+  }))
+ }
+
+ async function handleSessionWorkerChange(next:ModelPickerValue,memoryPatch?:ModelEffortMemory){
+  const targetSession=selected
+  if(!targetSession||teamWorkerSaving)return
+  persistWorkerEffortMemory(memoryPatch)
+  const checked=parseWorkerChoice({
+   provider:next.provider,
+   model:next.model,
+   effort:next.effort,
+   ...(next.customModel?{customModel:true}:{}),
+  },{
+   managers:effectiveManagers,
+   savedCustomModels:mergedCustomModels,
+   requireAvailable:false,
+  })
+  if(!checked.ok){
+   setSessionWorkerDraftByKey(prev=>({
+    ...prev,
+    [targetSession]:{
+     provider:next.provider,
+     model:next.model,
+     effort:next.effort,
+     ...(next.customModel?{customModel:true}:{}),
+    },
+   }))
+   setTeamWorkerErrorByKey(prev=>reconcilePerChatErrors(prev,targetSession,checked.error))
+   return
+  }
+  setSessionWorkerDraftByKey(prev=>{
+   if(!(targetSession in prev))return prev
+   const copy={...prev}
+   delete copy[targetSession]
+   return copy
+  })
+  setTeamWorkerErrorByKey(prev=>reconcilePerChatErrors(prev,targetSession,''))
+  setTeamWorkerSaving(true)
+  try{
+   const res=await send({action:'sessionUpdate',id:targetSession,worker:checked.worker})
+   if(!mountedRef.current||selectedRef.current!==targetSession)return
+   if(checked.isCustom)persistCustomModelId(checked.worker.provider,checked.worker.model)
+   if(res?.session&&res.session.id===targetSession){
+    loadSeqRef.current++
+    setFull(res.session as SessionWithProposal)
+    setLoadError('')
+   }else{
+    await reloadSession(targetSession)
+   }
+  }catch(err){
+   if(mountedRef.current){
+    setTeamWorkerErrorByKey(prev=>reconcilePerChatErrors(prev,targetSession,errMsg(err)))
+   }
+  }finally{
+   if(mountedRef.current)setTeamWorkerSaving(false)
+  }
+ }
+
+ async function handleSessionWorkerReset(){
+  const targetSession=selected
+  if(!targetSession||teamWorkerSaving)return
+  setSessionWorkerDraftByKey(prev=>{
+   if(!(targetSession in prev))return prev
+   const copy={...prev}
+   delete copy[targetSession]
+   return copy
+  })
+  setTeamWorkerErrorByKey(prev=>reconcilePerChatErrors(prev,targetSession,''))
+  setTeamWorkerSaving(true)
+  try{
+   const res=await send({action:'sessionUpdate',id:targetSession,worker:null})
+   if(!mountedRef.current||selectedRef.current!==targetSession)return
+   if(res?.session&&res.session.id===targetSession){
+    loadSeqRef.current++
+    setFull(res.session as SessionWithProposal)
+    setLoadError('')
+   }else{
+    await reloadSession(targetSession)
+   }
+  }catch(err){
+   if(mountedRef.current){
+    setTeamWorkerErrorByKey(prev=>reconcilePerChatErrors(prev,targetSession,errMsg(err)))
+   }
+  }finally{
+   if(mountedRef.current)setTeamWorkerSaving(false)
+  }
+ }
+
  function handleHomeProviderChange(next:ProviderId){
   const mgr=effectiveManagers.find(m=>m.provider===next)
   const mdl=mgr?.models[0]
@@ -2810,6 +3016,7 @@ export default function Chat({
      access:effectiveHomeAccess,
      ...(resolvedHome.pmCustomModel?{customModel:true}:{}),
      ...(isExplicitTeam&&resolvedHome.ceoCustomModel?{ceoCustomModel:true}:{}),
+     ...(home.worker&&homeWorkerValidation?.ok?{worker:homeWorkerValidation.worker}:{}),
      team:isExplicitTeam
       ?{
        ceo:effectiveTeam.ceo,
@@ -2830,6 +3037,7 @@ export default function Chat({
      effort:effectiveHomeEffort,
      access:effectiveHomeAccess,
      ...(isHomeCustomModel?{customModel:true}:{}),
+     ...(home.worker&&homeWorkerValidation?.ok?{worker:homeWorkerValidation.worker}:{}),
      text,
     }
    let res:any
@@ -2866,6 +3074,9 @@ export default function Chat({
     if(isExplicitTeam&&resolvedHome.ceoCustomModel)persistCustomModelId(teamAvailability.ceoMeta.provider,teamAvailability.ceoMeta.model)
    }else if(isHomeCustomModel&&homeModel){
     persistCustomModelId(homeManager!.provider,homeModel.id)
+   }
+   if(home.worker&&homeWorkerValidation?.ok&&homeWorkerValidation.isCustom){
+    persistCustomModelId(homeWorkerValidation.worker.provider,homeWorkerValidation.worker.model)
    }
    if(homeTextRef.current===sentRaw)setHomeHandoffNotice('')
    setHome(prev=>{
@@ -3057,10 +3268,21 @@ export default function Chat({
  }
 
  async function approveProposal(){
-  if(approvingRef.current||!selected||!headerData||!activeProposal||approving||status!=='idle'||!s.helium)return
+  if(approvingRef.current||!selected||!headerData||!activeProposal||approving||status!=='idle')return
   const targetSession=selected
   const {proposal:prop,messageId}=activeProposal
-  const wantVerify=prop.mode==='edit'&&verifyEdit
+  const propProvider:ProviderId=prop.provider??'agy'
+  const propModel=prop.modelId??'gemini-helium'
+  const propKind=resolveWorkerModelKind(propProvider,propModel)
+  const propEngineEligible=isHeliumEngineRun({model:propKind,provider:propProvider,modelId:propModel})
+  const propLegacyOpus=isLegacyOpusLauncher(propProvider,propModel,prop.effort)
+  const propNeedsAuth=workerRequiresAuthorization({provider:propProvider,model:propModel})
+  const propMgr=effectiveManagers.find(m=>m.provider===propProvider)
+  const propAvailable=propEngineEligible?s.helium:(propLegacyOpus?s.claude:Boolean(propMgr?.available))
+  if(!propAvailable)return
+  if(propNeedsAuth&&!authClaudeProposal)return
+  const wantVerify=propEngineEligible&&prop.mode==='edit'&&verifyEdit
+  const propLabel=propEngineEligible?'Helium':shortWorkerModelLabel(effectiveManagers,{provider:propProvider,model:propModel})
   approvingRef.current=true
   setApproving(true);setDispatchError('');setDispatchNotice('')
   try{
@@ -3070,13 +3292,15 @@ export default function Chat({
     project:headerData.project,
     messageId,
     verify:wantVerify,
+    ...(propNeedsAuth?{authorized:authClaudeProposal}:{}),
    })
    if(!mountedRef.current||selectedRef.current!==targetSession)return
    await reloadSession(targetSession)
    if(!mountedRef.current||selectedRef.current!==targetSession)return
    setVerifyEdit(false)
+   setAuthClaudeProposal(false)
    nearBottomRef.current=true
-   setDispatchNotice(res?.id?`Queued Helium run "${prop.name}" (ID: ${String(res.id)}).`:`Queued Helium run "${prop.name}".`)
+   setDispatchNotice(res?.id?`Queued ${propLabel} run "${prop.name}" (ID: ${String(res.id)}).`:`Queued ${propLabel} run "${prop.name}".`)
   }catch(err){
    if(!mountedRef.current||selectedRef.current!==targetSession)return
    setDispatchError(errMsg(err))
@@ -3144,6 +3368,13 @@ export default function Chat({
    }
    setChatError(targetSession,'')
    setChatAttachError(targetSession,'')
+   setTeamWorkerErrorByKey(prev=>reconcilePerChatErrors(prev,targetSession,''))
+   setSessionWorkerDraftByKey(prev=>{
+    if(!(targetSession in prev))return prev
+    const next={...prev}
+    delete next[targetSession]
+    return next
+   })
    setSessionDrafts(prev=>{
     if(!(targetSession in prev))return prev
     const next={...prev}
@@ -3184,24 +3415,43 @@ export default function Chat({
        ?`${resolvedHome.singleModel} (invalid)`
        :!isHome&&isSessionCustomModel&&effectiveSessionModel
         ?`${effectiveSessionModel} (invalid)`
-        :isHome
-         ?(homeManager?.label||'Model')
-         :modelLabel(effectiveManagers,headerData!.provider,headerData!.model)
+        :!isHome&&!isSessionCustomModel&&effectiveSessionModel
+         ?`${effectiveSessionModel} (unlisted)`
+         :isHome
+          ?(homeManager?.label||'Model')
+          :modelLabel(effectiveManagers,headerData!.provider,headerData!.model)
   const accessOptions:Access[]=isTeamHome
    ?(teamAvailability.pmManager?.access||(teamAvailability.pmMeta.provider==='agy'?['read','auto']:['read']))
    :(homeManager?.access||['read'])
   const canInsertHandoff=Boolean(isHome?effectiveHomeProject:headerData?.project)&&!insertingHandoff&&!isSending
   const canSubmit=isHome?canSendHome:canSendSession
+  const explicitWorker=isHome?homeWorkerOverride:(sessionWorkerDraft??sessionWorkerOverride)
+  const activeWorker=isHome?effectiveHomeWorker:effectiveSessionWorker
+  const activeWorkerError=isHome?homeWorkerError:sessionWorkerError
+  const explicitWorkerLabel=explicitWorker?shortWorkerModelLabel(effectiveManagers,explicitWorker):''
   const contextNote=isDispatchDraft
    ?(readOnlyDispatch
     ?'/dispatch needs Edit + workers or Full auto access.'
     :emptyDispatch
      ?'Add a task description after /dispatch.'
-     :'Proposal mode: returns one Helium job for your review before launching.')
+     :`Proposal mode: returns one ${explicitWorkerLabel||'Helium'} job for your review before launching.`)
    :isHome?homeHandoffNotice:handoffNotice
   const isContextWarn=isDispatchDraft&&(readOnlyDispatch||emptyDispatch)
   const isContextOk=!isDispatchDraft&&Boolean(contextNote)
-  const activeError=isHome?(home.error||homeSelectionError):(actionError||sessionOverrideError)
+  const activeError=isHome?(home.error||homeSelectionError||homeWorkerError):(actionError||sessionOverrideError||sessionWorkerError)
+  const activeWorkerMgr=effectiveManagers.find(m=>m.provider===activeWorker.provider)
+  const activeWorkerKind=resolveWorkerModelKind(activeWorker.provider,activeWorker.model)
+  const activeWorkerEngine=isHeliumEngineRun({model:activeWorkerKind,provider:activeWorker.provider,modelId:activeWorker.model})
+  const activeWorkerLegacyOpus=isLegacyOpusLauncher(activeWorker.provider,activeWorker.model,activeWorker.effort)
+  const activeWorkerAvailable=activeWorkerEngine?s.helium:(activeWorkerLegacyOpus?s.claude:Boolean(activeWorkerMgr?.available))
+  const teamButtonLabel=formatWorkerPillText(explicitWorker,effectiveManagers)
+  const teamWorkerSummary=formatWorkerSummary(activeWorker,effectiveManagers)
+  const teamButtonAria=explicitWorker
+   ?`Team worker: ${teamWorkerSummary}`
+   :'Team worker: none (selected model works directly)'
+  const teamButtonTitle=explicitWorker
+   ?`${teamButtonAria}. Click to change or clear the Team worker.`
+   :'No Team worker selected — the selected model works directly at its chosen effort. Click to delegate to a Team worker or configure CEO + PM.'
   const sendActionLabel=getSendButtonLabel({
    isHome,
    status,
@@ -3449,7 +3699,7 @@ export default function Chat({
         aria-label="Add context or action"
         aria-haspopup="menu"
         aria-expanded={openPop==='plus'}
-        title="Insert handoff or propose a Helium task"
+        title="Insert handoff or propose a worker task"
         onClick={()=>togglePop('plus')}
        >
         {insertingHandoff?<Loader2 size={15} className="spin"/>:<Plus size={16}/>}
@@ -3477,7 +3727,7 @@ export default function Chat({
         >
          <Terminal size={15}/>
          <span className="composer-pop-copy">
-          <b>Propose Helium task</b>
+          <b>{explicitWorkerLabel?`Propose ${explicitWorkerLabel} task`:'Propose worker task'}</b>
           <small>{readOnlyDispatch?'Requires Edit + workers or Full auto':'Draft /dispatch for approval before launch'}</small>
          </span>
         </button>
@@ -3653,19 +3903,51 @@ export default function Chat({
        </div>}
       </div>
 
-      {/* Compact discoverable Team toggle in Single home composer */}
-      {isHome&&!isTeamHome&&<button
-       type="button"
-       data-testid="team-mode-toggle"
-       className="composer-pill composer-team-toggle"
-       aria-pressed="false"
-       aria-label="Switch to Team plan (CEO and PM)"
-       title="Use two providers: CEO decides (read-only), PM executes"
-       onClick={()=>handleHomeModeChange('team')}
-      >
-       <Network size={14} aria-hidden="true"/>
-       <span>Team</span>
-      </button>}
+      {/* Team worker control (independent of Astra manager; also hosts CEO + PM toggle on New chat) */}
+      <div className="composer-ctrl-wrap">
+       <button
+        type="button"
+        ref={teamBtnRef}
+        data-testid="team-mode-toggle"
+        className={'composer-pill composer-team-toggle'+(explicitWorker?' composer-pill-team':'')}
+        aria-haspopup="dialog"
+        aria-expanded={openPop==='team'}
+        aria-label={teamButtonAria}
+        title={teamButtonTitle}
+        onClick={()=>togglePop('team')}
+       >
+        <Network size={14} aria-hidden="true"/>
+        <span>{teamButtonLabel}</span>
+        <ChevronDown className="composer-pill-chev"/>
+       </button>
+       {openPop==='team'&&<div ref={popRef} style={popStyle} className="composer-popover" role="dialog" aria-label="Team worker settings">
+        <TeamWorkerPopover
+         value={explicitWorker}
+         effectiveWorker={activeWorker}
+         managers={effectiveManagers}
+         effortMemory={workerEffortMemory}
+         saving={!isHome&&teamWorkerSaving}
+         idPrefix={teamWorkerId}
+         error={activeWorkerError}
+         providerAvailable={activeWorkerAvailable}
+         unavailableMessage={activeWorkerMgr?.note}
+         showCeoPmSection={isHome}
+         isTeamMode={isTeamHome}
+         onChange={(next,patch)=>{
+          if(isHome)handleHomeWorkerChange(next,patch)
+          else void handleSessionWorkerChange(next,patch)
+         }}
+         onReset={()=>{
+          if(isHome)handleHomeWorkerReset()
+          else void handleSessionWorkerReset()
+         }}
+         onToggleTeamMode={()=>{
+          handleHomeModeChange(isTeamHome?'single':'team')
+          setOpenPop('')
+         }}
+        />
+       </div>}
+      </div>
 
       {/* Home-only visible access control (controls PM in Team mode; never defaults to Full auto) */}
       {isHome&&<div className="composer-ctrl-wrap">
@@ -3955,42 +4237,64 @@ export default function Chat({
       </button>
      </div>}
 
-     {activeProposal&&<section className="chat-proposal" aria-label="Proposed Helium assignment">
-      <div className="chat-proposal-head">
-       <div className="row" style={{gap:6,flexWrap:'wrap',minWidth:0}}>
-        <span className="chat-proposal-title">Proposed Helium assignment</span>
-        <span className="pill">Helium</span>
-        <span className="pill">{cap(activeProposal.proposal.effort)}</span>
-        <span className="pill">{activeProposal.proposal.mode==='edit'?'Edit':'Read only'}</span>
+     {activeProposal&&(()=>{
+      const prop=activeProposal.proposal
+      const propProvider:ProviderId=prop.provider??'agy'
+      const propModel=prop.modelId??'gemini-helium'
+      const propKind=resolveWorkerModelKind(propProvider,propModel)
+      const propEngineEligible=isHeliumEngineRun({model:propKind,provider:propProvider,modelId:propModel})
+      const propLegacyOpus=isLegacyOpusLauncher(propProvider,propModel,prop.effort)
+      const propNeedsAuth=workerRequiresAuthorization({provider:propProvider,model:propModel})
+      const propMgr=effectiveManagers.find(m=>m.provider===propProvider)
+      const propAvailable=propEngineEligible?s.helium:(propLegacyOpus?s.claude:Boolean(propMgr?.available))
+      const propLabel=propEngineEligible?'Helium':shortWorkerModelLabel(effectiveManagers,{provider:propProvider,model:propModel})
+      return <section className="chat-proposal" aria-label={`Proposed ${propLabel} assignment`}>
+       <div className="chat-proposal-head">
+        <div className="row" style={{gap:6,flexWrap:'wrap',minWidth:0}}>
+         <span className="chat-proposal-title">Proposed {propLabel} assignment</span>
+         <span className="pill">{propLabel}</span>
+         <span className="pill">{cap(prop.effort)}</span>
+         <span className="pill">{prop.mode==='edit'?'Edit':'Read only'}</span>
+        </div>
+        <small>Review before launching</small>
        </div>
-       <small>Review before launching</small>
-      </div>
-      <div className="chat-proposal-name">{activeProposal.proposal.name}</div>
-      <pre className="chat-proposal-brief">{activeProposal.proposal.brief}</pre>
-      {activeProposal.proposal.mode==='edit'&&<label className="chat-proposal-check">
-       <input
-        type="checkbox"
-        checked={verifyEdit}
-        disabled={approving}
-        onChange={e=>setVerifyEdit(e.target.checked)}
-       />
-       <span>Validate changed JS/JSON syntax after edits (optional; may run one Helium correction using extra quota).</span>
-      </label>}
-      {!s.helium&&<p className="chat-msg-error">Gemini Helium is currently unavailable. Check your Antigravity setup before approving.</p>}
-      {dispatchError&&<p className="chat-msg-error" role="alert">{dispatchError}</p>}
-      <div className="chat-proposal-foot">
-       <small>Nothing runs until you approve. Launches in {sessionProjectObj?.name||'this project'}.</small>
-       <button
-        type="button"
-        className="primary"
-        disabled={approving||!s.helium||status!=='idle'}
-        onClick={()=>void approveProposal()}
-       >
-        {approving?<Loader2 size={14} className="spin"/>:<Play size={14}/>}
-        <span>{approving?'Launching…':'Approve & launch Helium'}</span>
-       </button>
-      </div>
-     </section>}
+       <div className="chat-proposal-name">{prop.name}</div>
+       <pre className="chat-proposal-brief">{prop.brief}</pre>
+       {propEngineEligible&&prop.mode==='edit'&&<label className="chat-proposal-check">
+        <input
+         type="checkbox"
+         checked={verifyEdit}
+         disabled={approving}
+         onChange={e=>setVerifyEdit(e.target.checked)}
+        />
+        <span>Validate changed JS/JSON syntax after edits (optional; may run one Helium correction using extra quota).</span>
+       </label>}
+       {propNeedsAuth&&<label className="chat-proposal-check">
+        <input
+         type="checkbox"
+         data-testid="dispatch-claude-auth"
+         checked={authClaudeProposal}
+         disabled={approving}
+         onChange={e=>setAuthClaudeProposal(e.target.checked)}
+        />
+        <span>Authorize my Claude subscription for this task only ({propLegacyOpus?'legacy opus-worker helper':'direct Claude Code CLI'}; never routed through the Orkestra engine).</span>
+       </label>}
+       {!propAvailable&&<p className="chat-msg-error">{propLabel} is currently unavailable.{propMgr?.note?` ${propMgr.note}`:''}</p>}
+       {dispatchError&&<p className="chat-msg-error" role="alert">{dispatchError}</p>}
+       <div className="chat-proposal-foot">
+        <small>Nothing runs until you approve. Launches in {sessionProjectObj?.name||'this project'}.</small>
+        <button
+         type="button"
+         className="primary"
+         disabled={approving||!propAvailable||status!=='idle'||(propNeedsAuth&&!authClaudeProposal)}
+         onClick={()=>void approveProposal()}
+        >
+         {approving?<Loader2 size={14} className="spin"/>:<Play size={14}/>}
+         <span>{approving?'Launching…':`Approve & launch ${propLabel}`}</span>
+        </button>
+       </div>
+      </section>
+     })()}
 
      {dispatchNotice&&<div className="chat-dispatch-notice" role="status" aria-live="polite">
       <span>{dispatchNotice}</span>

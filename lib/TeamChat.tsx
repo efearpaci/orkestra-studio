@@ -26,9 +26,13 @@ import type {
 import {accessLabel,cap,clock,managerKind} from './view'
 import {
  PROVIDER_LABELS,
+ agyEffortSuffix,
  effortLabel,
  formatModelLabel,
  formatWorkerSummary,
+ isBelowMinHeliumEffort,
+ isHeliumModelId,
+ isOpusModelId,
  isProvider,
  validateModelEffortSelection,
  workerRequiresAuthorization,
@@ -721,6 +725,30 @@ export function TeamPhaseStatus({
  </div>
 }
 
+function filterWorkerManagers(managers:readonly Manager[]):Manager[]{
+ return managers.map(m=>({
+  ...m,
+  models:m.models.flatMap(model=>{
+   const idLower=model.id.trim().toLowerCase()
+   if(isOpusModelId(idLower)){
+    if(m.provider!=='claude'||idLower!=='claude-opus-5-5')return []
+    return [{...model,efforts:['medium'],supportsDefaultEffort:false}]
+   }
+   if(isHeliumModelId(idLower)){
+    const suf=agyEffortSuffix(idLower)
+    if(suf){
+     return suf==='medium'||suf==='high'||suf==='xhigh'
+      ?[{...model,supportsDefaultEffort:true}]
+      :[]
+    }
+    const efforts=model.efforts.filter(ef=>!isBelowMinHeliumEffort(idLower,ef)&&(ef==='medium'||ef==='high'||ef==='xhigh'))
+    return [{...model,efforts:efforts.length?efforts:['medium','high','xhigh'],supportsDefaultEffort:false}]
+   }
+   return [model]
+  }),
+ }))
+}
+
 export function TeamWorkerPopover({
  value,
  effectiveWorker,
@@ -754,9 +782,10 @@ export function TeamWorkerPopover({
  onReset:()=>void
  onToggleTeamMode?:()=>void
 }){
- const needsAuth=workerRequiresAuthorization(effectiveWorker)
+ const needsAuth=Boolean(value)&&workerRequiresAuthorization(effectiveWorker)
  const routeNote=workerRouteNote(effectiveWorker)
  const summary=formatWorkerSummary(effectiveWorker,managers)
+ const workerManagers=filterWorkerManagers(managers)
  return <div className="team-worker-pop" data-testid="team-worker-popover">
   <div className="team-worker-head">
    <span className="composer-pop-head" style={{padding:0}}>Team worker</span>
@@ -767,11 +796,11 @@ export function TeamWorkerPopover({
     disabled={disabled||saving}
     onClick={onReset}
    >
-    Reset default
-   </button>:<span className="team-worker-default-tag">Default</span>}
+    Clear worker
+   </button>:<span className="team-worker-default-tag">Direct</span>}
   </div>
   <ModelPicker
-   managers={managers}
+   managers={workerManagers}
    value={{
     provider:effectiveWorker.provider,
     model:effectiveWorker.model,
@@ -790,12 +819,28 @@ export function TeamWorkerPopover({
    onChange={onChange}
   />
   <p className="team-worker-route" data-testid="team-worker-route">
-   <b>{summary}.</b> {routeNote}
+   {value
+    ?<><b>{summary}.</b> {routeNote}</>
+    :<><b>No Team worker selected.</b> Your selected model works directly at its chosen effort. The picker above configures an optional worker (not active until selected).</>}
   </p>
+  {!value&&<button
+   type="button"
+   data-testid="team-worker-enable"
+   className="composer-guidance-action team-worker-enable"
+   disabled={disabled||saving}
+   onClick={()=>onChange({
+    provider:effectiveWorker.provider,
+    model:effectiveWorker.model,
+    effort:effectiveWorker.effort,
+    ...(effectiveWorker.customModel?{customModel:true}:{}),
+   })}
+  >
+   {`Delegate to ${summary}`}
+  </button>}
   {needsAuth&&<p className="team-worker-auth-note" data-testid="team-worker-auth-note">
    Selecting here does not authorize a Claude/Opus run. Each task requires separate explicit authorization.
   </p>}
-  {!providerAvailable&&<p className="mp-note mp-note-warn" role="alert">
+  {Boolean(value)&&!providerAvailable&&<p className="mp-note mp-note-warn" role="alert">
    {unavailableMessage||`${PROVIDER_LABELS[effectiveWorker.provider]} worker provider is currently unavailable.`}
   </p>}
   {error&&<p className="mp-err" role="alert" data-testid="team-worker-error">{error}</p>}

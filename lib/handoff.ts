@@ -105,12 +105,11 @@ export function isDispatch(text:string):boolean{
 
 export function dispatchPrompt(text:string,first:boolean,dir?:string,worker?:WorkerChoice):string{
  const request=text.startsWith(DISPATCH_PREFIX)?text.slice(DISPATCH_PREFIX.length).trim():text.trim()
- const isDefaultHelium=!worker||isHeliumEngineRun({
+ if(!worker||isHeliumEngineRun({
   model:resolveWorkerModelKind(worker.provider,worker.model),
   provider:worker.provider,
   modelId:worker.model,
- })
- if(isDefaultHelium){
+ })){
   const schema='{"kind":"helium","name":"<short name, max 80 chars>","brief":"<complete job brief, max 7000 chars>","mode":"plan"|"edit","effort":"medium"|"high"|"xhigh"}'
   const selectedHint=worker?`\nSelected chat Team worker effort: "${worker.effort}".`:''
   const rules=`Rules: kind must be "helium"; effort must be "medium", "high", or "xhigh" (minimum medium); mode is "plan" (read-only) or "edit"; no extra fields.${selectedHint}`

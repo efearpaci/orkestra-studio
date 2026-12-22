@@ -1293,6 +1293,25 @@ export function parseWorkerChoice(
   })
   if (!validation.ok) return validation
   const provider = obj.provider as Provider
+  if (isHeliumModelId(validation.modelObj.id)) {
+    const suffix = agyEffortSuffix(validation.modelObj.id)
+    const effective = suffix || normalizeEffortToken(validation.effort)
+    if (effective !== 'medium' && effective !== 'high' && effective !== 'xhigh') {
+      return {
+        ok: false,
+        error: 'Helium workers require explicit Medium, High, or XHigh effort.',
+      }
+    }
+  }
+  if (
+    isOpusModelId(validation.modelObj.id) &&
+    !isLegacyOpusLauncher(provider, validation.modelObj.id, validation.effort)
+  ) {
+    return {
+      ok: false,
+      error: 'Only Opus 5.5 at Medium effort via the Claude Code subscription helper is supported for Team workers (never agy or direct).',
+    }
+  }
   const worker: WorkerChoice = {
     provider,
     model: validation.modelObj.id,

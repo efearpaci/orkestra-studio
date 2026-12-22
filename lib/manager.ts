@@ -83,6 +83,15 @@ const accessText={
  edit:`EDIT + WORKERS: you may launch Orkestra workers with the commands below and, only if the user explicitly asks, edit files and run project commands (${EDIT_DEV_COMMANDS.join(', ')}) inside the project, e.g. to build, test, commit and push when asked. Other shell commands are denied; if one is needed, tell the user to switch this chat to Full auto.`,
  auto:'FULL AUTO: you may run commands without approval. Stay inside the project folder and the worker briefs folder.',
 }
+const directEditAccessText=`EDIT + WORKERS: work directly on the user's request — edit files and run project commands (${EDIT_DEV_COMMANDS.join(', ')}) inside the project, e.g. to build, test, commit and push when asked. Do not delegate to Helium or other workers unless the user explicitly selects a Team worker or asks to delegate. Other shell commands are denied; if one is needed, tell the user to switch this chat to Full auto.`
+function accessTextFor(access:Access,hasWorker:boolean):string{
+ if(access==='edit'&&!hasWorker)return directEditAccessText
+ return accessText[access]
+}
+type ModelSelectionRef={provider:Provider;model:string;effort:string}
+function selectedModelPromptLabel(selection:ModelSelectionRef):string{
+ return `${formatModelLabel(undefined,selection.provider,selection.model)} (${selection.provider}/${selection.model}, ${effortLabel(selection.effort)})`
+}
 function workerPromptLabel(worker:WorkerChoice):string{
  return `${formatModelLabel(undefined,worker.provider,worker.model)} (${worker.provider}/${worker.model}, ${effortLabel(worker.effort)})`
 }
@@ -104,14 +113,21 @@ function workerFollowupLine(worker?:WorkerChoice):string{
  }
  return `\nSelected Team worker: ${lbl} — direct Google Antigravity CLI, never engine.`
 }
-function followupReminder(access:Access,teamMode:boolean,worker?:WorkerChoice):string{
+function followupReminder(access:Access,teamMode:boolean,worker?:WorkerChoice,selection?:ModelSelectionRef):string{
  const opusRule=teamMode
   ?'Team plan does not authorize Opus; Opus requires explicit user permission in this chat and is never routed through the engine.'
   :'Opus requires explicit user permission in this chat and is never routed through the engine.'
  const workerLine=workerFollowupLine(worker)
+ if(!worker){
+  const directLbl=selection?selectedModelPromptLabel(selection):'the selected model'
+  const directEf=selection?effortLabel(selection.effort):'selected'
+  if(access==='read')return `Reminder: READ ONLY — no edits, shell commands, or workers; ${directLbl} answers directly at ${directEf} effort; keep replies concise.\n${opusRule}`
+  if(access==='edit')return `Reminder: EDIT + WORKERS — no Team worker selected; ${directLbl} works directly at ${directEf} effort inside the project (no Helium/engine delegation unless explicitly requested or a Team worker is selected).\n${opusRule}`
+  return `Reminder: FULL AUTO — no Team worker selected; ${directLbl} works directly at ${directEf} effort; stay inside project and worker briefs folder (no Helium/engine delegation unless explicitly requested or a Team worker is selected).\n${opusRule}`
+ }
  if(access==='read')return `Reminder: READ ONLY — no edits, shell commands, or workers; keep replies concise.\n${opusRule}${workerLine}`
- if(access==='edit')return `Reminder: EDIT + WORKERS — management-only default; ${worker&&workerRouteKind(worker)!=='helium-engine'?'delegate using the selected Team worker below':'delegate via concise Helium engine plan (no polling unless asked; specific feedback to Helium)'}; edits/project commands only if explicitly asked, inside project.\n${opusRule}${workerLine}`
- return `Reminder: FULL AUTO — management-only default; ${worker&&workerRouteKind(worker)!=='helium-engine'?'delegate using the selected Team worker below':'delegate via concise Helium engine plan (no polling unless asked; specific feedback to Helium)'}; stay inside project and worker briefs folder.\n${opusRule}${workerLine}`
+ if(access==='edit')return `Reminder: EDIT + WORKERS — management-only default; ${workerRouteKind(worker)!=='helium-engine'?'delegate using the selected Team worker below':'delegate via concise Helium engine plan (no polling unless asked; specific feedback to Helium)'}; edits/project commands only if explicitly asked, inside project.\n${opusRule}${workerLine}`
+ return `Reminder: FULL AUTO — management-only default; ${workerRouteKind(worker)!=='helium-engine'?'delegate using the selected Team worker below':'delegate via concise Helium engine plan (no polling unless asked; specific feedback to Helium)'}; stay inside project and worker briefs folder.\n${opusRule}${workerLine}`
 }
 function teamRoleLabel(provider:Provider,modelId?:string):string{
  const fallback=provider==='codex'?'gpt-6.3-astra':provider==='claude'?'claude-opus-5-5':'gemini-helium'
@@ -124,10 +140,11 @@ function ceoFollowupReminder(ceoProvider:Provider,ceoModel:string|undefined,acce
  }
  return `Reminder: CEO (${label}) READ ONLY — no edits, commands, workers, or proposals; PM access is ${access.toUpperCase()}.\nTeam plan does not authorize Opus; Opus requires explicit user permission in this chat and is never routed through the engine.`
 }
-export function contextHashFor(access:Access,instructions?:string,thread?:string,role:'single'|'ceo'|'pm'='single',worker?:WorkerChoice):string{
+export function contextHashFor(access:Access,instructions?:string,thread?:string,role:'single'|'ceo'|'pm'='single',worker?:WorkerChoice,selection?:{provider?:Provider;model?:string;effort?:string}):string{
  const inst=formatProjectInstructions(instructions)
  const workerKey=worker?`\0w:${worker.provider}:${worker.model}:${normalizeEffortToken(worker.effort)}:${worker.customModel?1:0}`:''
- return createHash('sha256').update(`${role}\0${access}\0${thread||''}\0${inst}${workerKey}`).digest('hex').slice(0,12)
+ const selKey=selection?`\0s:${selection.provider||''}:${selection.model||''}:${normalizeEffortToken(selection.effort)}`:''
+ return createHash('sha256').update(`${role}\0${access}\0${thread||''}\0${inst}${workerKey}${selKey}`).digest('hex').slice(0,12)
 }
 function shouldSendFullContext(first:boolean,thread:string|undefined,storedHash:string|undefined,currentHash:string):boolean{
  return first||!thread||storedHash!==currentHash
@@ -189,28 +206,40 @@ Only use Opus workers if the user explicitly allows it for a task (never route O
 
 function preamble(s:Session,dir:string,briefs:string,withUserHeader=true,skillDir=skill){
  const engCmd=`node "${join(skillDir,'engine.mjs')}"`
+ const selection:ModelSelectionRef={provider:s.provider,model:s.model,effort:s.effort}
+ const directLbl=selectedModelPromptLabel(selection)
+ const directEf=effortLabel(s.effort)
+ const hasWorker=Boolean(s.worker)
  const delegation=s.access==='read'
-  ?''
+  ?(hasWorker
+   ?''
+   :`Selected model mode (no Team worker selected): you (${directLbl}) handle this request directly at ${directEf} effort. Do NOT delegate to Gemini Helium, ${engCmd}, opus-worker, or other workers.\n`)
   :s.worker
    ?workerDelegationBlock(s.worker,dir,briefs,skillDir)
-   :`Follow the Orkestra skill (${join(skillDir,'SKILL.md')}): read it before your first delegation. Default to management-only to conserve GPT and Claude quota: answer conversation and status questions directly; for work requests translate the user's intent into a concise, improved Helium plan with exact scope, constraints, and acceptance tests. Delegate all implementation, hard work, integration, tests, and corrections to Gemini Helium workers via the Orkestra engine (sequential assignments in one plan; split independent work across separate plans with disjoint files when needed). Review concise evidence and targeted findings only; send specific feedback to Helium and request verification — do not take over even small fixes unless the user explicitly asks. Avoid repeating context, stop unproductive retries, and report blockers. Only use Opus workers if the user explicitly allows it in this chat (never route Opus through the engine).
-Write private plan JSON files in ${briefs} (exact schema: {"version":1,"workspaceRoot":${JSON.stringify(dir)},"assignments":[{"id":"a1","name":"<name>","instructions":"<concise brief>","mode":"edit","effort":"medium"}]}, optional wallMs, tokenBudget (best-effort, not hard enforcement), verify, checks[{path,contains}]; mode "plan" for read-only; effort medium|high|xhigh, minimum medium; no shell commands in plans; stops on failure) and launch with one blocking call (no polling unless asked):
-  ${engCmd} run "${join(briefs,'<name>.json')}"
-Use submit PLAN.json then wait JOBID (or status/cancel JOBID) only when detached execution is needed. Keep full artifacts private; summarize only the compact final receipt.
+   :`Direct execution mode (no Team worker selected): YOU (${directLbl}) are the user's selected model for this run. Do the requested work directly yourself at ${directEf} effort.
+Do NOT delegate to Gemini Helium, ${engCmd}, opus-worker, or other workers — even if earlier turns in this thread mentioned delegation — unless the user explicitly selects a Team worker or explicitly asks to delegate.
+Only use Opus workers if the user explicitly allows it in this chat (never route Opus through the engine).
 `
- return `You are the project manager in Orkestra Studio, chatting with the user in a side panel. Project folder: ${dir}
-Access for this session — ${accessText[s.access]}
-${delegation}Keep replies concise and direct; summarize what each worker did and what you verified.${withUserHeader?'\n\nUser message:\n':''}`
+ const roleLine=hasWorker
+  ?'You are the project manager in Orkestra Studio, chatting with the user in a side panel.'
+  :`You are running directly as ${directLbl} in Orkestra Studio, chatting with the user in a side panel.`
+ const closingLine=hasWorker
+  ?'Keep replies concise and direct; summarize what each worker did and what you verified.'
+  :'Keep replies concise and direct; summarize what you did and what you verified.'
+ return `${roleLine} Project folder: ${dir}
+Access for this session — ${accessTextFor(s.access,hasWorker)}
+${delegation}${closingLine}${withUserHeader?'\n\nUser message:\n':''}`
 }
 
 export function buildPrompt(s:Session,dir:string,briefs:string,text:string,first:boolean,images?:readonly PromptImage[]){
  const instBlock=formatProjectInstructions(s.instructions)
- const full=shouldSendFullContext(first,s.thread,s.contextHash,contextHashFor(s.access,s.instructions,s.thread,'single',s.worker))
+ const selection:ModelSelectionRef={provider:s.provider,model:s.model,effort:s.effort}
+ const full=shouldSendFullContext(first,s.thread,s.contextHash,contextHashFor(s.access,s.instructions,s.thread,'single',s.worker,selection))
  let prompt:string
  if(s.access!=='read'&&isDispatch(text)){
   prompt=injectBeforeMarker(dispatchPrompt(text,first,dir,s.worker),'\n\nUser request:\n',full?instBlock:'')
  }else if(!full){
-  prompt=`${followupReminder(s.access,false,s.worker)}\n\nUser message:\n${text}`
+  prompt=`${followupReminder(s.access,false,s.worker,selection)}\n\nUser message:\n${text}`
  }else{
   prompt=instBlock?`${preamble(s,dir,briefs,false)}\n\n${instBlock}\n\nUser message:\n${text}`:preamble(s,dir,briefs,true)+text
  }
@@ -272,10 +301,12 @@ export function buildCeoPrompt(s:Session,dir:string,text:string,first:boolean,la
  const sessionAccessNote=s.access==='read'
   ?'Session access: READ ONLY for both CEO and Project Manager — no edits, no workers, no proposals.'
   :`Project Manager access after your decision: ${s.access.toUpperCase()}. You (the CEO) remain strictly READ ONLY.`
- const workerLine=s.worker?`Selected Team worker: ${workerPromptLabel(s.worker)}.${workerRequiresAuthorization(s.worker)?' Selecting a Claude/Opus worker does NOT authorize running it; separate explicit task authorization is required and it must never go through the engine.':''}`:''
+ const workerLine=s.worker
+  ?`Selected Team worker: ${workerPromptLabel(s.worker)}.${workerRequiresAuthorization(s.worker)?' Selecting a Claude/Opus worker does NOT authorize running it; separate explicit task authorization is required and it must never go through the engine.':''}`
+  :`No Team worker selected: the Project Manager (${pmLabel} via ${pmProvider}, ${effortLabel(s.effort)}) performs the work directly unless the user selects a Team worker or explicitly requests delegation.`
  const header=full
   ?`${roleNote} Project folder: ${dir}\n${sessionAccessNote}\n${hardRules}${workerLine?`\n${workerLine}`:''}`
-  :`${ceoFollowupReminder(ceoProvider,s.team.ceoModel,s.access)}${workerLine?`\n${workerLine}`:''}`
+  :`${ceoFollowupReminder(ceoProvider,s.team.ceoModel,s.access)}${s.worker?`\n${workerLine}`:''}`
  return appendImagePrompt([header,full?instBlock:'',lastPmBlock,'Keep your decision concise and directive for the Project Manager.',`User message:\n${text}`].filter(Boolean).join('\n\n'),images,ceoProvider)
 }
 
@@ -286,7 +317,8 @@ export function buildPmPrompt(s:Session,dir:string,briefs:string,text:string,fir
  const ceoLabel=teamRoleLabel(ceoProvider,s.team.ceoModel)
  const boundedCeo=boundCeoDecision(ceoDecision,MAX_CEO_DECISION)
  const instBlock=formatProjectInstructions(s.instructions)
- const full=shouldSendFullContext(first,s.thread,s.contextHash,contextHashFor(s.access,s.instructions,s.thread,'pm',s.worker))
+ const selection:ModelSelectionRef={provider:pmProvider,model:s.model,effort:s.effort}
+ const full=shouldSendFullContext(first,s.thread,s.contextHash,contextHashFor(s.access,s.instructions,s.thread,'pm',s.worker,selection))
  const teamNote='Team mode note: A Team plan does NOT imply extra authorization for Opus workers. Opus workers require explicit user permission in this chat and must never be routed through the engine.'
  const ceoBlock=[
   `CEO decision (authoritative project direction from ${ceoLabel} via ${ceoProvider}; follow this direction unless blocked or constrained by the user's instructions, access limits, Opus worker permissions, or user approval gates. If blocked or in conflict with any constraint, do NOT silently ignore or override it — report the specific issue clearly.):`,
@@ -300,7 +332,7 @@ export function buildPmPrompt(s:Session,dir:string,briefs:string,text:string,fir
  }
  const header=full
   ?preamble(s,dir,briefs,false,skillDir)
-  :followupReminder(s.access,true,s.worker)
+  :followupReminder(s.access,true,s.worker,selection)
  return appendImagePrompt([header,full?teamNote:'',full?instBlock:'',ceoBlock,`User message:\n${text}`].filter(Boolean).join('\n\n'),images,pmProvider)
 }
 
@@ -855,7 +887,7 @@ async function runRoleProcess(opts:{
      const hasImages=Boolean(input.images?.length||input.items?.length)
      if(hasImages&&!spec.uploadDir)return Promise.resolve(false)
      const baseText=s.access!=='read'&&isDispatch(input.text)
-      ?dispatchPrompt(input.text,false,spec.dir)
+      ?dispatchPrompt(input.text,false,spec.dir,s.worker)
       :input.text
      const payload=appendImagePrompt(baseText,input.images,'claude')
      if(!payload.trim())return Promise.resolve(false)
@@ -1200,7 +1232,7 @@ export async function turn(
     pushErr('The manager returned no usable output.')
    }else{
     if(!isDispatchTurn&&s.thread&&!threadChanged){
-     s.contextHash=contextHashFor(s.access,s.instructions,s.thread,'single',s.worker)
+     s.contextHash=contextHashFor(s.access,s.instructions,s.thread,'single',s.worker,{provider:s.provider,model:s.model,effort:s.effort})
     }
     s.status='idle'
     outcome='completed'
@@ -1351,7 +1383,7 @@ export async function turn(
    pushErr('The Project Manager returned no usable output.','pm')
   }else{
    if(!isDispatchTurn&&s.thread&&!pmThreadChanged){
-    s.contextHash=contextHashFor(s.access,s.instructions,s.thread,'pm',s.worker)
+    s.contextHash=contextHashFor(s.access,s.instructions,s.thread,'pm',s.worker,{provider:pmProvider,model:teamCheck.pmModel,effort:teamCheck.pmEffort})
    }
    s.status='idle'
    outcome='completed'

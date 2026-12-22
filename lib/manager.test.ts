@@ -76,47 +76,111 @@ test('engine command points strictly to engine.mjs without broad wildcards',()=>
  assert.ok(heliumCmd.length>0)
 })
 
-test('prompts enforce management-only default with engine on initial and follow-up turns',()=>{
- const edit=newSession({project:'p',provider:'codex',model:'gpt-6.3-astra',effort:'medium',access:'edit'},'fix bug')
+test('prompts run selected model directly without worker and enforce engine when Helium worker is explicitly selected',()=>{
+ // Solo non-Helium (no explicit Team worker): works directly at selected effort, never forced to Helium.
+ const edit=newSession({project:'p',provider:'codex',model:'gpt-6.3-astra',effort:'xhigh',access:'edit'},'fix bug')
  const first=buildPrompt(edit,'/proj','/briefs','fix bug',true)
- assert.match(first,/management-only/i)
- assert.match(first,/scope, constraints, and acceptance tests/i)
- assert.match(first,/do not take over even small fixes unless the user explicitly asks/i)
- assert.match(first,/minimum medium/i)
+ assert.match(first,/Direct execution mode \(no Team worker selected\)/i)
+ assert.match(first,/Astra 6\.3 \(codex\/gpt-6\.3-astra, XHigh\)/)
+ assert.match(first,/XHigh effort/i)
+ assert.match(first,/Do NOT delegate to Gemini Helium/i)
+ assert.match(first,/even if earlier turns in this thread mentioned delegation/i)
  assert.match(first,/Opus workers if the user explicitly allows/i)
  assert.match(first,/never route Opus through the engine/i)
- assert.match(first,/stop unproductive retries/i)
- assert.match(first,/engine\.mjs/)
- assert.match(first,/one blocking call \(no polling unless asked\)/i)
- assert.match(first,/submit PLAN\.json then wait JOBID/i)
- assert.match(first,/"version":1/)
- assert.match(first,/"workspaceRoot":"\/proj"/)
- assert.match(first,/not hard enforcement/i)
- assert.match(first,/no shell commands in plans/i)
- assert.match(first,/stops on failure/i)
- assert.ok(first.includes(engineCmd))
- const winFirst=buildPrompt(edit,'C:\\proj\\demo','C:\\briefs','fix bug',true)
- assert.ok(winFirst.includes('"workspaceRoot":"C:\\\\proj\\\\demo"'))
+ assert.doesNotMatch(first,/Write private plan JSON files/)
+ assert.doesNotMatch(first,/management-only/i)
  edit.thread='t1'
- edit.contextHash=contextHashFor(edit.access,edit.instructions,edit.thread)
+ edit.contextHash=contextHashFor(edit.access,edit.instructions,edit.thread,'single',edit.worker,{provider:edit.provider,model:edit.model,effort:edit.effort})
  const follow=buildPrompt(edit,'/proj','/briefs','also update docs',false)
  assert.match(follow,/EDIT \+ WORKERS/)
- assert.match(follow,/management-only/i)
- assert.match(follow,/engine plan/i)
- assert.match(follow,/explicitly asked/i)
+ assert.match(follow,/no Team worker selected/i)
+ assert.match(follow,/Astra 6\.3 \(codex\/gpt-6\.3-astra, XHigh\) works directly at XHigh effort/i)
+ assert.match(follow,/no Helium\/engine delegation/i)
  assert.match(follow,/Opus requires explicit user permission in this chat/i)
  assert.match(follow,/never routed through the engine/i)
  assert.match(follow,/also update docs/)
+ assert.doesNotMatch(follow,/management-only/i)
  assert.doesNotMatch(follow,/Write private plan JSON files/)
+
+ // Solo Helium (no explicit Team worker): works directly itself at High, never delegates via engine.mjs.
+ const heliumSolo=newSession({project:'p',provider:'agy',model:'gemini-helium',effort:'high',access:'auto'},'refactor helper')
+ const hFirst=buildPrompt(heliumSolo,'/proj','/briefs','refactor helper',true)
+ assert.match(hFirst,/FULL AUTO:/)
+ assert.match(hFirst,/Direct execution mode \(no Team worker selected\)/i)
+ assert.match(hFirst,/Gemini Helium \(agy\/gemini-helium, High\)/)
+ assert.match(hFirst,/High effort/i)
+ assert.match(hFirst,/Do NOT delegate to Gemini Helium/i)
+ assert.doesNotMatch(hFirst,/Write private plan JSON files/)
+ heliumSolo.thread='h-t1'
+ heliumSolo.contextHash=contextHashFor(heliumSolo.access,heliumSolo.instructions,heliumSolo.thread,'single',heliumSolo.worker,{provider:heliumSolo.provider,model:heliumSolo.model,effort:heliumSolo.effort})
+ const hFollow=buildPrompt(heliumSolo,'/proj','/briefs','add edge case check',false)
+ assert.match(hFollow,/FULL AUTO — no Team worker selected/i)
+ assert.match(hFollow,/Gemini Helium \(agy\/gemini-helium, High\) works directly at High effort/i)
+ assert.match(hFollow,/no Helium\/engine delegation/i)
+ assert.doesNotMatch(hFollow,/management-only/i)
+
+ // Effort change on resumed session rotates contextHash and resends full preamble with new effort.
+ edit.effort='medium'
+ const effortChanged=buildPrompt(edit,'/proj','/briefs','switch effort',false)
+ assert.match(effortChanged,/Direct execution mode \(no Team worker selected\)/i)
+ assert.match(effortChanged,/Astra 6\.3 \(codex\/gpt-6\.3-astra, Medium\)/)
+ assert.match(effortChanged,/Medium effort/i)
+ const effortCmd=commandForRole({role:'single',provider:edit.provider,model:edit.model,effort:edit.effort,access:edit.access,thread:edit.thread,dir:'/proj',briefs:'/briefs',prompt:'x',skillDir:'/s',bin:'codex',teamMode:false})
+ assert.ok(effortCmd.args.includes('model_reasoning_effort="medium"'))
+
+ // Explicit Helium Team worker still enforces management-only default with engine on initial and follow-up turns.
+ const delegated=newSession({project:'p',provider:'codex',model:'gpt-6.3-astra',effort:'medium',access:'edit',worker:{provider:'agy',model:'gemini-helium',effort:'high'}},'fix bug')
+ const dFirst=buildPrompt(delegated,'/proj','/briefs','fix bug',true)
+ assert.match(dFirst,/management-only/i)
+ assert.match(dFirst,/scope, constraints, and acceptance tests/i)
+ assert.match(dFirst,/do not take over even small fixes unless the user explicitly asks/i)
+ assert.match(dFirst,/minimum medium/i)
+ assert.match(dFirst,/Opus workers if the user explicitly allows/i)
+ assert.match(dFirst,/never route Opus through the engine/i)
+ assert.match(dFirst,/stop unproductive retries/i)
+ assert.match(dFirst,/engine\.mjs/)
+ assert.match(dFirst,/one blocking call \(no polling unless asked\)/i)
+ assert.match(dFirst,/submit PLAN\.json then wait JOBID/i)
+ assert.match(dFirst,/"version":1/)
+ assert.match(dFirst,/"workspaceRoot":"\/proj"/)
+ assert.match(dFirst,/not hard enforcement/i)
+ assert.match(dFirst,/no shell commands in plans/i)
+ assert.match(dFirst,/stops on failure/i)
+ assert.ok(dFirst.includes(engineCmd))
+ const winFirst=buildPrompt(delegated,'C:\\proj\\demo','C:\\briefs','fix bug',true)
+ assert.ok(winFirst.includes('"workspaceRoot":"C:\\\\proj\\\\demo"'))
+ delegated.thread='d1'
+ delegated.contextHash=contextHashFor(delegated.access,delegated.instructions,delegated.thread,'single',delegated.worker,{provider:delegated.provider,model:delegated.model,effort:delegated.effort})
+ const dFollow=buildPrompt(delegated,'/proj','/briefs','also update docs',false)
+ assert.match(dFollow,/EDIT \+ WORKERS/)
+ assert.match(dFollow,/management-only/i)
+ assert.match(dFollow,/engine plan/i)
+ assert.match(dFollow,/explicitly asked/i)
+ assert.match(dFollow,/Selected Team worker: Gemini Helium/i)
+ assert.match(dFollow,/Opus requires explicit user permission in this chat/i)
+ assert.match(dFollow,/never routed through the engine/i)
+ assert.match(dFollow,/also update docs/)
+ assert.doesNotMatch(dFollow,/Write private plan JSON files/)
+
+ // Clearing explicit worker rotates contextHash and resends direct execution preamble.
+ delete delegated.worker
+ const afterClear=buildPrompt(delegated,'/proj','/briefs','now do it yourself',false)
+ assert.match(afterClear,/Direct execution mode \(no Team worker selected\)/i)
+ assert.match(afterClear,/Astra 6\.3 \(codex\/gpt-6\.3-astra, Medium\)/)
+ assert.match(afterClear,/even if earlier turns in this thread mentioned delegation/i)
+ assert.doesNotMatch(afterClear,/Write private plan JSON files/)
+
+ // Read-only solo session stays strictly read-only on first and follow-up turns.
  const ro=newSession({project:'p',provider:'claude',model:'claude-sonnet-5-5',effort:'medium',access:'read'},'explain')
  const roFirst=buildPrompt(ro,'/proj','/briefs','explain',true)
  assert.match(roFirst,/READ ONLY/)
+ assert.match(roFirst,/Sonnet 5\.5 \(claude\/claude-sonnet-5-5, Medium\)/)
  assert.doesNotMatch(roFirst,/Write private plan JSON files/)
- assert.doesNotMatch(roFirst,/engine\.mjs/)
  ro.thread='ro1'
- ro.contextHash=contextHashFor(ro.access,ro.instructions,ro.thread,'single')
+ ro.contextHash=contextHashFor(ro.access,ro.instructions,ro.thread,'single',ro.worker,{provider:ro.provider,model:ro.model,effort:ro.effort})
  const roFollow=buildPrompt(ro,'/proj','/briefs','more detail',false)
  assert.match(roFollow,/READ ONLY/)
+ assert.match(roFollow,/Sonnet 5\.5 \(claude\/claude-sonnet-5-5, Medium\) answers directly at Medium effort/i)
  assert.match(roFollow,/Opus requires explicit user permission in this chat/i)
  assert.match(roFollow,/never routed through the engine/i)
  assert.doesNotMatch(roFollow,/engine plan/)
@@ -135,8 +199,11 @@ test('/dispatch overrides initial and follow-up prompts for edit/auto only',()=>
    assert.doesNotMatch(prompt,/Write private plan JSON files/)
    assert.doesNotMatch(prompt,/engine\.mjs/)
   }
-  assert.match(buildPrompt(s,'/proj','/briefs','/dispatchship',true),/Write private plan JSON files/)
-  assert.match(buildPrompt(s,'/proj','/briefs','/dispatch   ',false),/management-only/i)
+  assert.match(buildPrompt(s,'/proj','/briefs','/dispatchship',true),/Direct execution mode \(no Team worker selected\)/i)
+  assert.match(buildPrompt(s,'/proj','/briefs','/dispatch   ',false),/Direct execution mode \(no Team worker selected\)/i)
+  const sw=newSession({project:'p',provider:'codex',model:'gpt-6.3-astra',effort:'medium',access,worker:{provider:'agy',model:'gemini-helium',effort:'high'}},'/dispatch ship it')
+  assert.match(buildPrompt(sw,'/proj','/briefs','/dispatchship',true),/Write private plan JSON files/)
+  assert.match(buildPrompt(sw,'/proj','/briefs','/dispatch   ',false),/management-only/i)
  }
  const ro=newSession({project:'p',provider:'claude',model:'claude-sonnet-5-5',effort:'medium',access:'read'},'/dispatch read')
  assert.match(buildPrompt(ro,'/proj','/briefs','/dispatch read',true),/READ ONLY/)
@@ -767,20 +834,21 @@ test('prompt context hash elides unchanged instructions/policy on resumed turns 
  assert.notEqual(h1,contextHashFor('edit',inst,'t1','pm'))
  assert.notEqual(contextHashFor('edit',inst,'t1','ceo'),contextHashFor('edit',inst,'t1','pm'))
 
- // Single session: first turn full, unchanged resumed compact, changed instructions/access/thread full
+ // Single session: first turn full, unchanged resumed compact, changed instructions/access/thread/effort full
  const s=newSession({project:'p',provider:'codex',model:'gpt-6.3-astra',effort:'medium',access:'edit',instructions:inst},'start')
  const pFirst=buildPrompt(s,'/proj','/briefs','start',true)
- assert.match(pFirst,/Write private plan JSON files/)
+ assert.match(pFirst,/Direct execution mode \(no Team worker selected\)/i)
  assert.ok(pFirst.includes(inst))
  assert.match(pFirst,/<<<PROJECT_INSTRUCTIONS/)
 
  s.thread='t1'
- s.contextHash=contextHashFor(s.access,s.instructions,s.thread)
+ s.contextHash=contextHashFor(s.access,s.instructions,s.thread,'single',s.worker,{provider:s.provider,model:s.model,effort:s.effort})
  const pFollow=buildPrompt(s,'/proj','/briefs','next step',false)
  assert.equal(pFollow.includes(inst),false)
  assert.doesNotMatch(pFollow,/<<<PROJECT_INSTRUCTIONS/)
- assert.doesNotMatch(pFollow,/Write private plan JSON files/)
+ assert.doesNotMatch(pFollow,/Direct execution mode/)
  assert.match(pFollow,/EDIT \+ WORKERS/)
+ assert.match(pFollow,/Astra 6\.3 \(codex\/gpt-6\.3-astra, Medium\) works directly at Medium effort/i)
  assert.match(pFollow,/Opus requires explicit user permission in this chat/i)
  assert.match(pFollow,/never routed through the engine/i)
  assert.ok(pFollow.split('\n\n')[0].split('\n').length<=2)
@@ -795,30 +863,38 @@ test('prompt context hash elides unchanged instructions/policy on resumed turns 
  // Changed instructions resends full
  s.instructions=inst2
  const pInstChanged=buildPrompt(s,'/proj','/briefs','after inst edit',false)
- assert.match(pInstChanged,/Write private plan JSON files/)
+ assert.match(pInstChanged,/Direct execution mode \(no Team worker selected\)/i)
  assert.ok(pInstChanged.includes(inst2))
 
  // Changed access resends full
- s.contextHash=contextHashFor(s.access,s.instructions,s.thread)
+ s.contextHash=contextHashFor(s.access,s.instructions,s.thread,'single',s.worker,{provider:s.provider,model:s.model,effort:s.effort})
  s.access='auto'
  const pAccessChanged=buildPrompt(s,'/proj','/briefs','after access change',false)
  assert.match(pAccessChanged,/FULL AUTO:/)
- assert.match(pAccessChanged,/Write private plan JSON files/)
+ assert.match(pAccessChanged,/Direct execution mode \(no Team worker selected\)/i)
  assert.ok(pAccessChanged.includes(inst2))
 
+ // Changed effort resends full even with matching old hash
+ s.contextHash=contextHashFor(s.access,s.instructions,s.thread,'single',s.worker,{provider:s.provider,model:s.model,effort:s.effort})
+ s.effort='xhigh'
+ const pEffortChanged=buildPrompt(s,'/proj','/briefs','after effort change',false)
+ assert.match(pEffortChanged,/Direct execution mode \(no Team worker selected\)/i)
+ assert.match(pEffortChanged,/XHigh effort/i)
+ assert.ok(pEffortChanged.includes(inst2))
+
  // New/reset thread resends full even with matching old hash
- s.contextHash=contextHashFor(s.access,s.instructions,s.thread)
+ s.contextHash=contextHashFor(s.access,s.instructions,s.thread,'single',s.worker,{provider:s.provider,model:s.model,effort:s.effort})
  s.thread=undefined
  const pReset=buildPrompt(s,'/proj','/briefs','after reset',false)
- assert.match(pReset,/Write private plan JSON files/)
+ assert.match(pReset,/Direct execution mode \(no Team worker selected\)/i)
  assert.ok(pReset.includes(inst2))
 
  // Replaced thread ID resends full even without clearing hash
  s.thread='t1'
- s.contextHash=contextHashFor(s.access,s.instructions,s.thread)
+ s.contextHash=contextHashFor(s.access,s.instructions,s.thread,'single',s.worker,{provider:s.provider,model:s.model,effort:s.effort})
  s.thread='t2'
  const pNewThread=buildPrompt(s,'/proj','/briefs','on new thread',false)
- assert.match(pNewThread,/Write private plan JSON files/)
+ assert.match(pNewThread,/Direct execution mode \(no Team worker selected\)/i)
  assert.ok(pNewThread.includes(inst2))
 
  // Team CEO and PM tracked independently
@@ -836,12 +912,12 @@ test('prompt context hash elides unchanged instructions/policy on resumed turns 
  assert.ok(ceoFirst.includes(inst))
  assert.match(ceoFirst,/HARD RULES: READ ONLY/)
  assert.ok(pmFirst.includes(inst))
- assert.match(pmFirst,/Write private plan JSON files/)
+ assert.match(pmFirst,/Direct execution mode \(no Team worker selected\)/i)
 
  team.ceoThread='ceo-1'
  team.ceoContextHash=contextHashFor(team.access,team.instructions,team.ceoThread,'ceo')
  team.thread='pm-1'
- team.contextHash=contextHashFor(team.access,team.instructions,team.thread,'pm')
+ team.contextHash=contextHashFor(team.access,team.instructions,team.thread,'pm',team.worker,{provider:team.provider,model:team.model,effort:team.effort})
 
  const ceoFollow=buildCeoPrompt(team,'/proj','continue',false,'Prev PM answer')
  const pmFollow=buildPmPrompt(team,'/proj','/briefs','continue',false,'Next CEO decision.')
@@ -854,8 +930,9 @@ test('prompt context hash elides unchanged instructions/policy on resumed turns 
  assert.ok(ceoFollow.split('\n\n')[0].split('\n').length<=2)
  assert.ok(ceoFollow.includes('<<<LAST_PM_ANSWER'))
  assert.equal(pmFollow.includes(inst),false)
- assert.doesNotMatch(pmFollow,/Write private plan JSON files/)
+ assert.doesNotMatch(pmFollow,/Direct execution mode/)
  assert.match(pmFollow,/EDIT \+ WORKERS/)
+ assert.match(pmFollow,/Opus 5\.5 \(claude\/claude-opus-5-5, High\) works directly at High effort/i)
  assert.match(pmFollow,/Opus requires explicit user permission in this chat/i)
  assert.match(pmFollow,/never routed through the engine/i)
  assert.ok(pmFollow.split('\n\n')[0].split('\n').length<=2)
@@ -931,7 +1008,7 @@ test('turn() persists independent context hashes for single and team roles and s
    {type:'turn.completed',usage:{}},
   ])))
   assert.ok(prompts[0].includes(inst))
-  assert.equal(single.contextHash,contextHashFor('edit',inst,'s-t1'))
+  assert.equal(single.contextHash,contextHashFor('edit',inst,'s-t1','single',undefined,{provider:'codex',model:'gpt-6.3-astra',effort:'medium'}))
   prompts.length=0
   await turn(single,tmp,tmp,'next',()=>{},deps(makeSpawn(()=>[
    {type:'thread.started',thread_id:'s-t1'},
@@ -939,6 +1016,18 @@ test('turn() persists independent context hashes for single and team roles and s
    {type:'turn.completed',usage:{}},
   ])))
   assert.equal(prompts[0].includes(inst),false)
+
+  // Changing effort on resumed turn resends full preamble with the new effort
+  single.effort='xhigh'
+  prompts.length=0
+  await turn(single,tmp,tmp,'higher effort',()=>{},deps(makeSpawn(()=>[
+   {type:'thread.started',thread_id:'s-t1'},
+   {type:'item.completed',item:{type:'agent_message',text:'ok 3'}},
+   {type:'turn.completed',usage:{}},
+  ])))
+  assert.ok(prompts[0].includes(inst))
+  assert.match(prompts[0],/XHigh effort/i)
+  assert.equal(single.contextHash,contextHashFor('edit',inst,'s-t1','single',undefined,{provider:'codex',model:'gpt-6.3-astra',effort:'xhigh'}))
 
   // Team session: first turn /dispatch sends instructions without saving hashes
   prompts.length=0
@@ -969,7 +1058,7 @@ test('turn() persists independent context hashes for single and team roles and s
   assert.ok(prompts[0].includes(inst))
   assert.ok(prompts[1].includes(inst))
   assert.equal(team.ceoContextHash,contextHashFor('edit',inst,team.ceoThread,'ceo'))
-  assert.equal(team.contextHash,contextHashFor('edit',inst,team.thread,'pm'))
+  assert.equal(team.contextHash,contextHashFor('edit',inst,team.thread,'pm',undefined,{provider:'claude',model:'claude-opus-5-5',effort:'high'}))
 
   // Resumed unchanged follow-up: omits instructions on both CEO and PM
   prompts.length=0
@@ -991,7 +1080,7 @@ test('turn() persists independent context hashes for single and team roles and s
   assert.ok(prompts[0].includes(updated))
   assert.ok(prompts[1].includes(updated))
   assert.equal(team.ceoContextHash,contextHashFor('edit',updated,team.ceoThread,'ceo'))
-  assert.equal(team.contextHash,contextHashFor('edit',inst,team.thread,'pm'))
+  assert.equal(team.contextHash,contextHashFor('edit',inst,team.thread,'pm',undefined,{provider:'claude',model:'claude-opus-5-5',effort:'high'}))
  }finally{
   rmSync(tmp,{recursive:true,force:true})
  }
